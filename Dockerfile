@@ -12,7 +12,9 @@ COPY app/dashboard/static/src/input.css ./app/dashboard/static/src/input.css
 COPY app/dashboard/templates/ ./app/dashboard/templates/
 RUN npx tailwindcss -i ./app/dashboard/static/src/input.css -o ./dashboard.min.css --minify
 
-FROM python:3.12-slim
+# Pinned by digest (python:3.12-slim = 3.12.15 on Debian trixie, 2026-10-25) so a
+# rebuild is reproducible; bump the digest to pick up base security fixes.
+FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
 
 WORKDIR /app
 
@@ -32,8 +34,9 @@ COPY --from=node-deps /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 
 # Install Python dependencies (cached until pyproject.toml changes)
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir $(python3 -c "import tomllib; print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))")
+# constraints.txt pins the tested dependency set (see its header).
+COPY pyproject.toml constraints.txt ./
+RUN pip install --no-cache-dir -c constraints.txt $(python3 -c "import tomllib; print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))")
 
 # Copy Node.js claim script dependencies from builder
 COPY scripts/package.json scripts/package-lock.json* scripts/

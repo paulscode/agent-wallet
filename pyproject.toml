@@ -42,8 +42,8 @@ dependencies = [
     # Security floors for transitive deps (request-path / crypto chain).
     # pip-audit-flagged advisories require at least these versions.
     "starlette>=1.3.1",
-    "pyjwt>=2.13.0",
-    "urllib3>=2.7.0",
+    "pyjwt>=2.15.0",
+    "urllib3>=2.8.0",
     "idna>=3.15",
 ]
 
