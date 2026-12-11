@@ -23,7 +23,7 @@ dependencies = [
     "alembic>=1.13.0,<2.0",
     "httpx>=0.27.0,<1.0",
     "socksio>=1.0.0,<2.0",
-    "cryptography>=46.0.6,<49.0",
+    "cryptography>=50.0.2,<51.0",
     "celery[redis]>=5.3.0,<6.0",
     "redis>=5.0,<6.0",
     "slowapi>=0.1.9,<1.0",
@@ -33,7 +33,7 @@ dependencies = [
     "grpcio>=1.60,<2.0",
     "protobuf>=4.25,<7.0",
     "coincurve>=20,<22",
-    "dnspython>=2.6,<3.0",
+    "dnspython>=2.9.2,<3.0",
     # Liquid Confidential Transactions support (Liquid hop). Provides
     # Pedersen commitments, rangeproofs, surjection proofs, SLIP-77
     # master blinding key derivation, and Elements/Liquid tx
