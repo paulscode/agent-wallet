@@ -7,6 +7,11 @@
 #   PyJWT   2.13.0 -> 2.15.1  (PYSEC-2026-4140..4183, GHSA-pxh4-856f-4h89)
 #   urllib3 2.7.0  -> 2.8.0   (PYSEC-2026-4175..4177)
 #   certifi 2026.6.17 -> 2026.10.23 (current CA bundle)
+# and, from an OSV check on 2026-12-11 (released in 0.4.19):
+#   anyio        4.14.1 -> 4.14.2 (GHSA-82r6-8w77-94w6, critical)
+#   cryptography 48.0.1 -> 50.0.2 (GHSA-g6cj-pr64-35w5, GHSA-jwv3-5hgf-82ww)
+#   dnspython    2.8.0  -> 2.9.2
+#   Mako         1.3.12 -> 1.4.3
 # Regenerate deliberately: build without -c, run the tests, then freeze.
 alembic==1.18.5
 amqp==5.3.1

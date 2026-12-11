@@ -24,8 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   committed to the wrong internal key, so nodes rejected it ("Witness program
   hash mismatch"), and the refund could not be built at all. Both also changed
   the transaction version after signing it, which made the signature invalid.
-  A new regtest test runs the claim and refund scripts in both modes against a
-  real node.
+  The wallet also never passed the refund Boltz's claim key, which the script
+  needs to find the lockup even though Boltz does not co-sign, and the script
+  could not use the 32-byte form of that key that older swap records carry.
+  A new regtest test runs the claim and refund scripts in both modes, and the
+  refund with both key forms, against a real node.
+- **The Liquid fallback claim and refund in Anonymize's Liquid hop** had the
+  same internal key mistake, and the Liquid refund was also not given Boltz's
+  claim key. Both are fixed. They are checked offline (the spend now commits
+  to the lockup output) but not yet against a Liquid node.
+- **Anonymize's reverse hop claim** handed back the claim txid where the
+  transaction itself was expected, so the hop's transaction checks would
+  reject a good claim once the claim script stopped failing first.
+- Claims now tell the claim script which network they are on; it assumed
+  mainnet, so a claim on testnet, signet or regtest failed.
 - The Tor NEWNYM throttle and the fail-open alert throttle no longer skip
   their first run after the host boots.
 

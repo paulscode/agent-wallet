@@ -59,14 +59,18 @@ def scan_file(path: Path) -> list[tuple[int, str]]:
 
 
 def main(argv: list[str]) -> int:
+    # An optional directory argument replaces tests/unit, so the lint's own
+    # tests can plant fixtures in a temp dir instead of the real tree (where
+    # they raced the clean-tree check under pytest-xdist).
+    root = Path(argv[0]).resolve() if argv else SCAN_ROOT
     violations: list[tuple[Path, int, str]] = []
-    for path in sorted(SCAN_ROOT.rglob("test_*.py")):
+    for path in sorted(root.rglob("test_*.py")):
         for line_no, line in scan_file(path):
             violations.append((path, line_no, line))
     if violations:
         print("Unconditional skip found in the unit test tier:", file=sys.stderr)
         for path, line_no, line in violations:
-            rel = path.relative_to(REPO)
+            rel = path.relative_to(REPO) if path.is_relative_to(REPO) else path
             print(f"  {rel}:{line_no}: {line}", file=sys.stderr)
         print(
             "\nUse @pytest.mark.skipif(<condition>, reason=...) or a runtime "

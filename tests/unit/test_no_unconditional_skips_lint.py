@@ -44,32 +44,30 @@ def test_lint_passes_on_current_tree() -> None:
     assert result.returncode == 0, f"lint regressed; stderr={result.stderr.decode('utf-8', 'replace')}"
 
 
-def test_lint_flags_unconditional_skip_in_unit_test() -> None:
+# The planted fixtures go in a temp dir passed to the lint, never in
+# tests/unit: there they raced test_lint_passes_on_current_tree under xdist.
+
+
+def test_lint_flags_unconditional_skip_in_unit_test(tmp_path: Path) -> None:
     """A planted unconditional skip in a unit test fails the lint."""
-    target = REPO / "tests" / "unit" / "test_planted_unconditional_skip_DELETE.py"
+    target = tmp_path / "test_planted_unconditional_skip.py"
     target.write_text(_unconditional_skip_fixture_body(), encoding="utf-8")
-    try:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT)],
-            capture_output=True,
-            cwd=str(REPO),
-        )
-        assert result.returncode == 1
-        assert b"test_planted_unconditional_skip_DELETE.py" in result.stderr
-    finally:
-        target.unlink(missing_ok=True)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), str(tmp_path)],
+        capture_output=True,
+        cwd=str(REPO),
+    )
+    assert result.returncode == 1
+    assert b"test_planted_unconditional_skip.py" in result.stderr
 
 
-def test_lint_allows_conditional_skipif() -> None:
+def test_lint_allows_conditional_skipif(tmp_path: Path) -> None:
     """A ``skipif``-gated test is conditional and must not be flagged."""
-    target = REPO / "tests" / "unit" / "test_planted_conditional_skip_DELETE.py"
+    target = tmp_path / "test_planted_conditional_skip.py"
     target.write_text(_conditional_skip_fixture_body(), encoding="utf-8")
-    try:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT)],
-            capture_output=True,
-            cwd=str(REPO),
-        )
-        assert result.returncode == 0
-    finally:
-        target.unlink(missing_ok=True)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), str(tmp_path)],
+        capture_output=True,
+        cwd=str(REPO),
+    )
+    assert result.returncode == 0
