@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output check against your destination address now runs too; it never got
   the chance before. The refund script had the same leftover write, without
   the error exit; it is gone as well.
+- **Claims and refunds no longer depend on Boltz alone to reach the network.**
+  The txid is computed from the wallet's own transaction instead of taken from
+  Boltz's reply, and every signed claim or refund is also broadcast through
+  your own LND. If Boltz is down or rejects it, LND's broadcast is the one
+  that counts, and the signed transaction is no longer thrown away.
 - **The unilateral claim and refund now produce valid transactions.** These
   are the fallbacks for when Boltz will not co-sign: claiming with the
   preimage, and refunding after the timeout. Both were broken. The claim
@@ -29,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could not use the 32-byte form of that key that older swap records carry.
   A new regtest test runs the claim and refund scripts in both modes, and the
   refund with both key forms, against a real node.
+- **The fallback claim is offered when it is safe.** It needs only your
+  preimage, so it works before the swap's timeout, while Boltz cannot take the
+  coins back. It used to be allowed only after the timeout, when it races
+  Boltz's refund. The recovery panel now offers it as the timeout nears.
+- The fallback refund finds Boltz's key in the swap script stored when the
+  swap was created before asking Boltz, so a Boltz that will not cooperate
+  cannot block it with a wrong key.
 - **The Liquid fallback claim and refund in Anonymize's Liquid hop** had the
   same internal key mistake, and the Liquid refund was also not given Boltz's
   claim key. Both are fixed. They are checked offline (the spend now commits
@@ -43,6 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Boltz swap terms are now checked in full before funding or paying.** The
+  wallet checked only that its own key was in the swap's script and that the
+  address matched the script Boltz sent. A dishonest Boltz could choose the
+  claim script's payment hash (on a submarine swap, one whose preimage it
+  already knows, taking the on-chain funds without paying your invoice) or the
+  refund timeout. The wallet now rebuilds the whole script from your payment
+  hash, both keys and the agreed timeout, as Boltz's own web app does, and
+  refuses anything else. This applies to Bitcoin and Liquid swaps, in the
+  wallet and in Anonymize.
 - Python: anyio 4.14.2 (critical, GHSA-82r6-8w77-94w6), cryptography 50.0.2,
   dnspython 2.9.2 and Mako 1.4.3.
 - Boltz scripts: bitcoinjs-lib 6.1.10 (GHSA-8vv3-6qpc-gpw6), tiny-secp256k1
