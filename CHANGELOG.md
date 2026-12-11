@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.19] - 2026-12-11
+
+### Fixed
+
+- **Boltz claims are no longer reported as failed after they broadcast.** The
+  claim script tried to write the transaction to file descriptor 3 after
+  broadcasting it. Node always has its own handle on fd 3, so the write failed
+  and the script exited with an error even though the claim was on its way.
+  The wallet then treated a good claim as failed and lost its txid, the likely
+  cause of swaps and bootstrap rounds left waiting on a claim txid. The claim
+  output check against your destination address now runs too; it never got
+  the chance before. The refund script had the same leftover write, without
+  the error exit; it is gone as well.
+- **The unilateral claim and refund now produce valid transactions.** These
+  are the fallbacks for when Boltz will not co-sign: claiming with the
+  preimage, and refunding after the timeout. Both were broken. The claim
+  committed to the wrong internal key, so nodes rejected it ("Witness program
+  hash mismatch"), and the refund could not be built at all. Both also changed
+  the transaction version after signing it, which made the signature invalid.
+  A new regtest test runs the claim and refund scripts in both modes against a
+  real node.
+- The Tor NEWNYM throttle and the fail-open alert throttle no longer skip
+  their first run after the host boots.
+
+### Security
+
+- Python: anyio 4.14.2 (critical, GHSA-82r6-8w77-94w6), cryptography 50.0.2,
+  dnspython 2.9.2 and Mako 1.4.3.
+- Boltz scripts: bitcoinjs-lib 6.1.10 (GHSA-8vv3-6qpc-gpw6), tiny-secp256k1
+  2.2.5, ip-address 10.7.7 and valibot 1.6.0. Their lockfile is now committed,
+  so every build installs the tested set.
+- BOLT 12 gateway: LDK `lightning` 0.2.7 (onion message crash and
+  denial-of-service fixes), rustls 0.23.49, rustls-webpki 0.103.17, tokio
+  1.54.1, h2 0.4.21 and serde_json 1.0.157. The gateway now builds with
+  `--locked`.
+- The images run on Node 24 LTS (Node 20 reached end of life in April 2026),
+  Python 3.12.16 and Debian 13.8, with every base pinned by digest and the
+  Python dependencies installed from `constraints.txt`.
+
 ## [0.4.18] - 2026-07-01
 
 ### Fixed

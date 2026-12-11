@@ -93,8 +93,10 @@ def _is_user_reachable_http_url(value: str) -> bool:
     """True for an ``http(s)`` URL a user's browser can actually follow.
 
     Rejects ``.onion`` (needs Tor) and non-routable hosts: orchestrator
-    service names (``*.embassy`` / ``*.startos`` and dot-less single
-    labels like ``mempool``) and loopback, all of which resolve only on
+    service names (``*.embassy`` / ``*.startos``, StartOS 0.4.3's bridge
+    name ``startos.internal`` and anything else under the private-use
+    ``.internal`` TLD, and dot-less single labels like ``mempool``) and
+    loopback, all of which resolve only on
     the server. A LAN/private address is kept — a user on the same
     network can reach it. Keeps an internal backend URL out of the
     dashboard's clickable explorer links.
@@ -104,7 +106,7 @@ def _is_user_reachable_http_url(value: str) -> bool:
     host = (urlparse(value).hostname or "").lower()
     if not host or host.endswith(".onion"):
         return False
-    if host.endswith((".embassy", ".startos")):
+    if host.endswith((".embassy", ".startos", ".internal")):
         return False
     if host == "localhost" or host == "::1" or host.startswith("127."):
         return False

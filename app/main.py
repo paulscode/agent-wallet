@@ -1063,7 +1063,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
 app = FastAPI(
     title="Agent Wallet",
     description="A Bitcoin and Lightning wallet service providing AI agents an interface for transacting in Bitcoin.",
-    version="0.1.0",
+    version="0.4.19",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_docs else None,
     redoc_url="/redoc" if settings.enable_docs else None,

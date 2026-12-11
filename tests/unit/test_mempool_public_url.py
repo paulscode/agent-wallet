@@ -28,6 +28,7 @@ def _resolve(public: str, server: str) -> str:
     [
         "http://mempool-rdts.embassy:8999",  # StartOS 0.3.x internal hostname
         "http://mempool.startos:8999",  # StartOS 0.4.x internal hostname
+        "http://startos.internal:55562",  # StartOS 0.4.3 bridge address
         "http://mempool:8080",  # docker-compose service name (dot-less)
         "http://127.0.0.1:8999",  # loopback
         "http://localhost:8999",
