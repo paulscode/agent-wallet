@@ -31,6 +31,7 @@ import logging
 from typing import Any, Awaitable, Callable, Optional
 from uuid import UUID
 
+from app.core.bolt11 import payment_hash_from_bolt11
 from app.core.config import settings
 from app.services.boltz_lockup_verify import verify_liquid_lockup_address
 
@@ -238,6 +239,8 @@ def build_liquid_hop_deps(
             claim_public_key_hex=claim_pub_hex,
             refund_public_key_hex=swap.refund_public_key_hex,
             asset_id_hex=expected_asset_id.hex(),
+            preimage_hash_hex=preimage_hash_hex,
+            timeout_block_height=swap.timeout_block_height,
         )
         if not ok:
             logger.error(
@@ -585,6 +588,9 @@ def build_liquid_hop_deps(
             refund_public_key_hex=refund_pub_hex,
             claim_public_key_hex=swap.claim_public_key_hex,
             asset_id_hex=expected_asset_id.hex(),
+            # The claim leaf must commit to OUR invoice's payment hash.
+            preimage_hash_hex=payment_hash_from_bolt11(invoice) or "",
+            timeout_block_height=swap.timeout_block_height,
         )
         if not ok:
             logger.error(

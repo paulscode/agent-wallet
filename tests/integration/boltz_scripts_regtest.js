@@ -54,12 +54,18 @@ function rpcOnce(method, params, wallet) {
 async function fund(outputKey, sats) {
   const addr = bitcoin.payments.p2tr({ pubkey: outputKey, network: net }).address;
   const txid = await rpc('sendtoaddress', [addr, sats / 1e8], 'w');
-  const hex = await rpc('getrawtransaction', [txid]);
+  // The wallet's own record of the tx: getrawtransaction right after
+  // sendtoaddress could miss it under load.
+  const hex = (await rpc('gettransaction', [txid], 'w')).hex;
   await rpc('generatetoaddress', [1, await rpc('getnewaddress', [], 'w')]);
   return hex;
 }
 
-function runScript(file, input, handlers) {
+// boltzBroadcast: 'ok' relays to the node; 'fail' answers 500; 'fakeid'
+// answers 201 with a made-up txid and does not broadcast. In the last two
+// the script must exit 6 with the signed tx, which the harness then
+// broadcasts itself, as the wallet does through LND.
+function runScript(file, input, handlers, boltzBroadcast = 'ok') {
   return new Promise(async (resolve) => {
     let broadcastHex = null, broadcastErr = null;
     const server = http.createServer((rq, rs) => {
@@ -68,6 +74,8 @@ function runScript(file, input, handlers) {
         const data = JSON.parse(body || '{}');
         const send = (code, obj) => { rs.writeHead(code, { 'content-type': 'application/json' }); rs.end(JSON.stringify(obj)); };
         if (rq.url === '/chain/BTC/transaction') {
+          if (boltzBroadcast === 'fail') return send(500, { error: 'boltz is having a bad day' });
+          if (boltzBroadcast === 'fakeid') return send(201, { id: 'ab'.repeat(32) });
           broadcastHex = data.hex;
           try { return send(201, { id: await rpc('sendrawtransaction', [data.hex]) }); }
           catch (e) { broadcastErr = e.message; return send(400, { error: e.message }); }
@@ -82,7 +90,21 @@ function runScript(file, input, handlers) {
     let out = '', err = '';
     child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (err += d));
     child.stdin.end(JSON.stringify(input));
-    child.on('close', (code) => { server.close(); resolve({ code, out: out.trim(), err: err.trim(), broadcastHex, broadcastErr }); });
+    child.on('close', async (code) => {
+      server.close();
+      if (code === 6 && boltzBroadcast !== 'ok') {
+        const ev = JSON.parse(out.trim().split('\n').pop());
+        if (ev.event === 'broadcast_failed' && ev.txHex) {
+          broadcastHex = ev.txHex;
+          try {
+            const txid = await rpc('sendrawtransaction', [ev.txHex]);
+            if (txid !== ev.txid) broadcastErr = `script txid ${ev.txid} != node txid ${txid}`;
+            else code = 0;
+          } catch (e) { broadcastErr = e.message; }
+        }
+      }
+      resolve({ code, out: out.trim(), err: err.trim(), broadcastHex, broadcastErr });
+    });
   });
 }
 
@@ -99,7 +121,7 @@ function boltzCosigner(secp, boltzKeys, keyOrder, tree, getPrevout, ourPub) {
   };
 }
 
-async function claimCase(secp, mode) {
+async function claimCase(secp, mode, _keyForm, boltzBroadcast) {
   const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
   const preimage = crypto.randomBytes(32);
   const height = await rpc('getblockcount');
@@ -117,13 +139,13 @@ async function claimCase(secp, mode) {
   }, [['/claim', (d) => {
     if (d.preimage !== preimage.toString('hex')) throw new Error('bad preimage');
     return boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)(d);
-  }]]);
+  }]], boltzBroadcast);
 }
 
 // keyForm 'xonly' passes Boltz's claim key as 32 bytes, as boltz_service
 // does for rows whose key comes from the swap tree; the script must find the
 // parity that matches the lockup.
-async function refundCase(secp, mode, keyForm = 'compressed') {
+async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = 'ok') {
   const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
   const preimage = crypto.randomBytes(32);
   const height = await rpc('getblockcount');
@@ -141,8 +163,8 @@ async function refundCase(secp, mode, keyForm = 'compressed') {
     refundPublicKey: ours.publicKey.toString('hex'),
     claimPublicKey: (keyForm === 'xonly' ? boltz.publicKey.subarray(1) : boltz.publicKey).toString('hex'),
     swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, refundAddress: dest,
-    timeoutBlockHeight: timeout, currentBlockHeight: await rpc('getblockcount'),
-  }, [['/refund', boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)]]);
+    timeoutBlockHeight: timeout, currentBlockHeight: await rpc('getblockcount'), emitTxHexStdout: true,
+  }, [['/refund', boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)]], boltzBroadcast);
 }
 
 (async () => {
@@ -150,10 +172,14 @@ async function refundCase(secp, mode, keyForm = 'compressed') {
   const secp = await (zkpInit.default || zkpInit)();
   console.log(`node ${process.version}`);
   let failed = 0;
-  for (const [name, fn, mode, keyForm] of [['claim', claimCase, 'cooperative'], ['claim', claimCase, 'unilateral'],
+  for (const [name, fn, mode, keyForm, boltzBroadcast = 'ok'] of [['claim', claimCase, 'cooperative'], ['claim', claimCase, 'unilateral'],
     ['refund', refundCase, 'cooperative'], ['refund', refundCase, 'unilateral'],
-    ['refund-xonly', refundCase, 'cooperative', 'xonly'], ['refund-xonly', refundCase, 'unilateral', 'xonly']]) {
-    const r = await fn(secp, mode, keyForm);
+    ['refund-xonly', refundCase, 'cooperative', 'xonly'], ['refund-xonly', refundCase, 'unilateral', 'xonly'],
+    ['claim-boltz-fail', claimCase, 'cooperative', undefined, 'fail'],
+    ['claim-boltz-fakeid', claimCase, 'unilateral', undefined, 'fakeid'],
+    ['refund-boltz-fail', refundCase, 'unilateral', 'compressed', 'fail'],
+    ['refund-boltz-fakeid', refundCase, 'cooperative', 'compressed', 'fakeid']]) {
+    const r = await fn(secp, mode, keyForm, boltzBroadcast);
     const ok = r.code === 0 && r.broadcastHex && !r.broadcastErr;
     if (!ok) failed++;
     const v = r.broadcastHex ? bitcoin.Transaction.fromHex(r.broadcastHex) : null;

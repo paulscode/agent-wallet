@@ -69,7 +69,7 @@ LIQUID_SUBMARINE_STUCK_THRESHOLD_SECONDS: int = 3600
 #: A leg-1 reverse-swap claim broadcast but unconfirmed for longer than
 #: this means the cooperative claim is stuck. The wallet has revealed
 #: the preimage (so its LN funds are committed) and must land the L-BTC
-#: claim, so the classifier surfaces the post-timeout unilateral claim.
+#: claim, so the classifier surfaces the unilateral claim.
 LIQUID_REVERSE_CLAIM_STUCK_THRESHOLD_SECONDS: int = 3600
 
 #: Grace window after a failed cooperative-claim attempt during which
@@ -107,7 +107,8 @@ ACTION_BUMP_FEE = "bump_fee"
 # Liquid round-trip leg-2 (L-BTC→LN submarine) lockup refunds. Map to
 # POST /anonymize/sessions/{id}/liquid-recovery/submarine/{cooperative,
 # unilateral}-refund. Cooperative works anytime Boltz co-signs;
-# unilateral is the post-timeout script-path fallback.
+# unilateral is the script-path fallback: no timelock on the claim leaf, so
+# it is safe before the timeout and races Boltz's refund after it.
 ACTION_LIQUID_COOPERATIVE_REFUND = "liquid_cooperative_refund"
 ACTION_LIQUID_UNILATERAL_REFUND = "liquid_unilateral_refund"
 # Liquid round-trip leg-1 (LN→L-BTC reverse) post-timeout claim. Maps to
@@ -402,9 +403,11 @@ def _classify_status(
                     severity=SEVERITY_CRITICAL,
                     headline="Lockup timeout passed",
                     detail=(
-                        "The Boltz lockup timeout has been reached. The cooperative "
-                        "claim path may no longer succeed. Use the unilateral claim "
-                        "to spend the lockup via the swap's claim script."
+                        "The Boltz lockup timeout has been reached, so Boltz can now "
+                        "take the lockup back through its refund path. Claim now: "
+                        "the unilateral claim spends the lockup with your preimage "
+                        "and does not need Boltz, and can still succeed if Boltz "
+                        "has not refunded yet."
                     ),
                     actions=(ACTION_UNILATERAL_CLAIM, ACTION_COOPERATIVE_CLAIM),
                     metadata={
@@ -421,10 +424,11 @@ def _classify_status(
                     headline=f"Timeout imminent ({blocks_until_timeout} blocks)",
                     detail=(
                         "The Boltz lockup expires very soon. Retry the cooperative "
-                        "claim now; if it fails, the unilateral claim becomes "
-                        "available once the timeout passes."
+                        "claim now; if it fails, use the unilateral claim before the "
+                        "timeout. It does not need Boltz, and after the timeout Boltz "
+                        "can take the lockup back."
                     ),
-                    actions=(ACTION_COOPERATIVE_CLAIM,),
+                    actions=(ACTION_COOPERATIVE_CLAIM, ACTION_UNILATERAL_CLAIM),
                     metadata={
                         "blocks_until_timeout": blocks_until_timeout,
                         "timeout_block_height": timeout_height,
@@ -440,9 +444,10 @@ def _classify_status(
                     detail=(
                         "The lockup timeout is approaching but the cooperative claim "
                         "should still succeed. Retry now if the swap has been "
-                        "stuck for a while."
+                        "stuck for a while. If Boltz will not co-sign, the "
+                        "unilateral claim works without it until the timeout."
                     ),
-                    actions=(ACTION_COOPERATIVE_CLAIM,),
+                    actions=(ACTION_COOPERATIVE_CLAIM, ACTION_UNILATERAL_CLAIM),
                     metadata={
                         "blocks_until_timeout": blocks_until_timeout,
                         "timeout_block_height": timeout_height,

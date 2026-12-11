@@ -116,6 +116,45 @@ async function httpRequest(url, method, body = null) {
 }
 
 /**
+ * Hand a fully signed transaction to Boltz to broadcast, and return its txid.
+ * The txid is always computed from our own transaction, never taken from
+ * Boltz's reply, so a Boltz that reports a broadcast it did not make cannot
+ * hand us a wrong id. If Boltz cannot take it (unreachable, an error status,
+ * or a reply naming another txid), print a ``broadcast_failed`` event and
+ * exit 6: the caller then broadcasts the signed transaction through its own
+ * node, so a signed claim or refund is never thrown away. The hex goes on
+ * stdout only when the caller asked for it (``emitTxHexStdout``), and to
+ * ``BOLTZ_TX_OUT_FILE`` when that is set.
+ */
+async function broadcastViaBoltz(boltzUrl, tx, txHex, { emitTxHexStdout, onFail } = {}) {
+  const txid = tx.getId();
+  const fail = (error) => {
+    if (onFail) onFail(txHex);
+    console.log(JSON.stringify({
+      event: 'broadcast_failed',
+      txid,
+      error,
+      ...(emitTxHexStdout ? { txHex } : {}),
+    }));
+    process.exit(6);
+  };
+  let res;
+  try {
+    res = await httpRequest(`${boltzUrl}/chain/BTC/transaction`, 'POST', { hex: txHex });
+  } catch (e) {
+    return fail(`Boltz unreachable: ${e && e.message ? e.message : String(e)}`);
+  }
+  if (res.status !== 200 && res.status !== 201) {
+    return fail(`Boltz broadcast status ${res.status}: ${JSON.stringify(res.data).slice(0, 300)}`);
+  }
+  const reported = res.data && (res.data.id || res.data.txid);
+  if (reported && reported !== txid) {
+    return fail(`Boltz reported txid ${reported}, but ours is ${txid}`);
+  }
+  return txid;
+}
+
+/**
  * Sign the single script-path input again over the transaction as it
  * will be broadcast. boltz-core's construct*Transaction signs a version-1
  * transaction; we then set version 2 (and, for claims, the sequence), which
@@ -293,23 +332,7 @@ async function main() {
 
     const finalTxHex = claimTx.toHex();
 
-    const broadcastResponse = await httpRequest(
-      `${boltzUrl}/chain/BTC/transaction`,
-      'POST',
-      { hex: finalTxHex }
-    );
-
-    if (broadcastResponse.status !== 200 && broadcastResponse.status !== 201) {
-      throw new Error(
-        `Broadcast failed (${broadcastResponse.status}): ` +
-          JSON.stringify(broadcastResponse.data)
-      );
-    }
-
-    const txid =
-      broadcastResponse.data.id ||
-      broadcastResponse.data.txid ||
-      claimTx.getId();
+    const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout });
 
     console.log(JSON.stringify({
       event: 'claim_broadcast_complete',
@@ -399,23 +422,7 @@ async function main() {
 
   const finalTxHex = claimTx.toHex();
 
-  const broadcastResponse = await httpRequest(
-    `${boltzUrl}/chain/BTC/transaction`,
-    'POST',
-    { hex: finalTxHex }
-  );
-
-  if (broadcastResponse.status !== 200 && broadcastResponse.status !== 201) {
-    throw new Error(
-      `Broadcast failed (${broadcastResponse.status}): ` +
-        JSON.stringify(broadcastResponse.data)
-    );
-  }
-
-  const txid =
-    broadcastResponse.data.id ||
-    broadcastResponse.data.txid ||
-    claimTx.getId();
+  const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout });
 
   // No out-of-band fd here. This script used to probe fd 3 and write the
   // hex to it, but in Node fd 3 is always taken by its own epoll handle

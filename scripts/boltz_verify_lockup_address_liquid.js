@@ -48,6 +48,9 @@ const liquidjs = require('liquidjs-lib');
 const {
   Musig,
   SwapTreeSerializer,
+  compareTrees,
+  swapTree: buildSwapTree,
+  reverseSwapTree: buildReverseSwapTree,
   extractRefundPublicKeyFromSwapTree,
   extractClaimPublicKeyFromSwapTree,
   extractRefundPublicKeyFromReverseSwapTree,
@@ -107,6 +110,16 @@ function emit(obj) {
   }
   if (verifyLeaf === 'claim' && !claimPublicKey) {
     emit({ ok: false, reason: 'missing_fields' });
+    return;
+  }
+  // The whole tree is rebuilt from values we know and compared exactly, as
+  // Boltz's own web app does: checking only our key in one leaf let an
+  // operator choose the claim leaf's hash, the refund leaf's timeout, or add
+  // a leaf of its own.
+  const { preimageHash, timeoutBlockHeight } = input;
+  if (typeof preimageHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(preimageHash)
+      || !Number.isInteger(timeoutBlockHeight) || timeoutBlockHeight <= 0) {
+    emit({ ok: false, reason: 'missing_hash_or_timeout' });
     return;
   }
 
@@ -184,6 +197,22 @@ function emit(obj) {
     return;
   }
 
+  // Leaf scripts carry x-only keys, so either parity rebuilds the same tree.
+  let expectedTree;
+  try {
+    const build = swapType === 'reverse' ? buildReverseSwapTree : buildSwapTree;
+    expectedTree = build(
+      true, Buffer.from(preimageHash, 'hex'), claimCandidates[0], refundCandidates[0], timeoutBlockHeight,
+    );
+  } catch (e) {
+    emit({ ok: false, reason: 'tree_rebuild_failed' });
+    return;
+  }
+  if (!compareTrees(tree, expectedTree)) {
+    emit({ ok: false, reason: 'swap_tree_mismatch' });
+    return;
+  }
+
   let expectedScript;
   try {
     expectedScript = liquidjs.address.toOutputScript(lockupAddress, net);
@@ -200,7 +229,7 @@ function emit(obj) {
         const localKey = ECPair.fromPublicKey(refund);
         const keySet = swapType === 'reverse' ? [refund, claim] : [claim, refund];
         const musig = new Musig(zkp, localKey, crypto.randomBytes(32), keySet);
-        const tweaked = liquid.TaprootUtils.tweakMusig(musig, tree.tree);
+        const tweaked = liquid.TaprootUtils.tweakMusig(musig, expectedTree.tree);
         // P2TR witness program: OP_1 (0x51) push-32 (0x20) <x-only key>.
         const program = Buffer.concat([Buffer.from([0x51, 0x20]), xonly(tweaked)]);
         if (Buffer.compare(program, expectedScript) === 0) {

@@ -145,7 +145,9 @@ class TestClaimingPhase:
         assert hint.state == STATE_TIMEOUT_IMMINENT
         assert hint.severity == SEVERITY_CRITICAL
         assert ACTION_COOPERATIVE_CLAIM in hint.actions
-        assert ACTION_UNILATERAL_CLAIM not in hint.actions  # timeout not yet passed
+        # The claim leaf has no timelock: before the timeout is when the
+        # unilateral claim is safe, so it is offered alongside the retry.
+        assert ACTION_UNILATERAL_CLAIM in hint.actions
 
     def test_timeout_warning_yellow(self):
         swap = _make_swap(status=SwapStatus.CLAIMING, timeout_block_height=800_020)

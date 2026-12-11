@@ -34,6 +34,9 @@ const {
   Musig,
   TaprootUtils,
   SwapTreeSerializer,
+  compareTrees,
+  swapTree: buildSwapTree,
+  reverseSwapTree: buildReverseSwapTree,
   extractRefundPublicKeyFromSwapTree,
   extractClaimPublicKeyFromSwapTree,
   extractClaimPublicKeyFromReverseSwapTree,
@@ -74,6 +77,8 @@ function emit(obj) {
     lockupAddress,
     network,
     verifyLeaf = 'refund',
+    preimageHash,
+    timeoutBlockHeight,
   } = input;
   if (!swapTree || !refundPublicKey || !lockupAddress) {
     emit({ ok: false, reason: 'missing_fields' });
@@ -85,6 +90,16 @@ function emit(obj) {
   }
   if (verifyLeaf === 'claim' && !claimPublicKey) {
     emit({ ok: false, reason: 'missing_claim_key' });
+    return;
+  }
+  // The whole tree is rebuilt from values we know and compared exactly, as
+  // Boltz's own web app does. Checking only our key in one leaf let a
+  // malicious operator choose the claim leaf's hash (a submarine claim leaf
+  // with a preimage it knows can take our lockup without paying our
+  // invoice), the refund leaf's timeout, or add a leaf of its own.
+  if (typeof preimageHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(preimageHash)
+      || !Number.isInteger(timeoutBlockHeight) || timeoutBlockHeight <= 0) {
+    emit({ ok: false, reason: 'missing_hash_or_timeout' });
     return;
   }
 
@@ -161,6 +176,25 @@ function emit(obj) {
 
   // The local key passed to Musig does not affect the aggregate address;
   // use the (public-only) refund key so no secret is needed here.
+  // Leaf scripts carry x-only keys, so either parity rebuilds the same tree.
+  const as33 = (b) => (b.length === 33 ? b : Buffer.concat([Buffer.from([0x02]), b]));
+  let expectedTree;
+  try {
+    const hash = Buffer.from(preimageHash, 'hex');
+    expectedTree = verifyLeaf === 'claim'
+      // Reverse: we claim with our key, Boltz refunds after the timeout.
+      ? buildReverseSwapTree(false, hash, as33(Buffer.from(claimPublicKey, 'hex')), as33(refundBuf), timeoutBlockHeight)
+      // Submarine: Boltz claims with the preimage, we refund after the timeout.
+      : buildSwapTree(false, hash, claimCandidates[0], as33(refundBuf), timeoutBlockHeight);
+  } catch (e) {
+    emit({ ok: false, reason: 'tree_rebuild_failed' });
+    return;
+  }
+  if (!compareTrees(tree, expectedTree)) {
+    emit({ ok: false, reason: 'swap_tree_mismatch' });
+    return;
+  }
+
   const refund33 = refundBuf.length === 33 ? refundBuf : Buffer.concat([Buffer.from([0x02]), refundBuf]);
   const localKey = ECPair.fromPublicKey(refund33);
 
@@ -175,7 +209,7 @@ function emit(obj) {
   for (const claim of claimCandidates) {
     try {
       const musig = new Musig(secp, localKey, crypto.randomBytes(32), orderKeySet(claim));
-      const tweaked = TaprootUtils.tweakMusig(musig, tree.tree);
+      const tweaked = TaprootUtils.tweakMusig(musig, expectedTree.tree);
       const p2tr = payments.p2tr({ pubkey: xonly(tweaked), network: net });
       if (p2tr.address === lockupAddress) {
         emit({ ok: true, derivedAddress: p2tr.address });

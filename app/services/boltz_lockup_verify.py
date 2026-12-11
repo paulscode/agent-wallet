@@ -4,6 +4,13 @@ This lives outside the anonymize package so BOTH the anonymize submarine
 path (``app.services.anonymize.boltz_egress``) and the mainline /
 Braiins-deposit submarine path (``app.services.boltz_service``) can call
 a single implementation.
+
+Every verifier rebuilds the whole swap tree from values the wallet knows (the
+payment hash, our key, the operator's key and the agreed timeout) and requires
+the operator's tree to match it exactly before checking the lockup address,
+as Boltz's own web app does. Without that, an operator could choose the claim
+leaf's hash (taking a submarine lockup without paying our invoice), the
+refund leaf's timeout, or add a leaf of its own.
 """
 
 from __future__ import annotations
@@ -48,6 +55,8 @@ def verify_liquid_lockup_address(
     network: str,
     swap_type: str,
     verify_leaf: str,
+    preimage_hash_hex: str,
+    timeout_block_height: int,
     refund_public_key_hex: str | None = None,
     claim_public_key_hex: str | None = None,
     asset_id_hex: str | None = None,
@@ -77,6 +86,8 @@ def verify_liquid_lockup_address(
         "network": network,
         "swapType": "reverse" if swap_type == "reverse" else "submarine",
         "verifyLeaf": "claim" if verify_leaf == "claim" else "refund",
+        "preimageHash": preimage_hash_hex,
+        "timeoutBlockHeight": timeout_block_height,
     }
     if refund_public_key_hex:
         payload["refundPublicKey"] = refund_public_key_hex
@@ -114,6 +125,8 @@ def verify_reverse_lockup_address(
     refund_public_key_hex: str | None,
     lockup_address: str,
     network: str,
+    preimage_hash_hex: str,
+    timeout_block_height: int,
 ) -> tuple[bool, str]:
     """Verify a reverse-swap lockup address commits to the swap tree + our
     claim key BEFORE the wallet pays the swap's hold invoice.
@@ -138,6 +151,8 @@ def verify_reverse_lockup_address(
         "lockupAddress": lockup_address,
         "network": network,
         "verifyLeaf": "claim",
+        "preimageHash": preimage_hash_hex,
+        "timeoutBlockHeight": timeout_block_height,
     }
     try:
         result = subprocess.run(
@@ -182,6 +197,9 @@ def verify_submarine_lockup_address(
     refund_public_key_hex: str,
     lockup_address: str,
     network: str,
+    preimage_hash_hex: str,
+    timeout_block_height: int,
+    claim_public_key_hex: str | None = None,
 ) -> tuple[bool, str]:
     """Verify a submarine lockup address commits to the swap tree + our
     refund key BEFORE the wallet funds it.
@@ -199,12 +217,16 @@ def verify_submarine_lockup_address(
     script = Path(scripts_dir()) / "boltz_verify_lockup_address.js"
     if not script.is_file():
         return False, "verifier_script_missing"
-    payload = {
+    payload: dict[str, Any] = {
         "swapTree": swap_tree_json,
         "refundPublicKey": refund_public_key_hex,
         "lockupAddress": lockup_address,
         "network": network,
+        "preimageHash": preimage_hash_hex,
+        "timeoutBlockHeight": timeout_block_height,
     }
+    if claim_public_key_hex:
+        payload["claimPublicKey"] = claim_public_key_hex
     try:
         result = subprocess.run(
             ["node", str(script)],

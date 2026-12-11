@@ -444,6 +444,8 @@ class AnonymizeBoltzClient:
             refund_public_key_hex=data.get("refundPublicKey"),
             lockup_address=str(lockup_address),
             network=settings.bitcoin_network,
+            preimage_hash_hex=preimage_hash_hex,
+            timeout_block_height=data.get("timeoutBlockHeight"),
         )
         if not ok:
             logger.error(
@@ -579,11 +581,22 @@ class AnonymizeBoltzClient:
         swap_tree_json = data.get("swapTree")
         if not lockup_address or not swap_tree_json:
             return None, "Boltz submarine response missing address/swapTree"
+        # The tree must commit to OUR invoice's payment hash: a claim leaf
+        # with a hash whose preimage the operator knows would let it take the
+        # lockup without paying the invoice.
+        from app.core.bolt11 import payment_hash_from_bolt11
+
+        submarine_payment_hash = payment_hash_from_bolt11(invoice)
+        if submarine_payment_hash is None:
+            return None, "cannot read the payment hash from the invoice"
         ok, reason = verify_submarine_lockup_address(
             swap_tree_json=swap_tree_json,
             refund_public_key_hex=refund_public_key_hex,
             lockup_address=str(lockup_address),
             network=settings.bitcoin_network,
+            preimage_hash_hex=submarine_payment_hash,
+            timeout_block_height=data.get("timeoutBlockHeight"),
+            claim_public_key_hex=data.get("claimPublicKey"),
         )
         if not ok:
             logger.error(

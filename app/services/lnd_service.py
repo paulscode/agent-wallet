@@ -239,6 +239,22 @@ def _is_onion_url(url: str) -> bool:
         return False
 
 
+def _already_published(message: str) -> bool:
+    """True when a publish error only says the node already has the tx."""
+    m = message.lower()
+    return any(
+        k in m
+        for k in (
+            "already exists",
+            "already in mempool",
+            "already have transaction",
+            "txn-already-known",
+            "txn-already-in-mempool",
+            "transaction already in block chain",
+        )
+    )
+
+
 class LNDService:
     """Service for communicating with LND REST API."""
 
@@ -994,6 +1010,35 @@ class LNDService:
         return {"address": data.get("address", ""), "address_type": address_type}, None
 
     # ─── Transactions & Payments ──────────────────────────────────────
+
+    async def publish_transaction(self, tx_hex: str) -> tuple[bool, Optional[str]]:
+        """Broadcast a fully signed transaction through LND's own node
+        (walletrpc ``PublishTransaction``).
+
+        Used for Boltz claims and refunds so the wallet does not depend on
+        Boltz alone to broadcast them: a Boltz that is down, or that reports
+        a broadcast it did not make, cannot strand a signed transaction.
+        Publishing a transaction the node already has (it was broadcast
+        through Boltz first) counts as success. Returns ``(ok, error)``.
+        """
+        try:
+            raw = bytes.fromhex(tx_hex)
+        except ValueError:
+            return False, "tx hex is not valid hex"
+        data, error = await self._request(
+            "POST",
+            "/v2/wallet/tx",
+            json={"tx_hex": base64.b64encode(raw).decode("ascii")},
+            # One attempt: this is a second broadcast path beside Boltz, and
+            # a caller that needs it to succeed reports the error.
+            idempotent=False,
+        )
+        if error:
+            return (True, None) if _already_published(error) else (False, error)
+        publish_error = str((data or {}).get("publish_error") or "")
+        if publish_error and not _already_published(publish_error):
+            return False, publish_error
+        return True, None
 
     async def get_recent_payments(self, max_payments: int = 20) -> tuple[Optional[list[PaymentInfo]], Optional[str]]:
         """Get recent outgoing lightning payments."""

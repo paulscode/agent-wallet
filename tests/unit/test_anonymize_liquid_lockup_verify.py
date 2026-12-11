@@ -70,11 +70,20 @@ function verify(e){
   const revS = SwapTreeSerializer.serializeSwapTree(rev);
 
   const out = {
-    sub_good: verify({swapTree: subS, refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), lockupAddress: subA, network: 'regtest', verifyLeaf: 'refund', swapType: 'submarine'}),
-    sub_foreign_refund: verify({swapTree: subS, refundPublicKey: foreign.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), lockupAddress: subA, network: 'regtest', verifyLeaf: 'refund', swapType: 'submarine'}),
-    rev_good: verify({swapTree: revS, refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), lockupAddress: revA, network: 'regtest', verifyLeaf: 'claim', swapType: 'reverse'}),
-    rev_foreign_claim: verify({swapTree: revS, refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: foreign.publicKey.toString('hex'), lockupAddress: revA, network: 'regtest', verifyLeaf: 'claim', swapType: 'reverse'}),
+    sub_good: verify({swapTree: subS, refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), lockupAddress: subA, network: 'regtest', verifyLeaf: 'refund', swapType: 'submarine', preimageHash: ph.toString('hex'), timeoutBlockHeight: 1000}),
+    sub_foreign_refund: verify({swapTree: subS, refundPublicKey: foreign.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), lockupAddress: subA, network: 'regtest', verifyLeaf: 'refund', swapType: 'submarine', preimageHash: ph.toString('hex'), timeoutBlockHeight: 1000}),
+    rev_good: verify({swapTree: revS, refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), lockupAddress: revA, network: 'regtest', verifyLeaf: 'claim', swapType: 'reverse', preimageHash: ph.toString('hex'), timeoutBlockHeight: 1000}),
+    rev_foreign_claim: verify({swapTree: revS, refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: foreign.publicKey.toString('hex'), lockupAddress: revA, network: 'regtest', verifyLeaf: 'claim', swapType: 'reverse', preimageHash: ph.toString('hex'), timeoutBlockHeight: 1000}),
   };
+  // Operator-chosen hash or timeout, each with its own matching address.
+  const evil = (t, type) => confAddr(progFor(zkp, t, claim, refund, type), blind, net);
+  const subH = swapTree(true, crypto.randomBytes(32), claim.publicKey, refund.publicKey, 1000);
+  const subT = swapTree(true, ph, claim.publicKey, refund.publicKey, 5000);
+  const revH = reverseSwapTree(true, crypto.randomBytes(32), claim.publicKey, refund.publicKey, 1000);
+  const common = { refundPublicKey: refund.publicKey.toString('hex'), claimPublicKey: claim.publicKey.toString('hex'), network: 'regtest', preimageHash: ph.toString('hex'), timeoutBlockHeight: 1000 };
+  out.sub_other_hash = verify({ ...common, swapTree: SwapTreeSerializer.serializeSwapTree(subH), lockupAddress: evil(subH, 'submarine'), verifyLeaf: 'refund', swapType: 'submarine' });
+  out.sub_other_timeout = verify({ ...common, swapTree: SwapTreeSerializer.serializeSwapTree(subT), lockupAddress: evil(subT, 'submarine'), verifyLeaf: 'refund', swapType: 'submarine' });
+  out.rev_other_hash = verify({ ...common, swapTree: SwapTreeSerializer.serializeSwapTree(revH), lockupAddress: evil(revH, 'reverse'), verifyLeaf: 'claim', swapType: 'reverse' });
   process.stdout.write(JSON.stringify(out));
 })().catch(e => { process.stderr.write(String(e)); process.exit(1); });
 """
@@ -114,3 +123,7 @@ def test_liquid_lockup_verifier_roundtrip_against_boltz_core() -> None:
     assert out["sub_foreign_refund"]["reason"] == "refund_leaf_mismatch"
     assert out["rev_foreign_claim"]["ok"] is False
     assert out["rev_foreign_claim"]["reason"] == "claim_leaf_mismatch"
+    # The tree is rebuilt from our hash and the agreed timeout: a claim leaf
+    # with the operator's own hash, or another timeout, is refused.
+    for case in ("sub_other_hash", "sub_other_timeout", "rev_other_hash"):
+        assert out[case] == {"ok": False, "reason": "swap_tree_mismatch"}, (case, out[case])

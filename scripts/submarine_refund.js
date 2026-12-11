@@ -115,6 +115,45 @@ async function httpRequest(url, method, body = null) {
 }
 
 /**
+ * Hand a fully signed transaction to Boltz to broadcast, and return its txid.
+ * The txid is always computed from our own transaction, never taken from
+ * Boltz's reply, so a Boltz that reports a broadcast it did not make cannot
+ * hand us a wrong id. If Boltz cannot take it (unreachable, an error status,
+ * or a reply naming another txid), print a ``broadcast_failed`` event and
+ * exit 6: the caller then broadcasts the signed transaction through its own
+ * node, so a signed claim or refund is never thrown away. The hex goes on
+ * stdout only when the caller asked for it (``emitTxHexStdout``), and to
+ * ``BOLTZ_TX_OUT_FILE`` when that is set.
+ */
+async function broadcastViaBoltz(boltzUrl, tx, txHex, { emitTxHexStdout, onFail } = {}) {
+  const txid = tx.getId();
+  const fail = (error) => {
+    if (onFail) onFail(txHex);
+    console.log(JSON.stringify({
+      event: 'broadcast_failed',
+      txid,
+      error,
+      ...(emitTxHexStdout ? { txHex } : {}),
+    }));
+    process.exit(6);
+  };
+  let res;
+  try {
+    res = await httpRequest(`${boltzUrl}/chain/BTC/transaction`, 'POST', { hex: txHex });
+  } catch (e) {
+    return fail(`Boltz unreachable: ${e && e.message ? e.message : String(e)}`);
+  }
+  if (res.status !== 200 && res.status !== 201) {
+    return fail(`Boltz broadcast status ${res.status}: ${JSON.stringify(res.data).slice(0, 300)}`);
+  }
+  const reported = res.data && (res.data.id || res.data.txid);
+  if (reported && reported !== txid) {
+    return fail(`Boltz reported txid ${reported}, but ours is ${txid}`);
+  }
+  return txid;
+}
+
+/**
  * Sign the single script-path input again over the transaction as it
  * will be broadcast. boltz-core's construct*Transaction signs a version-1
  * transaction; we then set version 2 (and, for claims, the sequence), which
@@ -246,6 +285,10 @@ async function main() {
     socksProxy,
     network,
     feeRate, // sat/vB; defaults to 2
+    // When true, the refund-tx hex is included on the stdout event (and on
+    // a ``broadcast_failed`` event) so the caller can broadcast it itself.
+    // The anonymize wrapper leaves it off and uses BOLTZ_TX_OUT_FILE.
+    emitTxHexStdout = false,
   } = input;
 
   const refundFeeRate = Number.isFinite(feeRate) && feeRate > 0
@@ -384,20 +427,9 @@ async function main() {
     refundTx.ins[0].witness = [finalSig];
 
     const finalTxHex = refundTx.toHex();
-    const broadcast = await httpRequest(
-      `${boltzUrl}/chain/BTC/transaction`,
-      'POST',
-      { hex: finalTxHex }
-    );
-    if (broadcast.status !== 200 && broadcast.status !== 201) {
-      throw new Error(
-        `Refund broadcast failed (${broadcast.status}): `
-          + JSON.stringify(broadcast.data)
-      );
-    }
-    const txid =
-      (broadcast.data && (broadcast.data.id || broadcast.data.txid)) ||
-      refundTx.getId();
+    const txid = await broadcastViaBoltz(boltzUrl, refundTx, finalTxHex, {
+      emitTxHexStdout, onFail: maybeWriteFd3,
+    });
 
     maybeWriteFd3(finalTxHex);
     console.log(JSON.stringify({
@@ -405,6 +437,7 @@ async function main() {
       mode: 'cooperative',
       swapId,
       txid,
+      ...(emitTxHexStdout ? { txHex: finalTxHex } : {}),
     }));
     return;
   }
@@ -475,26 +508,16 @@ async function main() {
     resignScriptPath(refundTx, swapOutput, keys, tree.refundLeaf);
 
     const finalTxHex = refundTx.toHex();
-    const broadcast = await httpRequest(
-      `${boltzUrl}/chain/BTC/transaction`,
-      'POST',
-      { hex: finalTxHex }
-    );
-    if (broadcast.status !== 200 && broadcast.status !== 201) {
-      throw new Error(
-        `Unilateral refund broadcast failed (${broadcast.status}): `
-          + JSON.stringify(broadcast.data)
-      );
-    }
-    const txid =
-      (broadcast.data && (broadcast.data.id || broadcast.data.txid)) ||
-      refundTx.getId();
+    const txid = await broadcastViaBoltz(boltzUrl, refundTx, finalTxHex, {
+      emitTxHexStdout, onFail: maybeWriteFd3,
+    });
     maybeWriteFd3(finalTxHex);
     console.log(JSON.stringify({
       event: 'submarine_refund_broadcast',
       mode: 'unilateral',
       swapId,
       txid,
+      ...(emitTxHexStdout ? { txHex: finalTxHex } : {}),
     }));
     return;
   }

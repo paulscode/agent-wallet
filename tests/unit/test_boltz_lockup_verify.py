@@ -48,6 +48,8 @@ def _call_submarine():
         refund_public_key_hex="aa" * 32,
         lockup_address="bc1ptest",
         network="regtest",
+        preimage_hash_hex="ab" * 32,
+        timeout_block_height=900_100,
     )
 
 
@@ -58,6 +60,8 @@ def _call_reverse():
         refund_public_key_hex="bb" * 32,
         lockup_address="bc1ptest",
         network="regtest",
+        preimage_hash_hex="ab" * 32,
+        timeout_block_height=900_100,
     )
 
 
@@ -66,6 +70,8 @@ def _call_liquid():
         swap_tree={"claimLeaf": {}, "refundLeaf": {}},
         lockup_address="el1ptest",
         network="liquidregtest",
+        preimage_hash_hex="ab" * 32,
+        timeout_block_height=900_100,
         swap_type="submarine",
         verify_leaf="refund",
         refund_public_key_hex="aa" * 32,
@@ -186,6 +192,8 @@ class TestPayloadShape:
             swap_tree={"claimLeaf": {}, "refundLeaf": {}},
             lockup_address="el1ptest",
             network="liquidregtest",
+            preimage_hash_hex="ab" * 32,
+            timeout_block_height=900_100,
             swap_type="reverse",
             verify_leaf="claim",
             claim_public_key_hex="dd" * 32,

@@ -123,6 +123,7 @@ class _FakeSubmarineSwap:
     expected_amount_sat: int
     swap_tree: object = None
     claim_public_key_hex: str = "02" + "cc" * 32
+    timeout_block_height: int = 1_000
 
 
 @pytest.fixture(autouse=True)

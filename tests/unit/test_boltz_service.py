@@ -2421,9 +2421,16 @@ class TestCreateSubmarineSwap:
             "lnbcrt100u...": 10_000,
             "lnbcrt...": 500_000,
         }
-        with patch(
-            "app.core.bolt11.principal_sats_from_bolt11",
-            side_effect=lambda inv: mapping.get(inv),
+        with (
+            patch(
+                "app.core.bolt11.principal_sats_from_bolt11",
+                side_effect=lambda inv: mapping.get(inv),
+            ),
+            # The lockup verifier now needs the invoice's payment hash.
+            patch(
+                "app.core.bolt11.payment_hash_from_bolt11",
+                side_effect=lambda inv: "ab" * 32 if inv in mapping else None,
+            ),
         ):
             yield
 
@@ -2830,23 +2837,6 @@ class TestRetryUnilateralClaim:
         )
 
     @pytest.mark.asyncio
-    async def test_refuses_when_timeout_not_passed(self, db_session):
-        svc = BoltzSwapService()
-        swap = self._make_swap(timeout_block_height=800_100)
-        db_session.add(swap)
-        await db_session.commit()
-
-        with patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock) as mock_lockup:
-            txid, err = await svc.retry_unilateral_claim(
-                db_session,
-                swap,
-                btc_tip_height=800_000,
-            )
-        assert txid is None
-        assert "timeout has not passed" in err
-        mock_lockup.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_success_post_timeout(self, db_session):
         svc = BoltzSwapService()
         swap = self._make_swap(timeout_block_height=800_000)
@@ -2892,40 +2882,51 @@ class TestRetryUnilateralClaim:
         assert txid is None
         assert "only valid" in err
 
+    def _claim_patches(self, svc):
+        return (
+            patch.object(
+                svc,
+                "get_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=("020000...", None),
+            ),
+            patch.object(
+                svc,
+                "unilateral_claim",
+                new_callable=AsyncMock,
+                return_value=("uni_txid", None),
+            ),
+        )
+
     @pytest.mark.asyncio
-    async def test_missing_timeout_height_rejected(self, db_session):
+    async def test_claims_before_timeout(self, db_session):
+        """The claim leaf has no timelock: before the timeout Boltz cannot
+        take the lockup back, so this is the safe window, not a refusal."""
+        svc = BoltzSwapService()
+        swap = self._make_swap(timeout_block_height=800_100)
+        db_session.add(swap)
+        await db_session.commit()
+        lockup, claim = self._claim_patches(svc)
+        with lockup, claim as mock_claim:
+            txid, err = await svc.retry_unilateral_claim(db_session, swap, btc_tip_height=800_000)
+        assert err is None
+        assert txid == "uni_txid"
+        mock_claim.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_claims_without_tip_or_timeout(self, db_session):
+        """The tip and the timeout only feed the post-timeout warning, so
+        neither being unknown blocks the claim."""
         svc = BoltzSwapService()
         swap = self._make_swap(timeout_block_height=None)
         db_session.add(swap)
         await db_session.commit()
+        lockup, claim = self._claim_patches(svc)
+        with lockup, claim:
+            txid, err = await svc.retry_unilateral_claim(db_session, swap, btc_tip_height=None)
+        assert err is None
+        assert txid == "uni_txid"
 
-        txid, err = await svc.retry_unilateral_claim(
-            db_session,
-            swap,
-            btc_tip_height=900_000,
-        )
-        assert txid is None
-        assert "no recorded timeout" in err
-
-    @pytest.mark.asyncio
-    async def test_missing_tip_height_fails_closed(self, db_session):
-        """a None chain tip can't verify the timeout has passed, so
-        the unilateral claim must be refused (fail closed) rather than
-        silently bypassing the timeout guard."""
-        svc = BoltzSwapService()
-        swap = self._make_swap(timeout_block_height=800_000)
-        db_session.add(swap)
-        await db_session.commit()
-
-        with patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock) as mock_lockup:
-            txid, err = await svc.retry_unilateral_claim(
-                db_session,
-                swap,
-                btc_tip_height=None,
-            )
-        assert txid is None
-        assert "tip is unavailable" in err.lower()
-        mock_lockup.assert_not_called()
 
 
 class TestUnilateralRefundSubmarine:
@@ -3025,6 +3026,43 @@ class TestUnilateralRefundSubmarine:
             )
         assert err is None
         assert json.loads(captured["input"])["claimPublicKey"] == "02" + "ee" * 32
+
+    @pytest.mark.asyncio
+    async def test_stored_tree_key_wins_over_boltz_status(self):
+        """For rows without the key, the claim leaf of the tree stored (and
+        verified) at creation is used before anything Boltz says now: a
+        Boltz that will not cooperate must not be able to swap in a wrong
+        key and disable the refund."""
+        svc = BoltzSwapService()
+        swap = self._make_swap(boltz_claim_pub=None)
+        tree_key = "77" * 32
+        swap.boltz_swap_tree_json = {
+            "claimLeaf": {"version": 192, "output": "a914" + "11" * 20 + "8820" + tree_key + "ac"},
+            "refundLeaf": {"version": 192, "output": "00"},
+        }
+        captured: dict = {}
+        with (
+            patch.object(
+                svc,
+                "get_submarine_swap_info",
+                new_callable=AsyncMock,
+                return_value=({"claimPublicKey": "02" + "ee" * 32}, None),
+            ) as mock_info,
+            patch.object(
+                svc,
+                "get_submarine_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=("020000...", None),
+            ),
+            patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
+            self._capturing_subprocess(captured),
+        ):
+            txid, err = await svc.unilateral_refund_submarine(
+                swap, refund_address="bcrt1qrefund", btc_tip_height=800_001
+            )
+        assert err is None
+        assert json.loads(captured["input"])["claimPublicKey"] == tree_key
+        mock_info.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_refuses_without_any_claim_pubkey(self):
@@ -3701,3 +3739,115 @@ class TestVerifyClaimOutput:
         assert "claim output validation failed" in result
         assert "output script mismatch" in result
         alert.assert_awaited_once()
+
+
+# ─── Script results: own txid, own broadcast through LND ───────────────
+
+
+class TestFinishBoltzScript:
+    """Every signed claim/refund is also published through our LND, and
+    when Boltz could not take it (exit 6, ``broadcast_failed``) LND is the
+    broadcast. The txid must be the transaction's own; for claims the
+    destination check runs before we broadcast anything ourselves."""
+
+    @staticmethod
+    def _tx():
+        from app.services.anonymize.txpolicy import compute_txid_from_hex
+        from tests.unit.test_anonymize_cooperative_claim import _build_valid_claim_tx
+
+        tx_hex = _build_valid_claim_tx()
+        return tx_hex, compute_txid_from_hex(tx_hex)
+
+    @staticmethod
+    def _swap():
+        swap = MagicMock()
+        swap.boltz_swap_id = "finish-test"
+        return swap
+
+    async def _run(self, svc, *, returncode, event, publish=(True, None), verr=None):
+        stdout = json.dumps(event).encode()
+        with (
+            patch(
+                "app.services.lnd_service.lnd_service.publish_transaction",
+                new_callable=AsyncMock,
+                return_value=publish,
+            ) as mock_publish,
+            patch.object(svc, "_verify_claim_output", new_callable=AsyncMock, return_value=verr) as mock_verify,
+        ):
+            result = await svc._finish_boltz_script(
+                self._swap(),
+                label="Claim script",
+                returncode=returncode,
+                stdout_bytes=stdout,
+                stderr_bytes=b"",
+                verify_claim=True,
+            )
+        return result, mock_publish, mock_verify
+
+    @pytest.mark.asyncio
+    async def test_success_is_also_published_through_lnd(self):
+        tx_hex, txid = self._tx()
+        (got_txid, got_hex, err), publish, verify = await self._run(
+            BoltzSwapService(),
+            returncode=0,
+            event={"event": "claim_broadcast_complete", "txid": txid, "txHex": tx_hex},
+        )
+        assert err is None and got_txid == txid and got_hex == tx_hex
+        verify.assert_awaited_once()
+        publish.assert_awaited_once_with(tx_hex)
+
+    @pytest.mark.asyncio
+    async def test_boltz_broadcast_failure_falls_back_to_lnd(self):
+        tx_hex, txid = self._tx()
+        (got_txid, _, err), publish, _ = await self._run(
+            BoltzSwapService(),
+            returncode=6,
+            event={"event": "broadcast_failed", "txid": txid, "txHex": tx_hex, "error": "Boltz unreachable"},
+        )
+        assert err is None and got_txid == txid
+        publish.assert_awaited_once_with(tx_hex)
+
+    @pytest.mark.asyncio
+    async def test_boltz_and_lnd_both_failing_is_an_error(self):
+        tx_hex, txid = self._tx()
+        (got_txid, _, err), _, _ = await self._run(
+            BoltzSwapService(),
+            returncode=6,
+            event={"event": "broadcast_failed", "txid": txid, "txHex": tx_hex, "error": "Boltz unreachable"},
+            publish=(False, "LND 500: no route"),
+        )
+        assert got_txid is None
+        assert "Boltz did not broadcast" in err and "LND" in err
+
+    @pytest.mark.asyncio
+    async def test_txid_that_is_not_the_transactions_is_refused(self):
+        tx_hex, _ = self._tx()
+        (got_txid, _, err), publish, _ = await self._run(
+            BoltzSwapService(),
+            returncode=0,
+            event={"event": "claim_broadcast_complete", "txid": "ff" * 32, "txHex": tx_hex},
+        )
+        assert got_txid is None and "whose txid is" in err
+        publish.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_claim_failing_the_destination_check_is_not_broadcast_by_us(self):
+        tx_hex, txid = self._tx()
+        (got_txid, _, err), publish, _ = await self._run(
+            BoltzSwapService(),
+            returncode=6,
+            event={"event": "broadcast_failed", "txid": txid, "txHex": tx_hex, "error": "x"},
+            verr="claim tx output cross-check failed",
+        )
+        assert got_txid is None and "cross-check" in err
+        publish.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_other_script_failures_stay_failures(self):
+        (got_txid, _, err), publish, _ = await self._run(
+            BoltzSwapService(),
+            returncode=1,
+            event={"error": "boom"},
+        )
+        assert got_txid is None and "failed (exit 1)" in err
+        publish.assert_not_called()

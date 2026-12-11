@@ -107,5 +107,12 @@ def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None
         "refund/unilateral",
         "refund-xonly/cooperative",
         "refund-xonly/unilateral",
+        # Boltz rejects the broadcast, or claims one it did not make: the
+        # script exits 6 with the signed tx and its own txid, and the node
+        # accepts that tx when the harness broadcasts it (as LND does).
+        "claim-boltz-fail/cooperative",
+        "claim-boltz-fakeid/unilateral",
+        "refund-boltz-fail/unilateral",
+        "refund-boltz-fakeid/cooperative",
     ):
         assert f"PASS {case}" in report, report

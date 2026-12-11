@@ -48,6 +48,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.bolt11 import payment_hash_from_bolt11
 from app.core.config import settings
 from app.models.anonymize_session import (
     ANONYMIZE_TERMINAL_STATUSES,
@@ -403,6 +404,9 @@ async def initiate_residual_recovery(
         refund_public_key_hex=refund_pub_hex,
         claim_public_key_hex=swap.claim_public_key_hex,
         asset_id_hex=deps.lbtc_asset_id.hex(),
+        # The claim leaf must commit to OUR invoice's payment hash.
+        preimage_hash_hex=payment_hash_from_bolt11(invoice) or "",
+        timeout_block_height=swap.timeout_block_height,
     )
     if not ok:
         raise ResidualRecoveryError(f"liquid residual lockup verification failed: {reason}")

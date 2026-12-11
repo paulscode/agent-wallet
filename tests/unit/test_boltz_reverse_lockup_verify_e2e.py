@@ -55,8 +55,23 @@ const xonly = (b) => (b.length === 33 ? b.slice(1) : b);
     refundPublicKey: refund33.toString('hex'),
     claimPublicKey: claim33.toString('hex'),
     lockupAddress, network: 'bitcoin', verifyLeaf: 'claim',
+    preimageHash: preimageHash.toString('hex'), timeoutBlockHeight: 800000,
   });
-  process.stdout.write(execFileSync('node', ['boltz_verify_lockup_address.js'], { input: payload, cwd: process.cwd() }).toString());
+  const run = (p) => JSON.parse(execFileSync('node', ['boltz_verify_lockup_address.js'], { input: JSON.stringify(p), cwd: process.cwd() }).toString());
+  const base = JSON.parse(payload);
+  // A tree with the operator's own hash (it would settle our hold invoice
+  // with a preimage we cannot use) or another timeout, each with its own
+  // matching address, must be refused.
+  const evil = (t) => {
+    const m = new Musig(secp, ECPair.fromPublicKey(refund33), crypto.randomBytes(32), [refund33, claim33]);
+    return { ...base, swapTree: SwapTreeSerializer.serializeSwapTree(t),
+      lockupAddress: payments.p2tr({ pubkey: xonly(Buffer.from(TaprootUtils.tweakMusig(m, t.tree))), network: networks.bitcoin }).address };
+  };
+  process.stdout.write(JSON.stringify({
+    genuine: run(base),
+    otherHash: run(evil(reverseSwapTree(false, crypto.randomBytes(32), claimKey.publicKey, refundKey.publicKey, 800000))),
+    otherTimeout: run(evil(reverseSwapTree(false, preimageHash, claimKey.publicKey, refundKey.publicKey, 800001))),
+  }));
 })().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });
 """
 
@@ -74,8 +89,13 @@ def test_reverse_lockup_verifier_accepts_real_reverse_tree() -> None:
         timeout=90,
     )
     assert proc.returncode == 0, proc.stderr
-    result = json.loads(proc.stdout.strip())
+    results = json.loads(proc.stdout.strip())
+    result = results["genuine"]
     # The crux: a reverse tree must extract cleanly (NOT claim_extract_failed)
     # and reconstruct the matching lockup address.
     assert result.get("ok") is True, result
     assert result.get("derivedAddress")
+    # The tree is rebuilt from our hash and the agreed timeout and compared
+    # exactly, so an operator-chosen hash or timeout is refused.
+    assert results["otherHash"] == {"ok": False, "reason": "swap_tree_mismatch"}
+    assert results["otherTimeout"] == {"ok": False, "reason": "swap_tree_mismatch"}
