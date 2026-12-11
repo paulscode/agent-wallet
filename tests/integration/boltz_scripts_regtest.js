@@ -21,7 +21,20 @@ bitcoin.initEccLib(ecc);
 const ECPair = ECPairFactory(ecc);
 const net = Networks.bitcoinRegtest;
 
-function rpc(method, params = [], wallet = '') {
+// Retries a dropped connection: under a parallel test run the node's RPC can
+// reset or refuse a connection briefly. RPC errors are not retried.
+async function rpc(method, params = [], wallet = '') {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rpcOnce(method, params, wallet);
+    } catch (e) {
+      if (!e.code || attempt >= 5) throw e;
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+    }
+  }
+}
+
+function rpcOnce(method, params, wallet) {
   const body = JSON.stringify({ jsonrpc: '1.0', id: 1, method, params });
   return new Promise((resolve, reject) => {
     const r = http.request({ host: '127.0.0.1', port: rpcPort, path: wallet ? `/wallet/${wallet}` : '/', method: 'POST',
