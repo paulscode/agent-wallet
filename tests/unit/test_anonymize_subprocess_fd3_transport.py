@@ -3,7 +3,10 @@
 
 Python-side static verification that the JS script:
 
-* Writes the claim-tx hex to fd 3, not stdout.
+* Never writes to fd 3. In Node that is the runtime's own epoll handle
+  unless the parent passes one, so the write failed and the claim script
+  exited 3 after a successful broadcast. The hex goes on stdout only when
+  the caller asks (``emitTxHexStdout``), or to ``BOLTZ_TX_OUT_FILE``.
 * Stdout carries only structured event lines.
 * Locks child_process so a grandchild spawn cannot escape the sandbox.
 
@@ -29,11 +32,12 @@ JS_SCRIPT = REPO / "scripts" / "boltz_claim.js"
 SUBMARINE_REFUND_JS = REPO / "scripts" / "submarine_refund.js"
 
 
-def test_js_script_writes_hex_to_fd_3() -> None:
-    """The cooperative claim-tx hex goes to fd 3, not stdout."""
+def test_js_script_never_writes_fd_3() -> None:
+    """No fd-3 write: it failed in every caller and turned a broadcast
+    claim into a reported failure (exit 3)."""
     text = JS_SCRIPT.read_text(encoding="utf-8")
-    # The script uses fs.writeSync(3, finalTxHex) — exact substring.
-    assert "fs.writeSync(3, finalTxHex)" in text
+    assert "writeSync(3" not in text
+    assert "fstatSync(3" not in text
 
 
 def test_js_script_does_not_log_hex_to_stdout() -> None:
@@ -64,11 +68,14 @@ def test_js_script_locks_child_process_against_grandchild_spawn() -> None:
         assert f"cp.{method} = refuse(" in text, f"cp.{method} not locked"
 
 
-def test_submarine_refund_script_writes_fd_3() -> None:
-    """The submarine-refund JS follows the same fd-3 out-of-band
-    transport — refund tx hex on fd 3, structured events on stdout."""
+def test_submarine_refund_script_hands_hex_over_out_of_band_file() -> None:
+    """The submarine-refund JS hands the refund tx hex to the parent
+    through ``BOLTZ_TX_OUT_FILE``, never fd 3, with structured events
+    on stdout."""
     text = SUBMARINE_REFUND_JS.read_text(encoding="utf-8")
-    assert "fs.writeSync(3," in text
+    assert "BOLTZ_TX_OUT_FILE" in text
+    assert "writeSync(3" not in text
+    assert "fstatSync(3" not in text
     # The broadcast-attempt audit marker (the script emits
     # ``submarine_refund_broadcast`` at every actual broadcast site).
     assert "submarine_refund_broadcast" in text

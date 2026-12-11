@@ -52,6 +52,7 @@ const {
   OutputType,
 } = require('boltz-core');
 const { Transaction, address, initEccLib } = require('bitcoinjs-lib');
+const { tapleafHash } = require('bitcoinjs-lib/src/payments/bip341');
 const http = require('http');
 const https = require('https');
 
@@ -117,6 +118,27 @@ async function httpRequest(url, method, body = null) {
 /**
  * Parse swap tree from Boltz API response into boltz-core format.
  */
+/**
+ * Sign the single script-path input again over the transaction as it
+ * will be broadcast. boltz-core's construct*Transaction signs a version-1
+ * transaction; we then set version 2 (and, for claims, the sequence), which
+ * changes the sighash, so the signature it made no longer verifies.
+ * Witness slot 0 is the signature in both the claim and the refund leaf.
+ */
+function resignScriptPath(tx, prevout, keys, leaf) {
+  if (tx.ins.length !== 1) {
+    throw new Error(`expected a 1-input transaction, got ${tx.ins.length}`);
+  }
+  const sigHash = tx.hashForWitnessV1(
+    0,
+    [prevout.script],
+    [prevout.value],
+    Transaction.SIGHASH_DEFAULT,
+    tapleafHash(leaf)
+  );
+  tx.ins[0].witness[0] = Buffer.from(keys.signSchnorr(sigHash));
+}
+
 function parseSwapTree(swapTreeJson) {
   const tree = {
     claimLeaf: {
@@ -251,7 +273,10 @@ async function main() {
             cooperative: false,
             type: OutputType.Taproot,
             swapTree: tree,
-            internalKey: tweakedKey,
+            // The control block carries the untweaked aggregate key;
+            // passing the tweaked output key made every unilateral claim
+            // fail with "Witness program hash mismatch".
+            internalKey: musig.getAggregatedPublicKey(),
           },
         ],
         destinationScript,
@@ -264,6 +289,7 @@ async function main() {
     for (const inp of claimTx.ins) {
       inp.sequence = 0xfffffffd;
     }
+    resignScriptPath(claimTx, swapOutput, keys, tree.claimLeaf);
 
     const finalTxHex = claimTx.toHex();
 
@@ -284,30 +310,6 @@ async function main() {
       broadcastResponse.data.id ||
       broadcastResponse.data.txid ||
       claimTx.getId();
-
-    // Mirror the cooperative path's fd-3 protocol so the
-    // anonymize wrapper can capture the raw hex out-of-band.
-    const fs = require('fs');
-    let fd3Open = false;
-    try {
-      fs.fstatSync(3);
-      fd3Open = true;
-    } catch {
-      // fd 3 not opened — caller doesn't want the out-of-band hex.
-    }
-    if (fd3Open) {
-      try {
-        fs.writeSync(3, finalTxHex);
-      } catch (err) {
-        process.stderr.write(
-          JSON.stringify({
-            event: 'fd3_write_failed',
-            error: err && err.message ? err.message : String(err),
-          }) + '\n'
-        );
-        process.exit(3);
-      }
-    }
 
     console.log(JSON.stringify({
       event: 'claim_broadcast_complete',
@@ -415,37 +417,12 @@ async function main() {
     broadcastResponse.data.txid ||
     claimTx.getId();
 
-  // Write the claim-tx hex to fd 3 (out-of-band).
-  // The parent opens fd 3 as a dedicated pipe and reads it via read_fd_3().
-  // stdout carries only the structured event line without the hex so a
-  // logger / exception capture can never observe the raw hex.
-  //
-  // The general ``boltz_service.py`` path does not open fd 3; only the
-  // anonymize wrapper does. Probe with fstatSync first so we skip the
-  // write entirely when fd 3 is not opened by the parent (rather than
-  // exiting fatally after a successful broadcast).
-  const fs = require('fs');
-  let fd3Open = false;
-  try {
-    fs.fstatSync(3);
-    fd3Open = true;
-  } catch {
-    // fd 3 not opened — caller doesn't want the out-of-band hex.
-  }
-  if (fd3Open) {
-    try {
-      fs.writeSync(3, finalTxHex);
-    } catch (err) {
-      process.stderr.write(
-        JSON.stringify({
-          event: 'fd3_write_failed',
-          error: err && err.message ? err.message : String(err),
-        }) + '\n'
-      );
-      process.exit(3);
-    }
-  }
-
+  // No out-of-band fd here. This script used to probe fd 3 and write the
+  // hex to it, but in Node fd 3 is always taken by its own epoll handle
+  // when the parent passes nothing there, so the write failed and the
+  // script exited 3 after a successful broadcast; the caller then
+  // recorded a broadcast claim as failed. The hex goes on stdout when the
+  // caller asks for it (emitTxHexStdout), and nothing reads fd 3.
   console.log(JSON.stringify({
     event: 'claim_broadcast_complete',
     txid,

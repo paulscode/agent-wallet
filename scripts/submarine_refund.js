@@ -63,6 +63,7 @@ const {
   OutputType,
 } = require('boltz-core');
 const { Transaction, address, initEccLib } = require('bitcoinjs-lib');
+const { tapleafHash } = require('bitcoinjs-lib/src/payments/bip341');
 const http = require('http');
 const https = require('https');
 
@@ -113,6 +114,27 @@ async function httpRequest(url, method, body = null) {
   });
 }
 
+/**
+ * Sign the single script-path input again over the transaction as it
+ * will be broadcast. boltz-core's construct*Transaction signs a version-1
+ * transaction; we then set version 2 (and, for claims, the sequence), which
+ * changes the sighash, so the signature it made no longer verifies.
+ * Witness slot 0 is the signature in both the claim and the refund leaf.
+ */
+function resignScriptPath(tx, prevout, keys, leaf) {
+  if (tx.ins.length !== 1) {
+    throw new Error(`expected a 1-input transaction, got ${tx.ins.length}`);
+  }
+  const sigHash = tx.hashForWitnessV1(
+    0,
+    [prevout.script],
+    [prevout.value],
+    Transaction.SIGHASH_DEFAULT,
+    tapleafHash(leaf)
+  );
+  tx.ins[0].witness[0] = Buffer.from(keys.signSchnorr(sigHash));
+}
+
 function parseSwapTree(swapTreeJson) {
   const tree = {
     claimLeaf: {
@@ -137,10 +159,9 @@ function pickBtcNetwork(name) {
 /**
  * Surface the final refund-tx hex out-of-band to the parent.
  *
- * Preferred transport is ``BOLTZ_TX_OUT_FILE`` (a temp-file path the
+ * The transport is ``BOLTZ_TX_OUT_FILE`` (a temp-file path the
  * anonymize wrapper exports) — same protocol as the Liquid scripts and
- * robust against Node 20's fd-3 placeholder. Falls back to writing fd 3
- * for any legacy caller that opened it.
+ * robust against Node's own fd 3.
  */
 function maybeWriteFd3(hex) {
   const outFile = process.env.BOLTZ_TX_OUT_FILE;
@@ -155,33 +176,12 @@ function maybeWriteFd3(hex) {
           error: err && err.message ? err.message : String(err),
         }) + '\n'
       );
-      // fall through to the fd-3 attempt
+      // The refund is already broadcast; do not fail the run over this.
     }
   }
-  let fd3Open = false;
-  try {
-    fs.fstatSync(3);
-    fd3Open = true;
-  } catch {
-    // fd 3 not opened by parent
-  }
-  if (fd3Open) {
-    try {
-      fs.writeSync(3, hex);
-    } catch (err) {
-      // The refund tx has already been broadcast by this point;
-      // fd3 is just an optional out-of-band channel for the parent
-      // to capture the raw tx hex. Log + continue rather than
-      // erroring out — otherwise the caller treats a successful
-      // refund as a failure and may attempt a redundant retry.
-      process.stderr.write(
-        JSON.stringify({
-          event: 'fd3_write_failed',
-          error: err && err.message ? err.message : String(err),
-        }) + '\n'
-      );
-    }
-  }
+  // No fd-3 fallback: in Node fd 3 is its own epoll handle unless the
+  // parent passes one, so writing there only ever failed. Every caller
+  // that wants the hex sets BOLTZ_TX_OUT_FILE or reads stdout.
 }
 
 async function main() {
@@ -476,6 +476,10 @@ async function main() {
             cooperative: false,
             type: OutputType.Taproot,
             swapTree: tree,
+            // Script-path spends need the untweaked aggregate key for
+            // the control block; without it boltz-core refused to build
+            // the refund ("not all Taproot inputs have an internal key").
+            internalKey: musig.getAggregatedPublicKey(),
           },
         ],
         destinationScript,
@@ -487,6 +491,7 @@ async function main() {
     refundTx.version = 2;
     // BIP-68 sequences are managed by constructRefundTransaction
     // when cooperative=false. Don't override them.
+    resignScriptPath(refundTx, swapOutput, keys, tree.refundLeaf);
 
     const finalTxHex = refundTx.toHex();
     const broadcast = await httpRequest(

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: MIT
+"""Run the BTC Boltz claim and refund scripts against a real regtest node.
+
+Covers ``scripts/boltz_claim.js`` and ``scripts/submarine_refund.js`` in both
+cooperative (Musig2 key path, co-signed by a fake Boltz) and unilateral
+(script path) modes. The node's ``sendrawtransaction`` decides pass or fail,
+so an invalid witness, control block or signature fails here rather than on
+mainnet when Boltz is unreachable. Unit tests stub these subprocesses; this is
+the only test that checks the transactions they build are valid.
+
+Needs ``node``, ``scripts/node_modules`` (``cd scripts && npm ci``) and a
+``bitcoind`` (on PATH, or ``AW_REGTEST_BITCOIND=/path/to/bitcoind``).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts"
+HARNESS = Path(__file__).with_name("boltz_scripts_regtest.js")
+BITCOIND = os.environ.get("AW_REGTEST_BITCOIND") or shutil.which("bitcoind")
+NODE = shutil.which("node")
+
+pytestmark = pytest.mark.skipif(
+    not (BITCOIND and NODE and (SCRIPTS / "node_modules" / "boltz-core").is_dir()),
+    reason="needs bitcoind, node and scripts/node_modules",
+)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def regtest_node(tmp_path):
+    assert BITCOIND is not None
+    cli = Path(BITCOIND).with_name("bitcoin-cli")
+    rpc_port, p2p_port = _free_port(), _free_port()
+    common = [
+        "-regtest",
+        f"-datadir={tmp_path}",
+        "-rpcuser=aw",
+        "-rpcpassword=aw",
+        f"-rpcport={rpc_port}",
+    ]
+    proc = subprocess.Popen(
+        [
+            BITCOIND,
+            *common,
+            f"-port={p2p_port}",
+            "-listen=0",
+            "-txindex=1",
+            "-fallbackfee=0.0002",
+            "-server=1",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def call(*args: str) -> str:
+        return subprocess.run([str(cli), *common, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                call("getblockcount")
+                break
+            except subprocess.CalledProcessError:
+                if time.monotonic() > deadline or proc.poll() is not None:
+                    raise RuntimeError("regtest bitcoind did not start") from None
+                time.sleep(0.2)
+        call("createwallet", "w")
+        call("-rpcwallet=w", "-generate", "101")
+        yield rpc_port
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None:
+    result = subprocess.run(
+        [str(NODE), str(HARNESS), str(SCRIPTS), str(regtest_node), "aw", "aw"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    report = result.stdout + result.stderr
+    assert result.returncode == 0, report
+    for case in (
+        "claim/cooperative",
+        "claim/unilateral",
+        "refund/cooperative",
+        "refund/unilateral",
+    ):
+        assert f"PASS {case}" in report, report

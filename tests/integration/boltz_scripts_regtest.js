@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+// Regtest check of scripts/boltz_claim.js and scripts/submarine_refund.js in
+// every mode. A fake Boltz co-signs Musig2; its broadcast endpoint is the real
+// node's sendrawtransaction, so consensus + policy decide pass/fail.
+//   node boltz_scripts_regtest.js <agent-wallet/scripts> <rpcport> <user> <pass>
+// Driven by test_boltz_scripts_regtest.py, which starts a throwaway bitcoind.
+'use strict';
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { createRequire } = require('module');
+
+const [scriptsDir, rpcPort, rpcUser, rpcPass] = [path.resolve(process.argv[2]), +process.argv[3], process.argv[4], process.argv[5]];
+const req = createRequire(path.join(scriptsDir, 'package.json'));
+const ecc = req('tiny-secp256k1');
+const { ECPairFactory } = req('ecpair');
+const bitcoin = req('bitcoinjs-lib');
+const { reverseSwapTree, swapTree, SwapTreeSerializer, Musig, TaprootUtils, Networks } = req('boltz-core');
+bitcoin.initEccLib(ecc);
+const ECPair = ECPairFactory(ecc);
+const net = Networks.bitcoinRegtest;
+
+function rpc(method, params = [], wallet = '') {
+  const body = JSON.stringify({ jsonrpc: '1.0', id: 1, method, params });
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: rpcPort, path: wallet ? `/wallet/${wallet}` : '/', method: 'POST',
+      auth: `${rpcUser}:${rpcPass}`, headers: { 'content-type': 'application/json' } }, (rs) => {
+      let d = ''; rs.on('data', (c) => (d += c)); rs.on('end', () => {
+        const j = JSON.parse(d); j.error ? reject(new Error(j.error.message)) : resolve(j.result);
+      });
+    });
+    r.on('error', reject); r.end(body);
+  });
+}
+
+async function fund(outputKey, sats) {
+  const addr = bitcoin.payments.p2tr({ pubkey: outputKey, network: net }).address;
+  const txid = await rpc('sendtoaddress', [addr, sats / 1e8], 'w');
+  const hex = await rpc('getrawtransaction', [txid]);
+  await rpc('generatetoaddress', [1, await rpc('getnewaddress', [], 'w')]);
+  return hex;
+}
+
+function runScript(file, input, handlers) {
+  return new Promise(async (resolve) => {
+    let broadcastHex = null, broadcastErr = null;
+    const server = http.createServer((rq, rs) => {
+      let body = ''; rq.on('data', (c) => (body += c));
+      rq.on('end', async () => {
+        const data = JSON.parse(body || '{}');
+        const send = (code, obj) => { rs.writeHead(code, { 'content-type': 'application/json' }); rs.end(JSON.stringify(obj)); };
+        if (rq.url === '/chain/BTC/transaction') {
+          broadcastHex = data.hex;
+          try { return send(201, { id: await rpc('sendrawtransaction', [data.hex]) }); }
+          catch (e) { broadcastErr = e.message; return send(400, { error: e.message }); }
+        }
+        for (const [suffix, fn] of handlers) if (rq.url.endsWith(suffix)) return send(200, fn(data));
+        send(404, {});
+      });
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    input.boltzUrl = `http://127.0.0.1:${server.address().port}`;
+    const child = spawn(process.execPath, [path.join(scriptsDir, file)], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (err += d));
+    child.stdin.end(JSON.stringify(input));
+    child.on('close', (code) => { server.close(); resolve({ code, out: out.trim(), err: err.trim(), broadcastHex, broadcastErr }); });
+  });
+}
+
+function boltzCosigner(secp, boltzKeys, keyOrder, tree, getPrevout, ourPub) {
+  return (data) => {
+    const tx = bitcoin.Transaction.fromHex(data.transaction);
+    const m = new Musig(secp, boltzKeys, crypto.randomBytes(32), keyOrder);
+    TaprootUtils.tweakMusig(m, tree.tree);
+    m.aggregateNonces([[ourPub, Musig.parsePubNonce(data.pubNonce)]]);
+    const { script, value } = getPrevout();
+    m.initializeSession(tx.hashForWitnessV1(0, [script], [value], bitcoin.Transaction.SIGHASH_DEFAULT));
+    const partial = m.signPartial();
+    return { pubNonce: Buffer.from(m.getPublicNonce()).toString('hex'), partialSignature: Buffer.from(partial).toString('hex') };
+  };
+}
+
+async function claimCase(secp, mode) {
+  const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
+  const preimage = crypto.randomBytes(32);
+  const height = await rpc('getblockcount');
+  const tree = reverseSwapTree(false, crypto.createHash('sha256').update(preimage).digest(), ours.publicKey, boltz.publicKey, height + 100);
+  const order = [boltz.publicKey, ours.publicKey];
+  const outKey = TaprootUtils.tweakMusig(new Musig(secp, boltz, crypto.randomBytes(32), order), tree.tree);
+  const value = 200000;
+  const lockupHex = await fund(outKey, value);
+  const script = bitcoin.payments.p2tr({ pubkey: outKey }).output;
+  const dest = await rpc('getnewaddress', ['', 'bech32m'], 'w');
+  return runScript('boltz_claim.js', {
+    swapId: 's', mode, network: 'regtest', preimage: preimage.toString('hex'),
+    claimPrivateKey: ours.privateKey.toString('hex'), refundPublicKey: boltz.publicKey.toString('hex'),
+    swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, destinationAddress: dest, emitTxHexStdout: true,
+  }, [['/claim', (d) => {
+    if (d.preimage !== preimage.toString('hex')) throw new Error('bad preimage');
+    return boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)(d);
+  }]]);
+}
+
+async function refundCase(secp, mode) {
+  const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
+  const preimage = crypto.randomBytes(32);
+  const height = await rpc('getblockcount');
+  // Unilateral refund needs the timeout already reached.
+  const timeout = mode === 'unilateral' ? height - 5 : height + 100;
+  const tree = swapTree(false, crypto.createHash('sha256').update(preimage).digest(), boltz.publicKey, ours.publicKey, timeout);
+  const order = [boltz.publicKey, ours.publicKey];
+  const outKey = TaprootUtils.tweakMusig(new Musig(secp, boltz, crypto.randomBytes(32), order), tree.tree);
+  const value = 200000;
+  const lockupHex = await fund(outKey, value);
+  const script = bitcoin.payments.p2tr({ pubkey: outKey }).output;
+  const dest = await rpc('getnewaddress', ['', 'bech32m'], 'w');
+  return runScript('submarine_refund.js', {
+    swapId: 's', mode, network: 'regtest', refundPrivateKey: ours.privateKey.toString('hex'),
+    refundPublicKey: ours.publicKey.toString('hex'), claimPublicKey: boltz.publicKey.toString('hex'),
+    swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, refundAddress: dest,
+    timeoutBlockHeight: timeout, currentBlockHeight: await rpc('getblockcount'),
+  }, [['/refund', boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)]]);
+}
+
+(async () => {
+  const zkpInit = req('@vulpemventures/secp256k1-zkp');
+  const secp = await (zkpInit.default || zkpInit)();
+  console.log(`node ${process.version}`);
+  let failed = 0;
+  for (const [name, fn, mode] of [['claim', claimCase, 'cooperative'], ['claim', claimCase, 'unilateral'],
+    ['refund', refundCase, 'cooperative'], ['refund', refundCase, 'unilateral']]) {
+    const r = await fn(secp, mode);
+    const ok = r.code === 0 && r.broadcastHex && !r.broadcastErr;
+    if (!ok) failed++;
+    const v = r.broadcastHex ? bitcoin.Transaction.fromHex(r.broadcastHex) : null;
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${name}/${mode}: exit=${r.code}` +
+      (v ? ` v${v.version} seq=${v.ins[0].sequence.toString(16)} locktime=${v.locktime}` : '') +
+      (r.broadcastErr ? ` node: ${r.broadcastErr}` : '') + (r.code !== 0 ? ` stderr: ${r.err.slice(0, 300)}` : ''));
+  }
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error('HARNESS ERROR', e); process.exit(2); });
