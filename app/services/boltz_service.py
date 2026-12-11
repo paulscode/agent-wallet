@@ -1115,6 +1115,7 @@ class BoltzSwapService:
         stdout_bytes: bytes,
         stderr_bytes: bytes,
         verify_claim: bool,
+        publish_via_lnd: bool = True,
     ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Turn a claim/refund script run into ``(txid, tx_hex, error)``.
 
@@ -1125,6 +1126,11 @@ class BoltzSwapService:
         Boltz could not take it at all (exit 6, ``broadcast_failed``) LND is
         the broadcast. For claims, the output check against the swap's
         destination runs before we broadcast anything ourselves.
+
+        ``publish_via_lnd=False`` (Anonymize) skips our own node entirely:
+        relaying an anonymized claim from the user's LND would link the two,
+        and the hop decides how and when to broadcast. A Boltz broadcast
+        failure then stays a failure.
         """
         stdout_text = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
         event = _last_json_event(stdout_text)
@@ -1168,6 +1174,11 @@ class BoltzSwapService:
             verr = await self._verify_claim_output(swap, tx_hex)
             if verr:
                 return None, None, verr
+
+        if not publish_via_lnd:
+            if failed_at_boltz:
+                return None, None, f"{label}: Boltz did not broadcast ({event.get('error')})"
+            return txid, tx_hex, None
 
         from app.services.lnd_service import lnd_service
 
@@ -1216,6 +1227,8 @@ class BoltzSwapService:
         self,
         swap: BoltzSwap,
         lockup_tx_hex: str,
+        *,
+        publish_via_lnd: bool = True,
     ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Construct and broadcast a cooperative Taproot claim transaction.
 
@@ -1294,6 +1307,7 @@ class BoltzSwapService:
             stdout_bytes=stdout_bytes,
             stderr_bytes=stderr_bytes,
             verify_claim=True,
+            publish_via_lnd=publish_via_lnd,
         )
 
     async def unilateral_claim(

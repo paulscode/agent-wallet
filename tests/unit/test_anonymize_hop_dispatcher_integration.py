@@ -1458,8 +1458,10 @@ async def test_reverse_run_claim_subprocess_returns_tx_hex_on_success(
 
     import app.services.boltz_service as boltz_mod
 
-    async def _fake_coop_claim(*, swap, lockup_tx_hex):
+    async def _fake_coop_claim(*, swap, lockup_tx_hex, publish_via_lnd=True):
         assert lockup_tx_hex == "0200lock"
+        # An anonymized claim must never be relayed from the user's LND.
+        assert publish_via_lnd is False
         return "claim_txid_zzz", "02000000claimhex", None
 
     monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
@@ -1501,7 +1503,7 @@ async def test_reverse_run_claim_subprocess_errors_without_tx_hex(
 
     import app.services.boltz_service as boltz_mod
 
-    async def _fake_coop_claim(*, swap, lockup_tx_hex):
+    async def _fake_coop_claim(*, swap, lockup_tx_hex, publish_via_lnd=True):
         return "claim_txid_zzz", None, None
 
     monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
@@ -1544,7 +1546,7 @@ async def test_reverse_run_claim_subprocess_forwards_claim_error(
 
     import app.services.boltz_service as boltz_mod
 
-    async def _fake_coop_claim(*, swap, lockup_tx_hex):
+    async def _fake_coop_claim(*, swap, lockup_tx_hex, publish_via_lnd=True):
         return None, None, "boltz cosign refused"
 
     monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)

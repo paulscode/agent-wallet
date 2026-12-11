@@ -12,9 +12,9 @@ swaps**. The flow:
    uncooperative, falls back to the script-path spend) sweeping the
    funds to your destination address.
 
-Boltz never custodies funds — they're either locked in HTLCs you
-control the preimage for, or in a Taproot output you can claim
-unilaterally after the timeout.
+Boltz never custodies funds: they're locked in a Taproot output you can
+claim unilaterally with your preimage, without Boltz, any time before the
+timeout (after it, Boltz can refund itself).
 
 > **Status:** production-ready on mainnet, testnet and regtest.
 > Lightning → on-chain (`reverse`) is implemented; on-chain →

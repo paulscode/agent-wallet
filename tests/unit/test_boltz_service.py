@@ -3851,3 +3851,47 @@ class TestFinishBoltzScript:
         )
         assert got_txid is None and "failed (exit 1)" in err
         publish.assert_not_called()
+
+
+class TestFinishBoltzScriptWithoutLnd:
+    """Anonymize passes ``publish_via_lnd=False``: our LND never relays the
+    claim, and a Boltz broadcast failure stays a failure."""
+
+    async def _run(self, returncode, event):
+        from app.services.anonymize.txpolicy import compute_txid_from_hex
+        from tests.unit.test_anonymize_cooperative_claim import _build_valid_claim_tx
+
+        tx_hex = _build_valid_claim_tx()
+        event = {**event, "txid": compute_txid_from_hex(tx_hex), "txHex": tx_hex}
+        svc = BoltzSwapService()
+        swap = MagicMock()
+        swap.boltz_swap_id = "anon"
+        with (
+            patch(
+                "app.services.lnd_service.lnd_service.publish_transaction",
+                new_callable=AsyncMock,
+                return_value=(True, None),
+            ) as mock_publish,
+            patch.object(svc, "_verify_claim_output", new_callable=AsyncMock, return_value=None),
+        ):
+            result = await svc._finish_boltz_script(
+                swap,
+                label="Claim script",
+                returncode=returncode,
+                stdout_bytes=json.dumps(event).encode(),
+                stderr_bytes=b"",
+                verify_claim=True,
+                publish_via_lnd=False,
+            )
+        mock_publish.assert_not_called()
+        return result, tx_hex
+
+    @pytest.mark.asyncio
+    async def test_success_is_not_relayed_by_lnd(self):
+        (txid, got_hex, err), tx_hex = await self._run(0, {"event": "claim_broadcast_complete"})
+        assert err is None and got_hex == tx_hex
+
+    @pytest.mark.asyncio
+    async def test_boltz_failure_stays_a_failure(self):
+        (txid, _, err), _ = await self._run(6, {"event": "broadcast_failed", "error": "x"})
+        assert txid is None and "Boltz did not broadcast" in err

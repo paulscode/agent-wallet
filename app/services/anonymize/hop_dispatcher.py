@@ -182,6 +182,9 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
             _txid, tx_hex, error = await boltz_service.cooperative_claim_with_hex(
                 swap=swap,
                 lockup_tx_hex=lockup_hex,
+                # Never relay an anonymized claim from the user's own LND:
+                # that links the node to the output. The hop broadcasts.
+                publish_via_lnd=False,
             )
         # The reverse hop expects the claim tx hex, not the txid: it runs
         # the envelope and output checks on it, persists it as

@@ -20,9 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the error exit; it is gone as well.
 - **Claims and refunds no longer depend on Boltz alone to reach the network.**
   The txid is computed from the wallet's own transaction instead of taken from
-  Boltz's reply, and every signed claim or refund is also broadcast through
-  your own LND. If Boltz is down or rejects it, LND's broadcast is the one
-  that counts, and the signed transaction is no longer thrown away.
+  Boltz's reply, and every Bitcoin claim or refund the wallet makes is also
+  broadcast through your own LND. If Boltz is down, rejects it or does not
+  answer within 15 seconds, LND's broadcast is the one that counts, and the
+  signed transaction is no longer thrown away. Anonymize keeps its claims off
+  your node (that would link the two), and Liquid claims and refunds still
+  go through Boltz only.
 - **The unilateral claim and refund now produce valid transactions.** These
   are the fallbacks for when Boltz will not co-sign: claiming with the
   preimage, and refunding after the timeout. Both were broken. The claim

@@ -441,13 +441,14 @@ async def unilateral_claim_endpoint(
     """Operator-driven unilateral (script-path) claim.
 
     Spends the Boltz lockup via the swap's claim leaf without
-    requiring Boltz cooperation. Refuses to run unless the lockup
-    timeout has already passed (verified against the cached chain
-    tip). On success the swap transitions to ``CLAIMED``; on
-    failure ``recovery_count`` is incremented.
+    requiring Boltz cooperation. The claim leaf has no timelock, so
+    this is safe before the lockup timeout; from the timeout on it
+    races Boltz's refund (still attempted, with a warning). On
+    success the swap transitions to ``CLAIMED``; on failure
+    ``recovery_count`` is incremented.
 
-    Intended as the post-timeout escape hatch when Boltz refuses
-    to co-sign the cooperative claim.
+    Intended as the escape hatch when Boltz refuses to co-sign the
+    cooperative claim.
     """
     from app.services.mempool_fee_service import mempool_fee_service
 

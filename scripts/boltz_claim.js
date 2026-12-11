@@ -126,7 +126,9 @@ async function httpRequest(url, method, body = null) {
  * stdout only when the caller asked for it (``emitTxHexStdout``), and to
  * ``BOLTZ_TX_OUT_FILE`` when that is set.
  */
-async function broadcastViaBoltz(boltzUrl, tx, txHex, { emitTxHexStdout, onFail } = {}) {
+async function broadcastViaBoltz(
+  boltzUrl, tx, txHex, { emitTxHexStdout, onFail, deadlineMs = 15000 } = {},
+) {
   const txid = tx.getId();
   const fail = (error) => {
     if (onFail) onFail(txHex);
@@ -138,11 +140,27 @@ async function broadcastViaBoltz(boltzUrl, tx, txHex, { emitTxHexStdout, onFail 
     }));
     process.exit(6);
   };
+  // A hard deadline on the whole request, not just the socket's idle timer:
+  // a Boltz that stalls (or trickles bytes) must not hold the signed tx until
+  // the caller kills this script, which would lose it. Well inside the
+  // caller's 60 s script timeout, so the caller still gets the tx.
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`no answer within ${Math.round(deadlineMs / 1000)} s`)),
+      deadlineMs,
+    );
+  });
   let res;
   try {
-    res = await httpRequest(`${boltzUrl}/chain/BTC/transaction`, 'POST', { hex: txHex });
+    res = await Promise.race([
+      httpRequest(`${boltzUrl}/chain/BTC/transaction`, 'POST', { hex: txHex }),
+      deadline,
+    ]);
   } catch (e) {
     return fail(`Boltz unreachable: ${e && e.message ? e.message : String(e)}`);
+  } finally {
+    clearTimeout(timer);
   }
   if (res.status !== 200 && res.status !== 201) {
     return fail(`Boltz broadcast status ${res.status}: ${JSON.stringify(res.data).slice(0, 300)}`);
@@ -232,6 +250,8 @@ async function main() {
     // public chain data once broadcast; leave it off to keep stdout to the
     // event line alone.
     emitTxHexStdout = false,
+    // Total time allowed for Boltz to take the broadcast (tests shorten it).
+    broadcastDeadlineMs = 15000,
   } = input;
 
   // ── Step 0: Initialize SOCKS proxy for Tor routing ──
@@ -332,7 +352,7 @@ async function main() {
 
     const finalTxHex = claimTx.toHex();
 
-    const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout });
+    const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout, deadlineMs: broadcastDeadlineMs });
 
     console.log(JSON.stringify({
       event: 'claim_broadcast_complete',
@@ -422,7 +442,7 @@ async function main() {
 
   const finalTxHex = claimTx.toHex();
 
-  const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout });
+  const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout, deadlineMs: broadcastDeadlineMs });
 
   // No out-of-band fd here. This script used to probe fd 3 and write the
   // hex to it, but in Node fd 3 is always taken by its own epoll handle

@@ -4511,7 +4511,7 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
-        /** Broadcast the post-timeout unilateral claim of the wallet's
+        /** Broadcast the unilateral (script-path) claim of the wallet's
          *  L-BTC from the leg-1 reverse swap. Used when the cooperative
          *  claim is stuck after the preimage was revealed (so the LN
          *  funds are committed and the L-BTC must be landed). The session
@@ -4519,8 +4519,8 @@ document.addEventListener('alpine:init', () => {
         async _anonymizeLiquidReverseClaim(sessionId) {
             if (!await this.askConfirm({
                 body: 'Broadcast a direct claim of your Liquid funds back to your '
-                    + 'wallet? Use this when the normal claim is stuck — it works '
-                    + 'even if the swap provider is offline. The session continues '
+                    + 'wallet? Use this when the normal claim is stuck. It does not '
+                    + 'need the swap provider to co-sign. The session continues '
                     + 'once the claim confirms.',
                 ok: 'Claim',
                 cancel: 'Not now',
@@ -6700,7 +6700,8 @@ document.addEventListener('alpine:init', () => {
          *  emits on ``recovery.actions``: ``cooperative_claim`` or
          *  ``unilateral_claim``. The first retries the Musig2
          *  cooperative claim; the second falls back to the
-         *  script-path unilateral claim (only valid post-timeout).
+         *  script-path unilateral claim (no timelock: safe before the
+         *  lockup timeout, races Boltz's refund after it).
          *
          *  On success the next ``pollSwapStatus`` tick will refresh
          *  the recovery hint. On failure the error is surfaced
@@ -9395,8 +9396,8 @@ document.addEventListener('alpine:init', () => {
 
         /** Operator-driven recovery for a stuck swap. ``action`` is one
          *  of the classifier's ``recovery.actions`` ids: ``cooperative_claim``
-         *  (retry the claim) or ``unilateral_claim`` (script-path claim,
-         *  valid post-timeout). Refreshes the poller on success. */
+         *  (retry the claim) or ``unilateral_claim`` (script-path claim, safe
+         *  before the lockup timeout). Refreshes the poller on success. */
         async invokeCiRecoveryAction(action) {
             if (!this.ciActiveSwapId || this.ciRecoveryBusy) return;
             const path = action === 'unilateral_claim'

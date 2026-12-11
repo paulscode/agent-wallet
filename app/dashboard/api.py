@@ -3300,8 +3300,8 @@ async def cold_storage_unilateral_claim(
     """Operator-driven unilateral script-path claim.
 
     Mirrors the v1 ``/cold-storage/swaps/{id}/unilateral-claim``
-    endpoint. Refuses to run unless the Boltz lockup timeout has
-    already passed.
+    endpoint. Safe before the lockup timeout (the claim leaf has no
+    timelock); after it, the claim races Boltz's refund.
     """
     swap = await boltz_service.get_swap_by_id(db, swap_id)
     if not swap:

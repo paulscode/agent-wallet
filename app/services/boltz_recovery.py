@@ -107,11 +107,12 @@ ACTION_BUMP_FEE = "bump_fee"
 # Liquid round-trip leg-2 (L-BTC→LN submarine) lockup refunds. Map to
 # POST /anonymize/sessions/{id}/liquid-recovery/submarine/{cooperative,
 # unilateral}-refund. Cooperative works anytime Boltz co-signs;
-# unilateral is the script-path fallback: no timelock on the claim leaf, so
-# it is safe before the timeout and races Boltz's refund after it.
+# unilateral is the post-timeout script-path fallback (the refund leaf has a
+# CHECKLOCKTIMEVERIFY).
 ACTION_LIQUID_COOPERATIVE_REFUND = "liquid_cooperative_refund"
 ACTION_LIQUID_UNILATERAL_REFUND = "liquid_unilateral_refund"
-# Liquid round-trip leg-1 (LN→L-BTC reverse) post-timeout claim. Maps to
+# Liquid round-trip leg-1 (LN→L-BTC reverse) script-path claim (no timelock
+# on the claim leaf: safe before the timeout, races the refund after it). Maps to
 # POST /anonymize/sessions/{id}/liquid-recovery/reverse/unilateral-claim.
 # Surfaced when the wallet's cooperative claim is stuck after revealing
 # the preimage — the L-BTC must be claimed or the (already-committed) LN
@@ -698,8 +699,8 @@ def classify_session_recovery_state(
             detail=(
                 "Your Liquid round-trip claimed funds from the swap provider, "
                 "but the claim transaction hasn't confirmed. You can broadcast "
-                "a direct (post-timeout) claim of your Liquid funds below; this "
-                "works even if the swap provider is offline."
+                "a direct claim of your Liquid funds below; it does not need the "
+                "swap provider to co-sign."
             ),
             actions=(ACTION_LIQUID_REVERSE_UNILATERAL_CLAIM,),
             metadata={

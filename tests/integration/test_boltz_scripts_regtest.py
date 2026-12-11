@@ -114,5 +114,9 @@ def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None
         "claim-boltz-fakeid/unilateral",
         "refund-boltz-fail/unilateral",
         "refund-boltz-fakeid/cooperative",
+        # Boltz never answers: the broadcast deadline fires before the
+        # caller would kill the script, so the signed tx is not lost.
+        "claim-boltz-stall/unilateral",
+        "refund-boltz-stall/unilateral",
     ):
         assert f"PASS {case}" in report, report
