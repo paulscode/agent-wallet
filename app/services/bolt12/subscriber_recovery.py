@@ -74,7 +74,9 @@ _TRANSPORT_ERROR_CLASSES: Final[tuple[type[BaseException], ...]] = (
 
 # Module-level NEWNYM throttle. Shared by both subscribers so a
 # burst across both at once fires NEWNYM at most once per window.
-_LAST_NEWNYM_AT: float = 0.0
+# Minus infinity, not 0: time.monotonic() counts from boot, so 0 would throttle the first NEWNYM
+# for the whole interval after a server starts.
+_LAST_NEWNYM_AT: float = float("-inf")
 
 
 def is_transport_error(exc: BaseException) -> bool:
@@ -155,7 +157,7 @@ def _reset_throttle_for_tests() -> None:
     don't bleed state into each other. NOT part of the public
     API; callers outside ``tests/`` should never use this."""
     global _LAST_NEWNYM_AT
-    _LAST_NEWNYM_AT = 0.0
+    _LAST_NEWNYM_AT = float("-inf")
 
 
 async def warmup_probe(*, subscriber_name: str) -> bool:

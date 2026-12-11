@@ -39,7 +39,7 @@ _GLOBAL_AUTH_FAIL_ALERT_THRESHOLD = 50  # Alert after this many total failures i
 # here because the throttle is per-process and bounded by the worker
 # lifetime.
 _FAIL_OPEN_ALERT_INTERVAL_SECONDS = 60.0
-_last_fail_open_alert_at: float = 0.0
+_last_fail_open_alert_at: float = float("-inf")  # not 0: monotonic() counts from boot
 
 
 def _maybe_alert_fail_open(client_ip: str, reason: str) -> None:
