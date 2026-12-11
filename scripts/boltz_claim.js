@@ -116,9 +116,6 @@ async function httpRequest(url, method, body = null) {
 }
 
 /**
- * Parse swap tree from Boltz API response into boltz-core format.
- */
-/**
  * Sign the single script-path input again over the transaction as it
  * will be broadcast. boltz-core's construct*Transaction signs a version-1
  * transaction; we then set version 2 (and, for claims, the sequence), which
@@ -139,6 +136,9 @@ function resignScriptPath(tx, prevout, keys, leaf) {
   tx.ins[0].witness[0] = Buffer.from(keys.signSchnorr(sigHash));
 }
 
+/**
+ * Parse swap tree from Boltz API response into boltz-core format.
+ */
 function parseSwapTree(swapTreeJson) {
   const tree = {
     claimLeaf: {
@@ -188,10 +188,10 @@ async function main() {
     network,
     mode = 'cooperative',
     // When true, the broadcast claim-tx hex is included on the stdout
-    // event so the (non-anonymize) caller can cross-check the output
-    // script against the intended destination. The hex is public chain
-    // data once broadcast; the anonymize wrapper leaves this off and
-    // reads the hex out-of-band on fd 3 instead, keeping stdout clean.
+    // event so the caller can cross-check the output script against the
+    // intended destination (boltz_service always sets it). The hex is
+    // public chain data once broadcast; leave it off to keep stdout to the
+    // event line alone.
     emitTxHexStdout = false,
   } = input;
 

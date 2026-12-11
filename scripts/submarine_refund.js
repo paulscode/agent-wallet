@@ -135,6 +135,48 @@ function resignScriptPath(tx, prevout, keys, leaf) {
   tx.ins[0].witness[0] = Buffer.from(keys.signSchnorr(sigHash));
 }
 
+/**
+ * Find the lockup output from Boltz's claim pubkey. A 33-byte compressed
+ * key (``02`` / ``03``) is canonical and tried as is. A 32-byte x-only key
+ * (recovered from the claim leaf script when the create response wasn't
+ * persisted) carries no y-parity, so both parities are tried and the one
+ * whose Musig2 aggregate matches the lockup output wins. The key order
+ * matches the lockup: Boltz's claim pubkey first, our refund pubkey second.
+ * Both refund modes need this: the unilateral one spends a script leaf, but
+ * the control block commits to the same untweaked aggregate key.
+ */
+function findSwapOutput(secp, keys, claimPublicKeyHex, tree, lockupTx) {
+  const rawClaimBuf = Buffer.from(claimPublicKeyHex, 'hex');
+  let candidates;
+  if (rawClaimBuf.length === 33) {
+    candidates = [rawClaimBuf];
+  } else if (rawClaimBuf.length === 32) {
+    candidates = [
+      Buffer.concat([Buffer.from([0x02]), rawClaimBuf]),
+      Buffer.concat([Buffer.from([0x03]), rawClaimBuf]),
+    ];
+  } else {
+    throw new Error(
+      `Boltz claim public key must be 32 or 33 bytes, got ${rawClaimBuf.length}`
+    );
+  }
+  for (const candidate of candidates) {
+    const musig = new Musig(secp, keys, crypto.randomBytes(32), [
+      candidate,
+      keys.publicKey,
+    ]);
+    const tweakedKey = TaprootUtils.tweakMusig(musig, tree.tree);
+    const swapOutput = detectSwap(tweakedKey, lockupTx);
+    if (swapOutput) {
+      return { musig, tweakedKey, swapOutput, claimPubKey: candidate };
+    }
+  }
+  throw new Error(
+    `Could not find swap output in lockup tx ${lockupTx.getId()}`
+      + ` (tried ${candidates.length} claim-pubkey parity variant(s))`
+  );
+}
+
 function parseSwapTree(swapTreeJson) {
   const tree = {
     claimLeaf: {
@@ -261,56 +303,9 @@ async function main() {
       );
       process.exit(9);
     }
-    // Build the candidate list of Boltz claim pubkey encodings to
-    // try. A 33-byte compressed pubkey (``02`` / ``03``) is canonical
-    // and tried first. A 32-byte x-only encoding (recovered from the
-    // claim leaf script when the create response wasn't persisted)
-    // doesn't carry y-parity, so we try both parities and pick the
-    // one whose Musig2 aggregate matches the lockup output.
-    const rawClaimBuf = Buffer.from(claimPublicKey, 'hex');
-    let claimPubKeyCandidates;
-    if (rawClaimBuf.length === 33) {
-      claimPubKeyCandidates = [rawClaimBuf];
-    } else if (rawClaimBuf.length === 32) {
-      claimPubKeyCandidates = [
-        Buffer.concat([Buffer.from([0x02]), rawClaimBuf]),
-        Buffer.concat([Buffer.from([0x03]), rawClaimBuf]),
-      ];
-    } else {
-      throw new Error(
-        `Boltz claim public key must be 32 or 33 bytes, got ${rawClaimBuf.length}`
-      );
-    }
-
-    let musig = null;
-    let tweakedKey = null;
-    let swapOutput = null;
-    let claimPubKey = null;
-    for (const candidate of claimPubKeyCandidates) {
-      // Musig2 key set order matches the lockup output: Boltz's claim
-      // pubkey first, our refund pubkey second. Mirrors what was used
-      // by Boltz when generating the swap's aggregate key.
-      const trialMusig = new Musig(secp, keys, crypto.randomBytes(32), [
-        candidate,
-        keys.publicKey,
-      ]);
-      const trialTweaked = TaprootUtils.tweakMusig(trialMusig, tree.tree);
-      const trialOutput = detectSwap(trialTweaked, lockupTx);
-      if (trialOutput) {
-        musig = trialMusig;
-        tweakedKey = trialTweaked;
-        swapOutput = trialOutput;
-        claimPubKey = candidate;
-        break;
-      }
-    }
-    if (!swapOutput) {
-      throw new Error(
-        `Could not find swap output in lockup tx ${lockupTx.getId()}`
-          + ` (tried ${claimPubKeyCandidates.length} claim-pubkey`
-          + ' parity variant(s))'
-      );
-    }
+    const { musig, swapOutput, claimPubKey } = findSwapOutput(
+      secp, keys, claimPublicKey, tree, lockupTx
+    );
 
     // Cooperative refund tx: key-path spend, no witness script,
     // cooperative=true tells boltz-core to skip the script-leaf path.
@@ -433,18 +428,12 @@ async function main() {
       process.exit(4);
     }
 
-    // For unilateral refund we don't need claimPublicKey or Musig2 —
-    // the refund leaf script can be satisfied with our signature
-    // alone (CHECKSIG against the refund key + CSV via the locktime).
-    // We still need the aggregated output script to detectSwap, so
-    // we tweak with a temporary Musig session just to compute the
-    // tweaked output key. Cooperative=false routes through the
-    // script leaf.
-    if (!input.claimPublicKey) {
-      // We can still discover the swap output by trial-detecting
-      // against the tweaked key if we have the claim pubkey;
-      // without it we'd need extra metadata. For now require it
-      // even for unilateral refunds.
+    // The refund leaf is satisfied by our signature alone once the CLTV
+    // timeout has passed, so Boltz does not co-sign. Finding the lockup
+    // output and building the control block still need Boltz's claim
+    // pubkey: the output key is the Musig2 aggregate of both keys, tweaked
+    // with the swap tree.
+    if (!claimPublicKey) {
       process.stderr.write(
         JSON.stringify({
           event: 'refund_missing_claim_pubkey',
@@ -453,18 +442,9 @@ async function main() {
       );
       process.exit(9);
     }
-    const claimPubKey = Buffer.from(input.claimPublicKey, 'hex');
-    const musig = new Musig(secp, keys, crypto.randomBytes(32), [
-      claimPubKey,
-      keys.publicKey,
-    ]);
-    const tweakedKey = TaprootUtils.tweakMusig(musig, tree.tree);
-    const swapOutput = detectSwap(tweakedKey, lockupTx);
-    if (!swapOutput) {
-      throw new Error(
-        `Could not find swap output in lockup tx ${lockupTx.getId()}`
-      );
-    }
+    const { musig, swapOutput } = findSwapOutput(
+      secp, keys, claimPublicKey, tree, lockupTx
+    );
 
     const refundTx = targetFee(refundFeeRate, (fee) =>
       constructRefundTransaction(
@@ -489,8 +469,9 @@ async function main() {
       )
     );
     refundTx.version = 2;
-    // BIP-68 sequences are managed by constructRefundTransaction
-    // when cooperative=false. Don't override them.
+    // constructRefundTransaction sets nLockTime to the timeout (for the
+    // refund leaf's CHECKLOCKTIMEVERIFY) and the input sequence; don't
+    // override them.
     resignScriptPath(refundTx, swapOutput, keys, tree.refundLeaf);
 
     const finalTxHex = refundTx.toHex();

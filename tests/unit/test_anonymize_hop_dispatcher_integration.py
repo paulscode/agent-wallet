@@ -1425,13 +1425,15 @@ async def test_reverse_chain_broadcast_returns_txid_on_success(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_reverse_run_claim_subprocess_returns_txid_on_success(
+async def test_reverse_run_claim_subprocess_returns_tx_hex_on_success(
     monkeypatch,
     db_session,
     db_engine,
 ) -> None:
-    """When the swap row exists and ``cooperative_claim`` succeeds, the
-    reverse-leg adapter returns the claim txid the hop body persists."""
+    """When the swap row exists and the claim succeeds, the reverse-leg
+    adapter returns the claim tx HEX: the hop body runs the envelope and
+    output checks on it and derives claim_txid from it. (It used to return
+    the txid, which fails the envelope check after a good broadcast.)"""
     from uuid import uuid4 as _uuid4
 
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -1457,14 +1459,57 @@ async def test_reverse_run_claim_subprocess_returns_txid_on_success(
     import app.services.boltz_service as boltz_mod
 
     async def _fake_coop_claim(*, swap, lockup_tx_hex):
-        return "claim_txid_zzz", None
+        assert lockup_tx_hex == "0200lock"
+        return "claim_txid_zzz", "02000000claimhex", None
 
-    monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim", _fake_coop_claim)
+    monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
 
     deps = build_default_reverse_hop_deps()
-    txid, err = await deps.run_claim_subprocess(swap_id="rev-claim-ok", lockup_tx={"hex": "0200lock"})
+    tx_hex, err = await deps.run_claim_subprocess(swap_id="rev-claim-ok", lockup_tx={"hex": "0200lock"})
     assert err is None
-    assert txid == "claim_txid_zzz"
+    assert tx_hex == "02000000claimhex"
+
+
+@pytest.mark.asyncio
+async def test_reverse_run_claim_subprocess_errors_without_tx_hex(
+    monkeypatch,
+    db_session,
+    db_engine,
+) -> None:
+    """No hex back from a claim is an error, never the txid in its place."""
+    from uuid import uuid4 as _uuid4
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.models.boltz_swap import BoltzSwap, SwapStatus
+    from app.services.anonymize.hop_dispatcher import build_default_reverse_hop_deps
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+
+    swap = BoltzSwap(
+        id=_uuid4(),
+        api_key_id=_uuid4(),
+        boltz_swap_id="rev-claim-nohex",
+        status=SwapStatus.INVOICE_PAID,
+        invoice_amount_sats=250_000,
+        destination_address="bcrt1qdest",
+        status_history=[],
+    )
+    db_session.add(swap)
+    await db_session.commit()
+
+    import app.services.boltz_service as boltz_mod
+
+    async def _fake_coop_claim(*, swap, lockup_tx_hex):
+        return "claim_txid_zzz", None, None
+
+    monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
+
+    deps = build_default_reverse_hop_deps()
+    tx_hex, err = await deps.run_claim_subprocess(swap_id="rev-claim-nohex", lockup_tx="0200lock")
+    assert tx_hex is None
+    assert "no tx hex" in err
 
 
 @pytest.mark.asyncio
@@ -1500,9 +1545,9 @@ async def test_reverse_run_claim_subprocess_forwards_claim_error(
     import app.services.boltz_service as boltz_mod
 
     async def _fake_coop_claim(*, swap, lockup_tx_hex):
-        return None, "boltz cosign refused"
+        return None, None, "boltz cosign refused"
 
-    monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim", _fake_coop_claim)
+    monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
 
     deps = build_default_reverse_hop_deps()
     txid, err = await deps.run_claim_subprocess(swap_id="rev-claim-fail", lockup_tx="0200lock")

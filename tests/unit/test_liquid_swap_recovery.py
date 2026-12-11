@@ -213,7 +213,7 @@ async def test_cooperative_refund_drives_subprocess(
 
 
 @pytest.mark.asyncio
-async def test_unilateral_refund_passes_mode_and_omits_claim_pub(
+async def test_unilateral_refund_passes_mode_and_claim_pub(
     db_session,
     monkeypatch,
 ) -> None:
@@ -225,7 +225,9 @@ async def test_unilateral_refund_passes_mode_and_omits_claim_pub(
     assert result.mode == "unilateral"
     req = captured["refund_request"]
     assert req.mode == "unilateral"
-    assert req.claim_public_key_hex is None
+    # The script needs Boltz's claim pubkey in both modes: it finds the
+    # lockup output and builds the control block from the Musig2 aggregate.
+    assert req.claim_public_key_hex
 
 
 @pytest.mark.asyncio

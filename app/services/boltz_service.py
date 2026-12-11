@@ -1081,13 +1081,26 @@ class BoltzSwapService:
         swap: BoltzSwap,
         lockup_tx_hex: str,
     ) -> tuple[Optional[str], Optional[str]]:
+        """Cooperative claim; returns ``(txid, error)``.
+
+        See :meth:`cooperative_claim_with_hex`, which also returns the
+        broadcast transaction.
+        """
+        txid, _tx_hex, error = await self.cooperative_claim_with_hex(swap, lockup_tx_hex)
+        return txid, error
+
+    async def cooperative_claim_with_hex(
+        self,
+        swap: BoltzSwap,
+        lockup_tx_hex: str,
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Construct and broadcast a cooperative Taproot claim transaction.
 
         Delegates to Node.js boltz-core for Musig2 signing.
         Routes through Tor when configured.
         """
         if not CLAIM_SCRIPT_PATH.exists():
-            return None, f"Claim script not found at {CLAIM_SCRIPT_PATH}"
+            return None, None, f"Claim script not found at {CLAIM_SCRIPT_PATH}"
 
         claim_input = {
             "boltzUrl": self._boltz_url,
@@ -1101,6 +1114,9 @@ class BoltzSwapService:
             # Return the broadcast claim-tx hex on stdout so we can
             # cross-check the output script against our destination.
             "emitTxHexStdout": True,
+            # The script parses the destination for this network; without it
+            # it assumed mainnet, so a testnet/signet/regtest claim failed.
+            "network": settings.bitcoin_network,
         }
 
         proxy = self._proxy
@@ -1129,7 +1145,7 @@ class BoltzSwapService:
                 env=_SUBPROCESS_ENV,
             )
         except FileNotFoundError:
-            return None, "Node.js not found for claim script execution"
+            return None, None, "Node.js not found for claim script execution"
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(input=json.dumps(claim_input).encode()),
@@ -1147,30 +1163,30 @@ class BoltzSwapService:
                 await proc.wait()
             except Exception:  # noqa: BLE001
                 pass
-            return None, f"Claim script timed out ({script_timeout}s)"
+            return None, None, f"Claim script timed out ({script_timeout}s)"
         if proc.returncode != 0:
             stderr_safe = stderr_bytes[:500].decode("utf-8", errors="replace") if stderr_bytes else ""
             logger.error("Claim script failed (exit %d)", proc.returncode)
-            return None, f"Claim script failed: {stderr_safe}"
+            return None, None, f"Claim script failed: {stderr_safe}"
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
         try:
             output = json.loads(stdout_text.strip())
         except json.JSONDecodeError:
-            return None, f"Claim script returned invalid JSON: {stdout_text[:500]}"
+            return None, None, f"Claim script returned invalid JSON: {stdout_text[:500]}"
         txid = output.get("txid")
         if not txid:
-            return None, f"Claim script returned no txid: {output}"
+            return None, None, f"Claim script returned no txid: {output}"
         tx_hex = output.get("txHex")
         if tx_hex:
             verr = await self._verify_claim_output(swap, tx_hex)
             if verr:
-                return None, verr
+                return None, None, verr
         else:
             logger.warning(
                 "claim script returned no txHex; output cross-check skipped for swap %s",
                 swap.boltz_swap_id,
             )
-        return txid, None
+        return txid, tx_hex, None
 
     async def unilateral_claim(
         self,
@@ -1205,6 +1221,9 @@ class BoltzSwapService:
             # Return the broadcast claim-tx hex on stdout for the output
             # cross-check (see cooperative_claim).
             "emitTxHexStdout": True,
+            # The script parses the destination for this network; without it
+            # it assumed mainnet, so a testnet/signet/regtest claim failed.
+            "network": settings.bitcoin_network,
         }
         proxy = self._proxy
         if proxy:
@@ -1448,6 +1467,33 @@ class BoltzSwapService:
             return None, error
         return data, None
 
+    async def _resolve_boltz_claim_pubkey(
+        self,
+        swap: BoltzSwap,
+        claim_public_key_hex: Optional[str] = None,
+    ) -> Optional[str]:
+        """Boltz's claim pubkey for a submarine swap, for either refund mode.
+
+        Both need it: the cooperative refund co-signs with it, and the
+        unilateral one needs the Musig2 aggregate of both keys to find the
+        lockup output and build the refund leaf's control block. Backfills
+        rows created before ``boltzClaimPublicKey`` was persisted: the
+        type-agnostic status endpoint first (some Boltz API revisions echo
+        ``claimPublicKey``; it is only guaranteed on the create response),
+        then the claim leaf of the persisted swap tree, which yields an
+        x-only key (the refund script tries both parities).
+        """
+        claim_pubkey = claim_public_key_hex or swap.boltz_claim_public_key_hex
+        if not claim_pubkey:
+            info, err = await self.get_submarine_swap_info(swap.boltz_swap_id)
+            if not err and info:
+                candidate = info.get("claimPublicKey")
+                if candidate:
+                    claim_pubkey = candidate
+        if not claim_pubkey:
+            claim_pubkey = _extract_claim_pubkey_from_swap_tree(swap.boltz_swap_tree_json)
+        return claim_pubkey or None
+
     async def cooperative_refund_submarine(
         self,
         swap: BoltzSwap,
@@ -1474,24 +1520,7 @@ class BoltzSwapService:
         if not swap.boltz_swap_tree_json:
             return None, "swap is missing the persisted swap tree"
 
-        # Backfill missing pieces from Boltz for legacy rows created
-        # before we persisted ``boltzClaimPublicKey`` / the lockup tx.
-        claim_pubkey = claim_public_key_hex or swap.boltz_claim_public_key_hex
-        if not claim_pubkey:
-            # Try the type-agnostic status endpoint first. Some
-            # Boltz API revisions echo ``claimPublicKey`` back here;
-            # most do not (it's only guaranteed on the create
-            # response). On miss, fall through to a swap-tree
-            # extraction — the claim leaf script embeds the x-only
-            # pubkey at a fixed offset for the boltz-core submarine
-            # taproot template.
-            info, err = await self.get_submarine_swap_info(swap.boltz_swap_id)
-            if not err and info:
-                candidate = info.get("claimPublicKey")
-                if candidate:
-                    claim_pubkey = candidate
-        if not claim_pubkey:
-            claim_pubkey = _extract_claim_pubkey_from_swap_tree(swap.boltz_swap_tree_json)
+        claim_pubkey = await self._resolve_boltz_claim_pubkey(swap, claim_public_key_hex)
         if not claim_pubkey:
             return None, (
                 "cannot determine Boltz claim public key "
@@ -1624,8 +1653,18 @@ class BoltzSwapService:
             if lookup_err or not lockup_tx_hex:
                 return None, (f"cannot fetch lockup tx for unilateral refund: {lookup_err}")
 
-        # Same envelope as the cooperative path, minus the claim pubkey
-        # (the script-path refund needs no Musig2 co-signing); ``mode`` plus
+        # The script-path refund needs no co-signing, but the script still
+        # needs Boltz's claim pubkey to find the lockup output and build the
+        # control block (it refuses with exit 9 without it).
+        claim_pubkey = await self._resolve_boltz_claim_pubkey(swap)
+        if not claim_pubkey:
+            return None, (
+                "cannot determine Boltz claim public key "
+                "(missing on row, not returned by Boltz status endpoint, "
+                "and could not be extracted from the persisted swap tree)"
+            )
+
+        # Same envelope as the cooperative path; ``mode`` plus
         # ``currentBlockHeight`` route the JS subprocess to the refund leaf.
         refund_input: dict[str, Any] = {
             "mode": "unilateral",
@@ -1633,6 +1672,7 @@ class BoltzSwapService:
             "swapId": swap.boltz_swap_id,
             "refundPrivateKey": decrypt_field(swap.claim_private_key_hex),
             "refundPublicKey": swap.claim_public_key_hex,
+            "claimPublicKey": claim_pubkey,
             "swapTree": swap.boltz_swap_tree_json,
             "lockupTxHex": lockup_tx_hex,
             "refundAddress": refund_address,

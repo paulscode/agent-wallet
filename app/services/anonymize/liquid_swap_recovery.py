@@ -407,6 +407,14 @@ async def unilateral_refund_submarine_leg(
     if not blinding_priv or not refund_priv:
         raise LiquidRecoveryStateMissingError("leg-2 swap_state missing refund key material")
 
+    # Boltz does not co-sign a script-path refund, but the script still
+    # needs Boltz's claim pubkey: the lockup's output key and the refund
+    # leaf's control block are built from the Musig2 aggregate of both
+    # keys. submarine_refund_liquid.js exits 9 without it.
+    claim_pub = state.get("claim_public_key_hex")
+    if not claim_pub:
+        raise LiquidRecoveryStateMissingError("leg-2 swap_state missing claim_public_key_hex")
+
     request = LiquidRefundRequest(
         boltz_url=str(operator_url),
         swap_id=boltz_swap_id,
@@ -417,10 +425,7 @@ async def unilateral_refund_submarine_leg(
         blinding_key_hex=str(blinding_priv),
         timeout_block_height=int(state.get("timeout_block_height") or 0),
         network=_network_to_subprocess_name(network),
-        # Unilateral path does not require Boltz's claim pubkey
-        # (no Musig2); omit so the JS subprocess picks the
-        # script-path branch unambiguously.
-        claim_public_key_hex=None,
+        claim_public_key_hex=str(claim_pub),
         asset_id_hex=asset_id.hex(),
         current_block_height=current_block_height,
         fee_rate_sat_per_vb=fee_rate_sat_per_vb,

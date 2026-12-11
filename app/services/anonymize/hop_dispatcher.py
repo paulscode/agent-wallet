@@ -161,10 +161,11 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
         lockup_tx: Any,
     ) -> tuple[Any, Any]:
         # The LN-source reverse leg delegates to
-        # ``boltz_service.cooperative_claim`` which already spawns
-        # ``boltz_claim.js`` with timeouts + SOCKS proxy + fd-3 hex
-        # transport.
-        # The wallet's cooperative_claim takes a swap row; the
+        # ``boltz_service.cooperative_claim_with_hex``, which spawns
+        # ``boltz_claim.js`` with timeouts + SOCKS proxy, verifies the
+        # claim pays the swap's destination, and returns the broadcast
+        # tx hex (the script prints it on stdout when asked).
+        # The wallet's claim takes a swap row; the
         # adapter signature exposes the swap_id + lockup hex so the
         # reverse-leg implementation can mock-test the call.
         from sqlalchemy import select
@@ -178,18 +179,18 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
             if swap is None:
                 return None, f"swap row missing for id={swap_id}"
             lockup_hex = lockup_tx if isinstance(lockup_tx, str) else (lockup_tx or {}).get("hex", "")
-            txid, error = await boltz_service.cooperative_claim(
+            _txid, tx_hex, error = await boltz_service.cooperative_claim_with_hex(
                 swap=swap,
                 lockup_tx_hex=lockup_hex,
             )
-        # cooperative_claim returns the txid; the fd-3
-        # contract expects the hex itself. Production wiring reads
-        # the hex from the subprocess's fd 3; the LN-source reverse
-        # leg falls back to the swap row's claim_tx_hex column
-        # populated by the wallet path.
+        # The reverse hop expects the claim tx hex, not the txid: it runs
+        # the envelope and output checks on it, persists it as
+        # claim_tx_hex and derives claim_txid from it.
         if error:
             return None, error
-        return txid or "", None
+        if not tx_hex:
+            return None, "claim script returned no tx hex"
+        return tx_hex, None
 
     async def _chain_broadcast(tx_hex: str) -> tuple[Any, Any]:
         # Self-broadcast fallback through the

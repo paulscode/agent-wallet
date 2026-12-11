@@ -296,7 +296,11 @@ async function main() {
             cooperative: false,
             type: OutputType.Taproot,
             swapTree: tree,
-            internalKey: tweakedKey,
+            // The control block carries the untweaked aggregate key, not
+            // the tweaked output key (which made nodes reject the claim).
+            // Liquid PSETs are already version 2 with RBF sequences, so the
+            // version/sequence assignments below change nothing that is signed.
+            internalKey: musig.getAggregatedPublicKey(),
             blindingPrivateKey: blindingPrivKey,
           },
         ],

@@ -2936,7 +2936,9 @@ class TestUnilateralRefundSubmarine:
     method must refuse until the chain tip passes the timeout.
     """
 
-    def _make_swap(self, *, timeout_block_height=800_000):
+    _BOLTZ_CLAIM_PUB = "03" + "cd" * 32
+
+    def _make_swap(self, *, timeout_block_height=800_000, boltz_claim_pub=_BOLTZ_CLAIM_PUB):
         return BoltzSwap(
             id=uuid4(),
             api_key_id=uuid4(),
@@ -2947,8 +2949,108 @@ class TestUnilateralRefundSubmarine:
             timeout_block_height=timeout_block_height,
             claim_private_key_hex="encrypted_key",
             claim_public_key_hex="02" + "ab" * 32,
+            boltz_claim_public_key_hex=boltz_claim_pub,
             boltz_swap_tree_json={"refundLeaf": {}, "claimLeaf": {}},
         )
+
+    @staticmethod
+    def _capturing_subprocess(captured: dict):
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock(return_value=None)
+
+        async def _capture(input=None):
+            captured["input"] = input.decode() if input is not None else None
+            return (b'{"txid": "refund_txid_abc"}', b"")
+
+        proc.communicate = AsyncMock(side_effect=_capture)
+        return patch(
+            "app.services.boltz_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=proc),
+        )
+
+    @pytest.mark.asyncio
+    async def test_payload_carries_boltz_claim_pubkey(self):
+        """submarine_refund.js exits 9 in unilateral mode without Boltz's
+        claim pubkey: it needs the Musig2 aggregate to find the lockup output
+        and build the control block, even though Boltz does not co-sign."""
+        svc = BoltzSwapService()
+        swap = self._make_swap()
+        captured: dict = {}
+        with (
+            patch.object(
+                svc,
+                "get_submarine_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=("020000...", None),
+            ),
+            patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
+            self._capturing_subprocess(captured),
+        ):
+            txid, err = await svc.unilateral_refund_submarine(
+                swap, refund_address="bcrt1qrefund", btc_tip_height=800_001
+            )
+        assert err is None
+        payload = json.loads(captured["input"])
+        assert payload["mode"] == "unilateral"
+        assert payload["claimPublicKey"] == self._BOLTZ_CLAIM_PUB
+        assert payload["refundPublicKey"] == "02" + "ab" * 32
+
+    @pytest.mark.asyncio
+    async def test_backfills_claim_pubkey_from_boltz_status(self):
+        """A row created before the key was persisted gets it from Boltz's
+        status endpoint, as the cooperative refund does."""
+        svc = BoltzSwapService()
+        swap = self._make_swap(boltz_claim_pub=None)
+        captured: dict = {}
+        with (
+            patch.object(
+                svc,
+                "get_submarine_swap_info",
+                new_callable=AsyncMock,
+                return_value=({"claimPublicKey": "02" + "ee" * 32}, None),
+            ),
+            patch.object(
+                svc,
+                "get_submarine_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=("020000...", None),
+            ),
+            patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
+            self._capturing_subprocess(captured),
+        ):
+            txid, err = await svc.unilateral_refund_submarine(
+                swap, refund_address="bcrt1qrefund", btc_tip_height=800_001
+            )
+        assert err is None
+        assert json.loads(captured["input"])["claimPublicKey"] == "02" + "ee" * 32
+
+    @pytest.mark.asyncio
+    async def test_refuses_without_any_claim_pubkey(self):
+        svc = BoltzSwapService()
+        swap = self._make_swap(boltz_claim_pub=None)
+        with (
+            patch.object(
+                svc,
+                "get_submarine_swap_info",
+                new_callable=AsyncMock,
+                return_value=(None, "not found"),
+            ),
+            patch.object(
+                svc,
+                "get_submarine_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=("020000...", None),
+            ),
+            _mock_node_subprocess(returncode=0, stdout='{"txid": "x"}') as spawn,
+        ):
+            txid, err = await svc.unilateral_refund_submarine(
+                swap, refund_address="bcrt1qrefund", btc_tip_height=800_001
+            )
+        assert txid is None
+        assert "claim public key" in err
+        spawn.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_refuses_before_timeout(self):

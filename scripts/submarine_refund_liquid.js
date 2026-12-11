@@ -472,6 +472,7 @@ async function main() {
     }
 
     let swapOutput = null;
+    let musig = null;
     for (const candidate of claimPubKeyCandidates) {
       const trialMusig = new Musig(zkp, keys, crypto.randomBytes(32), [
         candidate,
@@ -483,6 +484,7 @@ async function main() {
       const trialOutput = detectSwap(trialTweaked, lockupTx);
       if (trialOutput) {
         swapOutput = trialOutput;
+        musig = trialMusig;
         break;
       }
     }
@@ -502,6 +504,10 @@ async function main() {
             cooperative: false,
             type: OutputType.Taproot,
             swapTree: tree,
+            // Script-path spends need the untweaked aggregate key for the
+            // control block; without it boltz-core refused to build the
+            // refund ("not all Taproot inputs have an internal key").
+            internalKey: musig.getAggregatedPublicKey(),
             blindingPrivateKey: blindingPrivKey,
           },
         ],
@@ -514,8 +520,9 @@ async function main() {
       )
     );
     refundTx.version = 2;
-    // BIP-68 sequences for the refund-leaf CHECKLOCKTIMEVERIFY are
-    // managed by constructLiquidRefund when cooperative=false.
+    // constructLiquidRefund sets nLockTime (the refund leaf's
+    // CHECKLOCKTIMEVERIFY) and the sequence; the PSET is already version 2,
+    // so the assignment above changes nothing that is signed.
 
     const finalTxHex = refundTx.toHex();
     const broadcast = await httpRequest(

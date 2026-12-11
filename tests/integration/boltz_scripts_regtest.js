@@ -40,7 +40,11 @@ function rpcOnce(method, params, wallet) {
     const r = http.request({ host: '127.0.0.1', port: rpcPort, path: wallet ? `/wallet/${wallet}` : '/', method: 'POST',
       auth: `${rpcUser}:${rpcPass}`, headers: { 'content-type': 'application/json' } }, (rs) => {
       let d = ''; rs.on('data', (c) => (d += c)); rs.on('end', () => {
-        const j = JSON.parse(d); j.error ? reject(new Error(j.error.message)) : resolve(j.result);
+        let j;
+        try { j = JSON.parse(d); } catch {
+          return reject(new Error(`${method}: HTTP ${rs.statusCode}, non-JSON reply: ${d.slice(0, 120)}`));
+        }
+        j.error ? reject(new Error(j.error.message)) : resolve(j.result);
       });
     });
     r.on('error', reject); r.end(body);
@@ -116,7 +120,10 @@ async function claimCase(secp, mode) {
   }]]);
 }
 
-async function refundCase(secp, mode) {
+// keyForm 'xonly' passes Boltz's claim key as 32 bytes, as boltz_service
+// does for rows whose key comes from the swap tree; the script must find the
+// parity that matches the lockup.
+async function refundCase(secp, mode, keyForm = 'compressed') {
   const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
   const preimage = crypto.randomBytes(32);
   const height = await rpc('getblockcount');
@@ -131,7 +138,8 @@ async function refundCase(secp, mode) {
   const dest = await rpc('getnewaddress', ['', 'bech32m'], 'w');
   return runScript('submarine_refund.js', {
     swapId: 's', mode, network: 'regtest', refundPrivateKey: ours.privateKey.toString('hex'),
-    refundPublicKey: ours.publicKey.toString('hex'), claimPublicKey: boltz.publicKey.toString('hex'),
+    refundPublicKey: ours.publicKey.toString('hex'),
+    claimPublicKey: (keyForm === 'xonly' ? boltz.publicKey.subarray(1) : boltz.publicKey).toString('hex'),
     swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, refundAddress: dest,
     timeoutBlockHeight: timeout, currentBlockHeight: await rpc('getblockcount'),
   }, [['/refund', boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)]]);
@@ -142,9 +150,10 @@ async function refundCase(secp, mode) {
   const secp = await (zkpInit.default || zkpInit)();
   console.log(`node ${process.version}`);
   let failed = 0;
-  for (const [name, fn, mode] of [['claim', claimCase, 'cooperative'], ['claim', claimCase, 'unilateral'],
-    ['refund', refundCase, 'cooperative'], ['refund', refundCase, 'unilateral']]) {
-    const r = await fn(secp, mode);
+  for (const [name, fn, mode, keyForm] of [['claim', claimCase, 'cooperative'], ['claim', claimCase, 'unilateral'],
+    ['refund', refundCase, 'cooperative'], ['refund', refundCase, 'unilateral'],
+    ['refund-xonly', refundCase, 'cooperative', 'xonly'], ['refund-xonly', refundCase, 'unilateral', 'xonly']]) {
+    const r = await fn(secp, mode, keyForm);
     const ok = r.code === 0 && r.broadcastHex && !r.broadcastErr;
     if (!ok) failed++;
     const v = r.broadcastHex ? bitcoin.Transaction.fromHex(r.broadcastHex) : null;

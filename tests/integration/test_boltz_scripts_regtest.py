@@ -105,5 +105,7 @@ def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None
         "claim/unilateral",
         "refund/cooperative",
         "refund/unilateral",
+        "refund-xonly/cooperative",
+        "refund-xonly/unilateral",
     ):
         assert f"PASS {case}" in report, report
