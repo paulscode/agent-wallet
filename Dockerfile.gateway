@@ -8,7 +8,8 @@
 ## toolchain bloat / build-time secrets.
 
 # ─── Builder ─────────────────────────────────────────────────────────
-# Builder and runtime pinned by digest (2026-10-25). Trixie matches the app
+# Builder and runtime pinned by digest (builder 2026-10-25, still current on
+# 2026-12-11; runtime 2026-12-11). Trixie matches the app
 # image (python:3.12-slim), which this binary is also copied into.
 FROM rust:1.98-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS builder
 
@@ -34,17 +35,17 @@ COPY proto proto
 RUN mkdir -p bolt12-gateway/src \
     && echo 'fn main() {}' > bolt12-gateway/src/main.rs \
     && echo '' > bolt12-gateway/src/lib.rs \
-    && cargo build --release -p bolt12-gateway \
+    && cargo build --release --locked -p bolt12-gateway \
     && rm -rf bolt12-gateway/src
 
 # Now copy real source and build for real.
 COPY bolt12-gateway bolt12-gateway
 RUN touch bolt12-gateway/src/main.rs bolt12-gateway/src/lib.rs \
-    && cargo build --release -p bolt12-gateway \
+    && cargo build --release --locked -p bolt12-gateway \
     && strip target/release/bolt12-gateway
 
 # ─── Runtime ─────────────────────────────────────────────────────────
-FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

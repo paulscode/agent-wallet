@@ -89,7 +89,6 @@ docker-compose.override.yml
 
 # ── Node.js (boltz-core claim scripts) ──
 scripts/node_modules/
-scripts/package-lock.json
 
 # ── Rust (BOLT 12 gateway) ──
 /target/
