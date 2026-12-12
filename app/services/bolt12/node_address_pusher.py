@@ -46,6 +46,13 @@ from app.services.bolt12_gateway import (
 
 logger = logging.getLogger(__name__)
 
+# Per-node address cap. Each node goes to the gateway as one gRPC message,
+# and the gateway refuses any message over 64 KiB, which fails the whole
+# push. LND's graph can hold a node whose announcement repeats one address
+# well over a thousand times (seen on mainnet, December 2026), so the
+# addresses are deduplicated and capped. Real nodes announce a handful.
+MAX_ADDRESSES_PER_NODE = 16
+
 
 async def collect_addresses_from_lnd(
     *,
@@ -96,10 +103,12 @@ def _build_payload(
             continue
 
         addresses: list[str] = []
+        seen: set[str] = set()
         for entry in node.get("addresses") or []:
             addr = (entry or {}).get("addr")
-            if not addr or not addr.strip():
+            if not addr or not addr.strip() or addr in seen:
                 continue
+            seen.add(addr)
             addresses.append(addr)
         if not addresses:
             continue
@@ -114,7 +123,7 @@ def _build_payload(
         # arbitrarily.
         indexed = list(enumerate(addresses))
         indexed.sort(key=lambda pair: (".onion" not in pair[1], pair[0]))
-        addresses = [addr for _, addr in indexed]
+        addresses = [addr for _, addr in indexed][:MAX_ADDRESSES_PER_NODE]
 
         try:
             ts = int(node.get("last_update") or 0)

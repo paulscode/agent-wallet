@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.services.bolt12.node_address_pusher import (
+    MAX_ADDRESSES_PER_NODE,
     _build_payload,
     push_once,
     run_node_address_pusher,
@@ -102,6 +103,27 @@ def test_onion_address_listed_first() -> None:
     )
     assert len(payload) == 1
     assert payload[0].addresses == ("abc.onion:9735", "1.2.3.4:9735", "5.6.7.8:9735")
+
+
+def test_duplicate_addresses_are_dropped() -> None:
+    # LND's graph can repeat one address >1000 times for a node; sent as
+    # is, that node's message exceeded the gateway's 64 KiB limit and the
+    # gateway refused the whole push.
+    onion = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz234567a.onion:9735"
+    raw = [_node("02" + "11" * 32, [onion] * 1694 + ["1.2.3.4:9735", onion], channels=5)]
+    (entry,) = _build_payload(raw, max_nodes=10)
+    assert entry.addresses == (onion, "1.2.3.4:9735")
+
+
+def test_addresses_capped_per_node_onion_first() -> None:
+    clear = [f"10.0.{i // 256}.{i % 256}:9735" for i in range(200)]
+    raw = [_node("02" + "22" * 32, clear + ["x" * 56 + ".onion:9735"], channels=5)]
+    (entry,) = _build_payload(raw, max_nodes=10)
+    assert len(entry.addresses) == MAX_ADDRESSES_PER_NODE
+    assert entry.addresses[0].endswith(".onion:9735")
+    assert entry.addresses[1:] == tuple(clear[: MAX_ADDRESSES_PER_NODE - 1])
+    # Well under the gateway's 64 KiB per-message limit.
+    assert sum(len(a) for a in entry.addresses) < 4096
 
 
 def test_max_nodes_zero_returns_empty() -> None:

@@ -56,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mainnet, so a claim on testnet, signet or regtest failed.
 - The Tor NEWNYM throttle and the fail-open alert throttle no longer skip
   their first run after the host boots.
+- **The BOLT 12 gateway's peer address cache could stay empty.**
+  A node in the public Lightning graph lists the same address over a
+  thousand times, which made its entry larger than the gateway accepts, so
+  the gateway refused the whole hourly push of known peer addresses. Without
+  that cache the gateway cannot reach a payer it is not already connected to,
+  and drops its BOLT 12 invoice reply. Addresses are now deduplicated and
+  capped at 16 per node.
 - The BOLT 12 gateway logged every HTTP/2 frame of its gRPC server at TRACE
   level, hundreds of lines a second, because a fixed maximum level replaced
   its log filter. It now logs at info (debug for the gateway itself), and
