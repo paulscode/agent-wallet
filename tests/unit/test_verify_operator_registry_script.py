@@ -28,12 +28,13 @@ def _run(*args: str) -> subprocess.CompletedProcess:
     )
 
 
-def test_shipped_registry_fails_until_signed() -> None:
-    """The committed operators.json changed after the last signing, so the
-    check fails (exit 1, one line) until the release signature is added."""
+def test_shipped_registry_verifies() -> None:
+    """The committed operators.json carries Paul's release signature. An
+    edit without re-signing fails here (and in the release check) instead
+    of shipping a registry that makes the wallet stop taking new swaps."""
     proc = _run()
-    assert proc.returncode == 1
-    assert proc.stdout.startswith("FAIL: operators.json does not verify")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout.startswith("OK: operators.json verifies against FF76D4843EBD7FA06D92DC0CB8AB7B8E7E280E1A")
     assert len(proc.stdout.strip().splitlines()) == 1
 
 
