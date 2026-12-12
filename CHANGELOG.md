@@ -52,7 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which refunds to a new wallet address: right away if the swap provider
   co-signs, otherwise once that block is reached. A lockup that is spent
   drops out by itself. `scripts/recover_submarine_swap.py list` and
-  `refund <swap-id>` do the same from the command line.
+  `refund <swap-id>` do the same from the command line. A refund runs
+  once: another is refused while the first is waiting to confirm or has
+  confirmed. The refund without the provider is refused when your LND
+  shows the swap's invoice paid, since the lockup is then the provider's.
 
 ### Changed
 
@@ -79,7 +82,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   swaps are not affected) and Anonymize refuses to start, as before.
   `BOLTZ_API_URL`, `BOLTZ_ONION_URL` and the per-leg
   `BOLTZ_SUBMARINE_*_URL` / `BOLTZ_REVERSE_*_URL` settings are gone;
-  `start.sh` removes them from an existing `.env` and says so.
+  `start.sh` removes them from an existing `.env` and says so. A
+  `BOLTZ_API_URL` that pointed somewhere other than Boltz's mainnet API
+  (testnet, regtest, your own backend) is kept as `LEGACY_BOLTZ_API_URL`,
+  so the database upgrade records that address on the swaps made with it.
+- **Swap fees stay within what you were shown.** The fee shown is the
+  first answering provider's. The wallet moves on to another provider only
+  if that provider's percentage fee and miner fees are no higher, and it
+  never uses a provider whose fee is above `SWAP_MAX_FEE_PERCENT` (default
+  1.5%). When no provider qualifies, the swap is refused with that reason.
+  An amount that falls between two providers' ranges is refused with each
+  provider's range.
+- **Testnet, signet and regtest use only `SWAP_PROVIDERS_OVERRIDE`.** The
+  signed provider list names mainnet services, so on any other network it
+  offers none for new swaps. An override entry may give just a clearnet
+  URL (no onion), so a self-hosted regtest backend works without Tor.
 - **Smaller swap limits.** Limits now come from each provider's live answer
   instead of Boltz's fixed 25,000 to 25,000,000 sats: today SATS Routing
   takes 2,000 to 2,000,000 sats and Middle Way 100,000 to 10,000,000 sats
@@ -92,7 +109,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   legs at the two operators, chosen at random among those that fit; Boltz is
   no longer the fixed reverse operator. With two operators, on-chain
   sessions stay capped at `moderate` (the cap now counts enabled operators,
-  not registry entries).
+  not registry entries). On chain a bin is offered only when two different
+  operators can take its two legs, and without live limits only bins inside
+  the default range are offered. On Docker installs `start.sh` rewrites the
+  old default bins and `ANONYMIZE_MIN_SAT=50000` in `.env` to the new
+  defaults; bins you set yourself are kept, with a note.
+- **Anonymize sessions from 0.4.x pick a new operator when theirs is
+  gone.** A session bound to Boltz or Eldamar that has no swap yet for that
+  leg moves to an enabled operator (never the one its other leg uses), and
+  the log says so. A leg whose swap exists stays where it is. An
+  `ANONYMIZE_*_OPERATOR*` setting that names an operator no longer enabled
+  is ignored with a warning instead of stopping the wallet, and a reverse
+  operator picked at random is never the one pinned to the submarine leg.
 - **The multi-output Anonymize API is off.** `/anonymize/quote/multi` and
   `/anonymize/sessions/multi` return 404 unless
   `ANONYMIZE_MULTI_OUTPUT_ENABLED` is set, and Anonymize refuses to start

@@ -551,7 +551,7 @@ Lightning-to-on-chain reverse submarine swaps through a swap service (see
 
 | Method | Path | Auth | Body | Description |
 |---|---|---|---|---|
-| `GET` | `/v1/cold-storage/fees` | any | — | Current swap fees and limits of the swap services |
+| `GET` | `/v1/cold-storage/fees` | any | none | Current swap fees and limits of the swap services |
 | `POST` | `/v1/cold-storage/initiate` | admin | `InitiateSwapRequest` | Start a Lightning→on-chain swap |
 | `GET` | `/v1/cold-storage/swaps?limit=20` | any | — | List swaps for your API key (max 50) |
 | `GET` | `/v1/cold-storage/swaps/{swap_id}` | any | — | Get swap status (UUID path param) |

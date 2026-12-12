@@ -127,7 +127,7 @@ const GLOSSARY = {
     },
     'on-chain': {
         title: 'Bitcoin chain / on-chain',
-        body: 'The main Bitcoin ledger — slower than Lightning (~10 minutes per confirmation) and has a per-transaction fee, but anyone can see and verify the transaction with a block explorer.',
+        body: 'The main Bitcoin ledger. It is slower than Lightning (~10 minutes per confirmation) and has a per-transaction fee, but anyone can see and verify the transaction with a block explorer.',
     },
     'swap-service': {
         title: 'Swap service',
@@ -155,7 +155,7 @@ const GLOSSARY = {
     },
     'inbound-bootstrap': {
         title: 'Build inbound efficiently',
-        body: 'Inbound (receive) capacity normally costs as much to set up as the amount you want to receive. This option recycles the same funds instead: it opens one channel, swaps that channel\'s balance back to your on-chain wallet (which leaves the channel able to receive), then reuses the returned funds to open the next channel — and repeats. You can build several times your starting amount in inbound, but each round waits for on-chain confirmations, so it takes hours and costs a little in fees each round. It runs in the background; you can keep using the wallet.',
+        body: 'Inbound (receive) capacity normally costs as much to set up as the amount you want to receive. This option recycles the same funds instead: it opens one channel, swaps that channel\'s balance back to your on-chain wallet (which leaves the channel able to receive), then reuses the returned funds to open the next channel, and repeats. You can build several times your starting amount in inbound, but each round waits for on-chain confirmations, so it takes hours and costs a little in fees each round. It runs in the background; you can keep using the wallet.',
     },
 };
 
