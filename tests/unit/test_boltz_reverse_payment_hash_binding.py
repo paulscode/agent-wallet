@@ -36,7 +36,7 @@ _BOLTZ_RESPONSE = {
 
 
 def _patch_common(monkeypatch, *, preimage_hash: str) -> None:
-    async def _fake_pair_info(self):
+    async def _fake_pair_info(self, endpoint=None):
         return {
             "min": 1,
             "max": 10_000_000,

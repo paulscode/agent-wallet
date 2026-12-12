@@ -26,7 +26,25 @@ import pytest
 
 from app.models.boltz_swap import BoltzSwap, SwapStatus
 from app.services.boltz_service import BoltzSwapService
+from app.services.swap_providers import ProviderEndpoint
 from tests._bolt11_fixtures import BIND_INVOICE, BIND_INVOICE_PRINCIPAL_SATS, BIND_PAYMENT_HASH
+
+# One provider endpoint for tests that drive the HTTP layer directly.
+_EP = ProviderEndpoint(
+    provider_id="test",
+    display_name="Test Provider",
+    base_url="http://testprovider.onion/v2",
+    clearnet_url="https://swap.test/v2",
+)
+
+
+def _row(boltz_swap_id: str) -> MagicMock:
+    """A swap row with a recorded provider, for the per-swap helpers."""
+    swap = MagicMock()
+    swap.boltz_swap_id = boltz_swap_id
+    swap.provider_id = "test"
+    swap.provider_base_url = "https://swap.test/v2"
+    return swap
 
 
 def _patch_capped(*, return_value=None, side_effect=None):
@@ -387,7 +405,7 @@ class TestGetReversePairInfo:
             }
         }
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(boltz_response, None)):
-            info, err = await svc.get_reverse_pair_info()
+            info, err = await svc.get_reverse_pair_info(_EP)
 
         assert err is None
         assert info["min"] == 50000
@@ -406,12 +424,11 @@ class TestGetReversePairInfo:
             "fees_miner_claim": 2500,
             "hash": "x",
         }
-        svc._pair_info_cache = cached
-        svc._pair_info_cached_at = datetime.now(timezone.utc)
+        svc._pair_info_fresh["test"] = (cached, datetime.now(timezone.utc))
 
         # Should return cache without calling _request
         with patch.object(svc, "_request", new_callable=AsyncMock) as mock_req:
-            info, err = await svc.get_reverse_pair_info()
+            info, err = await svc.get_reverse_pair_info(_EP)
             mock_req.assert_not_called()
 
         assert info == cached
@@ -419,8 +436,7 @@ class TestGetReversePairInfo:
     @pytest.mark.asyncio
     async def test_cache_expired(self):
         svc = BoltzSwapService()
-        svc._pair_info_cache = {"min": 1}
-        svc._pair_info_cached_at = datetime.now(timezone.utc) - timedelta(seconds=120)
+        svc._pair_info_fresh["test"] = ({"min": 1}, datetime.now(timezone.utc) - timedelta(seconds=120))
 
         boltz_response = {
             "BTC": {
@@ -432,7 +448,7 @@ class TestGetReversePairInfo:
             }
         }
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(boltz_response, None)):
-            info, err = await svc.get_reverse_pair_info()
+            info, err = await svc.get_reverse_pair_info(_EP)
 
         assert info["min"] == 60000  # Fresh data
 
@@ -440,7 +456,7 @@ class TestGetReversePairInfo:
     async def test_btc_pair_missing(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"ETH": {}}, None)):
-            info, err = await svc.get_reverse_pair_info()
+            info, err = await svc.get_reverse_pair_info(_EP)
         assert info is None
         assert "not found" in err
 
@@ -448,7 +464,7 @@ class TestGetReversePairInfo:
     async def test_request_error_propagated(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "timeout")):
-            info, err = await svc.get_reverse_pair_info()
+            info, err = await svc.get_reverse_pair_info(_EP)
         assert info is None
         assert "timeout" in err
 
@@ -544,7 +560,7 @@ class TestCreateReverseSwap:
         with patch.object(svc, "get_reverse_pair_info", new_callable=AsyncMock, return_value=(pair_info, None)):
             swap, err = await svc.create_reverse_swap(db_session, uuid4(), 10000, "bcrt1qdest")
         assert swap is None
-        assert "between" in err
+        assert "smallest" in err and "50,000 sats" in err
 
     @pytest.mark.asyncio
     async def test_amount_above_max(self, db_session):
@@ -560,7 +576,7 @@ class TestCreateReverseSwap:
         with patch.object(svc, "get_reverse_pair_info", new_callable=AsyncMock, return_value=(pair_info, None)):
             swap, err = await svc.create_reverse_swap(db_session, uuid4(), 999999, "bcrt1qdest")
         assert swap is None
-        assert "between" in err
+        assert "largest" in err and "100,000 sats" in err
 
     @pytest.mark.asyncio
     async def test_pair_info_error(self, db_session):
@@ -1201,26 +1217,6 @@ class TestCooperativeClaim:
 # ─── broadcast_transaction ────────────────────────────────────────────
 
 
-class TestBroadcastTransaction:
-    """Tests for broadcast_transaction."""
-
-    @pytest.mark.asyncio
-    async def test_broadcast_success(self):
-        svc = BoltzSwapService()
-        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"id": "tx123"}, None)):
-            txid, err = await svc.broadcast_transaction("0200000001...")
-        assert txid == "tx123"
-        assert err is None
-
-    @pytest.mark.asyncio
-    async def test_broadcast_error(self):
-        svc = BoltzSwapService()
-        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "invalid tx")):
-            txid, err = await svc.broadcast_transaction("invalid")
-        assert txid is None
-        assert "invalid tx" in err
-
-
 # ─── recover_pending_swaps ────────────────────────────────────────────
 
 
@@ -1479,7 +1475,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with _patch_capped(return_value=mock_response):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data == {"status": "ok"}
         assert err is None
 
@@ -1496,7 +1492,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with _patch_capped(side_effect=httpx.HTTPStatusError("error", request=MagicMock(), response=mock_resp)):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data is None
         assert "400" in err
         assert "invalid amount" in err
@@ -1514,7 +1510,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with _patch_capped(side_effect=httpx.HTTPStatusError("error", request=MagicMock(), response=mock_resp)):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data is None
         assert "500" in err
 
@@ -1533,7 +1529,7 @@ class TestBoltzServiceRequest:
             mock_settings.boltz_use_tor = False
             mock_settings.boltz_api_url = "https://api.boltz.exchange"
             mock_settings.lnd_tor_proxy = None
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
 
         assert data is None
         assert "ConnectError" in err
@@ -1556,7 +1552,7 @@ class TestBoltzServiceRequest:
             mock_settings.boltz_use_tor = True
             mock_settings.boltz_onion_url = "http://boltz.onion"
             mock_settings.lnd_tor_proxy = "socks5://proxy:9050"
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
 
         assert data == {"ok": True}
         mock_clearnet.assert_called_once()
@@ -1585,6 +1581,7 @@ class TestBoltzServiceRequest:
                 "POST",
                 "/swap/reverse",
                 {"claimAddress": "bc1qsecret"},
+                endpoint=_EP,
                 allow_clearnet_fallback=False,
             )
 
@@ -1608,7 +1605,7 @@ class TestBoltzServiceRequest:
             mock_settings.boltz_use_tor = True
             mock_settings.boltz_onion_url = "http://boltz.onion"
             mock_settings.lnd_tor_proxy = "socks5://proxy:9050"
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
 
         assert data == {"ok": True}
 
@@ -1628,7 +1625,7 @@ class TestBoltzServiceRequest:
             mock_settings.boltz_use_tor = True
             mock_settings.boltz_onion_url = "http://boltz.onion"
             mock_settings.lnd_tor_proxy = "socks5://proxy:9050"
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
 
         assert data == {"ok": True}
 
@@ -1640,7 +1637,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with _patch_capped(side_effect=RuntimeError("unexpected")):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data is None
         assert "unexpected" in err
 
@@ -1656,7 +1653,7 @@ class TestBoltzServiceRequestClearnet:
         mock_response.raise_for_status = MagicMock()
 
         with _patch_pin_noop(), _patch_capped(return_value=mock_response):
-            data, err = await svc._request_clearnet("GET", "/test")
+            data, err = await svc._request_clearnet("GET", "/test", endpoint=_EP)
 
         assert data == {"status": "clearnet_ok"}
         assert err is None
@@ -1673,7 +1670,7 @@ class TestBoltzServiceRequestClearnet:
             _patch_pin_noop(),
             _patch_capped(side_effect=httpx.HTTPStatusError("err", request=MagicMock(), response=mock_resp)),
         ):
-            data, err = await svc._request_clearnet("GET", "/test")
+            data, err = await svc._request_clearnet("GET", "/test", endpoint=_EP)
 
         assert data is None
         assert "503" in err
@@ -1683,7 +1680,7 @@ class TestBoltzServiceRequestClearnet:
         svc = BoltzSwapService()
 
         with _patch_pin_noop(), _patch_capped(side_effect=RuntimeError("dns failed")):
-            data, err = await svc._request_clearnet("GET", "/test")
+            data, err = await svc._request_clearnet("GET", "/test", endpoint=_EP)
 
         assert data is None
         assert "dns failed" in err
@@ -1732,22 +1729,7 @@ class TestBoltzServiceClient:
 
 
 class TestBoltzServiceProperties:
-    """Tests for _boltz_url and _proxy properties."""
-
-    def test_boltz_url_clearnet(self):
-        svc = BoltzSwapService()
-        with patch("app.services.boltz_service.settings") as mock_settings:
-            mock_settings.boltz_use_tor = False
-            mock_settings.boltz_api_url = "https://api.boltz.exchange"
-            assert svc._boltz_url == "https://api.boltz.exchange"
-
-    def test_boltz_url_tor(self):
-        svc = BoltzSwapService()
-        with patch("app.services.boltz_service.settings") as mock_settings:
-            mock_settings.boltz_use_tor = True
-            mock_settings.lnd_tor_proxy = "socks5://proxy:9050"
-            mock_settings.boltz_onion_url = "http://boltz.onion"
-            assert svc._boltz_url == "http://boltz.onion"
+    """Tests for the _proxy property."""
 
     def test_proxy_none_when_clearnet(self):
         svc = BoltzSwapService()
@@ -1771,7 +1753,7 @@ class TestGetSwapStatusFromBoltz:
     async def test_success(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"status": "invoice.settled"}, None)):
-            status, data, err = await svc.get_swap_status_from_boltz("swap-123")
+            status, data, err = await svc.get_swap_status_from_boltz(_row("swap-123"))
         assert status == "invoice.settled"
         assert err is None
 
@@ -1779,7 +1761,7 @@ class TestGetSwapStatusFromBoltz:
     async def test_error(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "not found")):
-            status, data, err = await svc.get_swap_status_from_boltz("swap-123")
+            status, data, err = await svc.get_swap_status_from_boltz(_row("swap-123"))
         assert status is None
         assert "not found" in err
 
@@ -1791,7 +1773,7 @@ class TestGetLockupTransaction:
     async def test_success(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": "020000..."}, None)):
-            tx_hex, err = await svc.get_lockup_transaction("swap-123")
+            tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
         assert tx_hex == "020000..."
         assert err is None
 
@@ -1799,7 +1781,7 @@ class TestGetLockupTransaction:
     async def test_error(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "timeout")):
-            tx_hex, err = await svc.get_lockup_transaction("swap-123")
+            tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
         assert tx_hex is None
         assert "timeout" in err
 
@@ -1823,7 +1805,7 @@ class TestBoltzRequest:
         svc._client = mock_client
 
         with _patch_capped(return_value=mock_response):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data == {"status": "ok"}
         assert err is None
 
@@ -1842,7 +1824,7 @@ class TestBoltzRequest:
         svc._client = mock_client
 
         with _patch_capped(side_effect=_httpx.HTTPStatusError("err", request=MagicMock(), response=mock_response)):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data is None
         assert "400" in err
         assert "invalid amount" in err
@@ -1866,10 +1848,10 @@ class TestBoltzRequest:
             mock_settings.boltz_api_url = "https://api.boltz.exchange/v2"
             mock_settings.boltz_onion_url = "http://boltz.onion/api/v2"
             mock_settings.lnd_tor_proxy = "socks5://tor:9050"
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
 
         assert data is None
-        assert "Connection failed" in err
+        assert "Connection to" in err
 
     @pytest.mark.asyncio
     async def test_request_connect_error_with_clearnet_fallback(self):
@@ -1893,7 +1875,7 @@ class TestBoltzRequest:
             mock_settings.boltz_api_url = "https://api.boltz.exchange/v2"
             mock_settings.boltz_onion_url = "http://boltz.onion/api/v2"
             mock_settings.lnd_tor_proxy = "socks5://tor:9050"
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
 
         assert data == {"ok": True}
         mock_clearnet.assert_called_once()
@@ -1907,7 +1889,7 @@ class TestBoltzRequest:
         mock_response.raise_for_status = MagicMock()
 
         with _patch_pin_noop(), _patch_capped(return_value=mock_response):
-            data, err = await svc._request_clearnet("GET", "/test")
+            data, err = await svc._request_clearnet("GET", "/test", endpoint=_EP)
 
         assert data == {"result": "ok"}
         assert err is None
@@ -1927,7 +1909,7 @@ class TestBoltzRequest:
             _patch_pin_noop(),
             _patch_capped(side_effect=_httpx.HTTPStatusError("err", request=MagicMock(), response=mock_response)),
         ):
-            data, err = await svc._request_clearnet("GET", "/test")
+            data, err = await svc._request_clearnet("GET", "/test", endpoint=_EP)
 
         assert data is None
         assert "503" in err
@@ -1941,7 +1923,7 @@ class TestBoltzRequest:
         svc._client = mock_client
 
         with _patch_capped(side_effect=RuntimeError("unexpected")):
-            data, err = await svc._request("GET", "/test")
+            data, err = await svc._request("GET", "/test", endpoint=_EP)
         assert data is None
         assert "unexpected" in err
 
@@ -1961,7 +1943,7 @@ class TestBoltzHelpers:
             new_callable=AsyncMock,
             return_value=({"status": "transaction.mempool", "extra": "data"}, None),
         ):
-            status, data, err = await svc.get_swap_status_from_boltz("swap-123")
+            status, data, err = await svc.get_swap_status_from_boltz(_row("swap-123"))
         assert status == "transaction.mempool"
         assert data["extra"] == "data"
         assert err is None
@@ -1970,7 +1952,7 @@ class TestBoltzHelpers:
     async def test_get_swap_status_from_boltz_error(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "timeout")):
-            status, data, err = await svc.get_swap_status_from_boltz("swap-123")
+            status, data, err = await svc.get_swap_status_from_boltz(_row("swap-123"))
         assert status is None
         assert err == "timeout"
 
@@ -1985,7 +1967,7 @@ class TestBoltzHelpers:
             return ({"status": "x"}, None)
 
         with patch.object(svc, "_request", side_effect=_capture):
-            await svc.get_swap_status_from_boltz("../../etc/passwd")
+            await svc.get_swap_status_from_boltz(_row("../../etc/passwd"))
         assert captured["path"] == "/swap/..%2F..%2Fetc%2Fpasswd"
 
     @pytest.mark.asyncio
@@ -1998,14 +1980,14 @@ class TestBoltzHelpers:
             return ({"hex": "00"}, None)
 
         with patch.object(svc, "_request", side_effect=_capture):
-            await svc.get_lockup_transaction("a/b?c#d")
+            await svc.get_lockup_transaction(_row("a/b?c#d"))
         assert captured["path"] == "/swap/reverse/a%2Fb%3Fc%23d/transaction"
 
     @pytest.mark.asyncio
     async def test_get_lockup_transaction_success(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": "0200000001..."}, None)):
-            tx_hex, err = await svc.get_lockup_transaction("swap-123")
+            tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
         assert tx_hex == "0200000001..."
         assert err is None
 
@@ -2015,14 +1997,14 @@ class TestBoltzHelpers:
         with patch.object(
             svc, "_request", new_callable=AsyncMock, return_value=({"transactionHex": "fallback_hex"}, None)
         ):
-            tx_hex, err = await svc.get_lockup_transaction("swap-123")
+            tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
         assert tx_hex == "fallback_hex"
 
     @pytest.mark.asyncio
     async def test_get_lockup_transaction_error(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "not found")):
-            tx_hex, err = await svc.get_lockup_transaction("swap-123")
+            tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
         assert tx_hex is None
         assert "not found" in err
 
@@ -2960,7 +2942,7 @@ class TestGetSubmarineLockupTransaction:
     async def test_success_prefers_hex_key(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": "0200dead"}, None)):
-            tx_hex, err = await svc.get_submarine_lockup_transaction("sub-1")
+            tx_hex, err = await svc.get_submarine_lockup_transaction(_row("sub-1"))
         assert tx_hex == "0200dead"
         assert err is None
 
@@ -2968,14 +2950,14 @@ class TestGetSubmarineLockupTransaction:
     async def test_falls_back_to_transaction_hex_key(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"transactionHex": "0200beef"}, None)):
-            tx_hex, err = await svc.get_submarine_lockup_transaction("sub-1")
+            tx_hex, err = await svc.get_submarine_lockup_transaction(_row("sub-1"))
         assert tx_hex == "0200beef"
 
     @pytest.mark.asyncio
     async def test_error_propagated(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "404 not found")):
-            tx_hex, err = await svc.get_submarine_lockup_transaction("sub-1")
+            tx_hex, err = await svc.get_submarine_lockup_transaction(_row("sub-1"))
         assert tx_hex is None
         assert "404" in err
 
@@ -2989,7 +2971,7 @@ class TestGetSubmarineLockupTransaction:
             return ({"hex": "00"}, None)
 
         with patch.object(svc, "_request", side_effect=_capture):
-            await svc.get_submarine_lockup_transaction("a/b")
+            await svc.get_submarine_lockup_transaction(_row("a/b"))
         assert captured["path"] == "/swap/submarine/a%2Fb/transaction"
 
 
@@ -3003,7 +2985,7 @@ class TestGetSubmarineSwapInfo:
         with patch.object(
             svc, "_request", new_callable=AsyncMock, return_value=({"claimPublicKey": "02" + "aa" * 32}, None)
         ):
-            info, err = await svc.get_submarine_swap_info("sub-1")
+            info, err = await svc.get_submarine_swap_info(_row("sub-1"))
         assert err is None
         assert info["claimPublicKey"] == "02" + "aa" * 32
 
@@ -3011,7 +2993,7 @@ class TestGetSubmarineSwapInfo:
     async def test_error_propagated(self):
         svc = BoltzSwapService()
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(None, "tor down")):
-            info, err = await svc.get_submarine_swap_info("sub-1")
+            info, err = await svc.get_submarine_swap_info(_row("sub-1"))
         assert info is None
         assert "tor down" in err
 
@@ -3425,7 +3407,7 @@ class TestFinishBoltzScript:
             publish=(False, "LND 500: no route"),
         )
         assert got_txid is None
-        assert "Boltz did not broadcast" in err and "LND" in err
+        assert "the swap service did not broadcast" in err and "LND" in err
 
     @pytest.mark.asyncio
     async def test_txid_that_is_not_the_transactions_is_refused(self):

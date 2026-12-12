@@ -32,14 +32,16 @@ _CLAIM_TXID = "ce" * 32
 
 @pytest.fixture(autouse=True)
 def _reset_boltz_breaker():
-    """The Boltz circuit breaker is a module-level singleton; reset it around
-    each test so the 5xx-failure case can't open it for an unrelated test
-    under parallel/randomized ordering."""
+    """The per-provider circuit breakers are module-level singletons; reset
+    them around each test so the 5xx-failure case can't open one for an
+    unrelated test under parallel/randomized ordering."""
     import app.services.boltz_service as bs
 
-    bs._BOLTZ_BREAKER.reset()
+    for breaker in bs._PROVIDER_BREAKERS.values():
+        breaker.reset()
     yield
-    bs._BOLTZ_BREAKER.reset()
+    for breaker in bs._PROVIDER_BREAKERS.values():
+        breaker.reset()
 
 
 @pytest_asyncio.fixture

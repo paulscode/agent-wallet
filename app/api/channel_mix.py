@@ -159,27 +159,46 @@ def _plan_to_dict(plan: "Plan | BootstrapPlan") -> dict[str, Any]:
 
 
 async def _resolve_boltz_available() -> bool:
-    """Best-effort probe of whether Boltz is reachable. The planner
-    factors this into ``inbound_seed_strategy`` and the diagnostics
-    warnings. We accept a small false-positive rate here — the worst
-    case is a plan that proposes a Boltz seed step that ultimately
-    fails, which the executor catches and surfaces as a per-channel
-    ``seed_failed``.
+    """Whether some swap service enabled for new swaps answers now. The
+    planner factors this into ``inbound_seed_strategy`` and the
+    diagnostics warnings. A fresh pair-info answer from any enabled
+    provider counts; none answering (or only stale cached answers) means a
+    plan built on swaps would fail at the seed step, so it is not offered.
     """
-    if settings.boltz_use_tor is None or not settings.boltz_api_url:
-        return False
-    # Ask for the reverse pair info (cached for its TTL, so this is cheap):
-    # a fresh answer means Boltz is up. A failure, or only a stale cached
-    # answer, means it is not answering now, and a plan built on it would
-    # fail at the seed step. "Configured" alone kept offering Boltz plans
-    # while Boltz was down.
     from app.services.boltz_service import boltz_service
+
+    try:
+        return await boltz_service.any_provider_answering()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _resolve_swap_limits_and_fee() -> tuple[int, int, float]:
+    """``(min, max, fee fraction)`` for bootstrap planning, from the
+    providers that answer: the smallest minimum, the largest maximum (the
+    drain goes to whichever provider fits), and the highest percentage fee
+    among them, so the estimate over- rather than under-states the cost.
+    Falls back to the planner's constants when none answers (the plan is
+    then not offered anyway)."""
+    from app.services.boltz_service import boltz_service
+    from app.services.channel_mix_planner import (
+        BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS,
+        BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
+        BOOTSTRAP_SWAP_FEE_PCT,
+    )
 
     try:
         info, err = await boltz_service.get_reverse_pair_info()
     except Exception:  # noqa: BLE001
-        return False
-    return err is None and info is not None and bool(info) and not info.get("stale")
+        info, err = None, "error"
+    if err or not info:
+        return BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS, BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS, BOOTSTRAP_SWAP_FEE_PCT
+    providers = info.get("providers") or [info]
+    try:
+        fee_pct = max(float(p.get("fees_percentage", 0.0)) for p in providers) / 100.0
+    except (TypeError, ValueError):
+        fee_pct = BOOTSTRAP_SWAP_FEE_PCT
+    return int(info["min"]), int(info["max"]), fee_pct
 
 
 class _PeerSelectionInputs(Protocol):
@@ -255,10 +274,6 @@ async def _build_bootstrap_plan(request: _BootstrapPlanInputs) -> BootstrapPlan:
     Resolves the live fee rates + eligible peer pool here (the pure
     :func:`derive_bootstrap_schedule` takes them as inputs), then
     simulates the open→drain→recycle loop for the chosen framing."""
-    from app.services.boltz_service import (
-        BOLTZ_MAX_AMOUNT_SATS,
-        BOLTZ_MIN_AMOUNT_SATS,
-    )
     from app.services.channel_mix_planner import (
         _resolve_fee_rates,
         derive_bootstrap_schedule,
@@ -270,6 +285,8 @@ async def _build_bootstrap_plan(request: _BootstrapPlanInputs) -> BootstrapPlan:
         return await mempool_fee_service.get_recommended_fees()
 
     medium, high, fee_warnings = await _resolve_fee_rates(_oracle)
+    available = await _resolve_boltz_available()
+    swap_min, swap_max, swap_fee_pct = await _resolve_swap_limits_and_fee()
     peers, axes = select_peers(
         network=settings.bitcoin_network,
         channel_count=64,  # full ordered eligible pool, not a cap
@@ -294,11 +311,12 @@ async def _build_bootstrap_plan(request: _BootstrapPlanInputs) -> BootstrapPlan:
         peers=peers,
         catalog_snapshot_date=SNAPSHOT_DATE,
         diversity_axes=axes,
-        # Don't offer bootstrap when Boltz is unreachable (plan §7.1) —
+        # Don't offer bootstrap when no swap service answers (plan §7.1):
         # the planner returns an empty schedule with an explanatory warning.
-        boltz_available=await _resolve_boltz_available(),
-        boltz_min=BOLTZ_MIN_AMOUNT_SATS,
-        boltz_max=BOLTZ_MAX_AMOUNT_SATS,
+        boltz_available=available,
+        boltz_min=swap_min,
+        boltz_max=swap_max,
+        swap_fee_pct=swap_fee_pct,
         extra_warnings=list(fee_warnings),
     )
 

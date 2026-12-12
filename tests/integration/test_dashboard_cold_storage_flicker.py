@@ -300,7 +300,7 @@ class TestInitiateFailureAuditLogging:
         matching = [r for r in rows if r.action == "cold_storage_initiate"]
         assert matching, "Boltz rejection must emit an audit row"
         assert matching[0].success is False
-        assert (matching[0].details or {}).get("reason") == "boltz_rejected"
+        assert (matching[0].details or {}).get("reason") == "swap_service_rejected"
 
 
 class TestColdStorageSwapRecoveryWiring:

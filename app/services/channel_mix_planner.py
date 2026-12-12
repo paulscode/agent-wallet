@@ -113,15 +113,16 @@ HEALTHY_OUTBOUND_RATIO = 0.87
 BOOTSTRAP_RESERVE_PCT = 0.01
 BOOTSTRAP_RESERVE_FLOOR_SATS = 5_000
 
-# Boltz reverse-swap service fee (percentage). The miner-fee component
+# Reverse-swap service fee (fraction), a fallback only: the plan uses the
+# highest fee among the swap services that answer. The miner-fee component
 # (lockup + claim legs) is estimated separately from the live feerate.
-BOOTSTRAP_BOLTZ_FEE_PCT = 0.0025
+BOOTSTRAP_SWAP_FEE_PCT = 0.0025
 
 # Approx vbytes for the two on-chain legs of a reverse swap the round
-# ultimately pays for (Boltz lockup ~150 vB + our claim ~150 vB).
+# ultimately pays for (the provider's lockup ~150 vB + our claim ~150 vB).
 BOOTSTRAP_SWAP_VBYTES = 300
 
-# Routing-fee budget for paying Boltz's hold invoice out the freshly
+# Routing-fee budget for paying the swap service's hold invoice out the freshly
 # opened channel (3% headroom). The
 # channel's drainable outbound must cover the drain amount PLUS this
 # budget, else the LN payment can't route and the round produces no
@@ -163,9 +164,10 @@ BOOTSTRAP_STUCK_MINUTES = 90
 # resolves the common dead cases far sooner (recovery plan §3.2).
 CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES = 24 * 60
 
-# Boltz reverse-swap amount bounds — defaults mirror
-# ``boltz_service.BOLTZ_MIN/MAX_AMOUNT_SATS``. Injectable so the planner
-# stays free of the heavy boltz_service import and tests can vary them.
+# Reverse-swap amount bounds, fallbacks only: the plan and the executor
+# read the live limits of the swap services that answer (smallest minimum,
+# largest maximum). Injectable so the planner stays free of the heavy
+# boltz_service import and tests can vary them.
 BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS = 25_000
 BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS = 25_000_000
 
@@ -606,7 +608,7 @@ def derive_seed_plan(
 
     The inbound budget is ``capacity * inbound_ratio``. Of that, up to
     half can come from ``push_sat`` at open time (cheap, instant). The
-    rest is left to a follow-on reverse swap; if Boltz is unavailable
+    rest is left to a follow-on reverse swap; if no swap service answers
     the strategy degrades to ``push_only`` and a warning is emitted by
     the caller.
     """
@@ -777,8 +779,8 @@ async def plan_channel_mix(
 
     if not boltz_available:
         warnings.append(
-            "Boltz is unreachable — inbound seed steps are deferred; the "
-            "channels will open at 100% outbound until Boltz returns."
+            "No swap service is answering, so inbound seed steps are deferred; the "
+            "channels will open at 100% outbound until a swap service answers again."
         )
 
     if not include_marginal_routing and peer_mix_mode != "manual_picks":
@@ -870,7 +872,7 @@ def bootstrap_capacity_cap(boltz_max: int) -> int:
     """Largest channel capacity worth opening in one round.
 
     Opening bigger than this would strand outbound the round can't drain
-    by swap (the drain is capped at the Boltz max), so the loop caps the
+    by swap (the drain is capped at the swap maximum), so the loop caps the
     capacity here and lets the excess stay on-chain to fund later rounds.
     Mirrors the ``drain > boltz_max`` branch of :func:`_simulate_bootstrap`."""
     needed_drainable = int(math.ceil(boltz_max * (1.0 + BOOTSTRAP_ROUTING_FEE_PCT)))
@@ -886,7 +888,7 @@ def bootstrap_drain_for_capacity(
 
     The drain (the LN payment out the channel) plus its routing-fee
     budget must fit inside the drainable outbound (capacity minus the
-    undrainable reserve). Clamped to the Boltz maximum. This is the same
+    undrainable reserve). Clamped to the swap maximum. This is the same
     sizing the executor applies to a *live* channel — here against the
     planned capacity for the estimate.
     """
@@ -905,6 +907,7 @@ def _simulate_bootstrap(
     boltz_max: int,
     max_rounds: int,
     target_inbound_sats: Optional[int],
+    swap_fee_pct: float = BOOTSTRAP_SWAP_FEE_PCT,
 ) -> tuple[list[tuple[int, int, int, int]], int, int, int]:
     """Simulate the open→drain→recycle loop from ``deposit_sats``.
 
@@ -912,7 +915,7 @@ def _simulate_bootstrap(
     where each ``rounds`` entry is
     ``(capacity_sats, drain_sats, open_fee_sats, swap_fee_sats)``.
     Pure and deterministic given the fee inputs — this is the economic
-    core the unit tests pin (tapering, erosion, floor stop, Boltz-min
+    core the unit tests pin (tapering, erosion, floor stop, swap-min
     stop). Peer assignment is layered on by the caller.
     """
     balance = int(deposit_sats)
@@ -934,7 +937,7 @@ def _simulate_bootstrap(
         drain = int(drainable / (1.0 + BOOTSTRAP_ROUTING_FEE_PCT))
         leftover = 0
         if drain > boltz_max:
-            # Cap the drain at the Boltz max and shrink the capacity so we
+            # Cap the drain at the swap max and shrink the capacity so we
             # don't strand outbound we can't recycle.
             drain = boltz_max
             needed_drainable = int(math.ceil(drain * (1.0 + BOOTSTRAP_ROUTING_FEE_PCT)))
@@ -942,7 +945,7 @@ def _simulate_bootstrap(
             leftover = (balance - open_fee) - capacity
         if drain < boltz_min:
             break  # channel too small to drain by swap (plan §7.8)
-        swap_fee = int(math.ceil(drain * BOOTSTRAP_BOLTZ_FEE_PCT)) + swap_miner
+        swap_fee = int(math.ceil(drain * swap_fee_pct)) + swap_miner
         recycled = max(0, drain - swap_fee)
 
         rounds.append((capacity, drain, open_fee, swap_fee))
@@ -986,6 +989,7 @@ def derive_bootstrap_schedule(
     boltz_available: bool = True,
     boltz_min: int = BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
     boltz_max: int = BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS,
+    swap_fee_pct: float = BOOTSTRAP_SWAP_FEE_PCT,
     max_rounds: int = BOOTSTRAP_MAX_ROUNDS,
     max_channels_per_peer: int = BOOTSTRAP_MAX_CHANNELS_PER_PEER,
     extra_warnings: Sequence[str] = (),
@@ -999,7 +1003,7 @@ def derive_bootstrap_schedule(
 
     When ``boltz_available`` is False the schedule is empty with a
     warning — bootstrap relies on reverse swaps, so it isn't offered when
-    Boltz is unreachable at plan time (plan §7.1).
+    no swap service answers at plan time (plan §7.1).
 
     Pure: no I/O. The fee rates are resolved by the caller (via the
     shared fee oracle) and the peers by ``select_peers``.
@@ -1027,8 +1031,8 @@ def derive_bootstrap_schedule(
 
     if not boltz_available:
         warnings.append(
-            "Boltz is unreachable — bootstrap can't run right now (it relies on "
-            "reverse swaps). Try again once Boltz is reachable."
+            "No swap service is answering, so bootstrap can't run right now (it relies on "
+            "reverse swaps). Try again once a swap service answers."
         )
         return _empty()
 
@@ -1048,6 +1052,7 @@ def derive_bootstrap_schedule(
             boltz_max=boltz_max,
             max_rounds=max_rounds,
             target_inbound_sats=target_inbound_sats,
+            swap_fee_pct=swap_fee_pct,
         )
 
     open_fee_one = _open_fee_sats(1, fee_rate_sat_vb_medium)
@@ -1165,7 +1170,7 @@ __all__ = [
     "MAX_CHANNELS_PER_PLAN",
     "BOOTSTRAP_RESERVE_PCT",
     "BOOTSTRAP_RESERVE_FLOOR_SATS",
-    "BOOTSTRAP_BOLTZ_FEE_PCT",
+    "BOOTSTRAP_SWAP_FEE_PCT",
     "BOOTSTRAP_SWAP_VBYTES",
     "BOOTSTRAP_ROUTING_FEE_PCT",
     "BOOTSTRAP_MAX_ROUNDS",

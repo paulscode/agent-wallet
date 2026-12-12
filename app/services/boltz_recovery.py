@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Recovery classifier for stuck Boltz swaps.
+"""Recovery classifier for stuck swaps (any swap service).
 
 Pure functional layer that maps a ``BoltzSwap`` row (plus optional
 chain context) into a structured recovery hint. The serialiser and
@@ -295,12 +295,12 @@ def _classify_status(
             return RecoveryHint(
                 state=STATE_FAILED,
                 severity=SEVERITY_WARNING,
-                headline="Boltz stopped answering",
+                headline="The swap service stopped answering",
                 detail=(
-                    "This swap was marked failed because Boltz stopped answering. If your "
-                    "Lightning payment went through and Boltz locked the funds on chain, the "
-                    "fallback claim can take them without Boltz. It checks your payment first "
-                    "and does nothing if Boltz was never paid."
+                    "This swap was marked failed because its swap service stopped answering. "
+                    "If your Lightning payment went through and the service locked the funds "
+                    "on chain, the fallback claim can take them without the service. It checks "
+                    "your payment first and does nothing if the service was never paid."
                 ),
                 actions=(ACTION_UNILATERAL_CLAIM,),
                 metadata={"error_message": error_message},
@@ -319,7 +319,7 @@ def _classify_status(
             severity=SEVERITY_INFO,
             headline="Swap refunded",
             detail=(
-                "Boltz returned the lockup funds via the swap's refund path. "
+                "The swap service returned the lockup funds via the swap's refund path. "
                 "This is the safe outcome when a reverse swap cannot complete."
             ),
         )
@@ -386,11 +386,11 @@ def _classify_status(
                     severity=SEVERITY_CRITICAL,
                     headline="Lockup timeout passed",
                     detail=(
-                        "The Boltz lockup timeout has been reached, so Boltz can now "
+                        "The lockup timeout has been reached, so the swap service can now "
                         "take the lockup back through its refund path. Claim now: "
                         "the unilateral claim spends the lockup with your preimage "
-                        "and does not need Boltz, and can still succeed if Boltz "
-                        "has not refunded yet."
+                        "and does not need the service, and can still succeed if the "
+                        "service has not refunded yet."
                     ),
                     actions=(ACTION_UNILATERAL_CLAIM, ACTION_COOPERATIVE_CLAIM),
                     metadata={
@@ -406,10 +406,10 @@ def _classify_status(
                     severity=SEVERITY_CRITICAL,
                     headline=f"Timeout imminent ({blocks_until_timeout} blocks)",
                     detail=(
-                        "The Boltz lockup expires very soon. Retry the cooperative "
+                        "The lockup expires very soon. Retry the cooperative "
                         "claim now; if it fails, use the unilateral claim before the "
-                        "timeout. It does not need Boltz, and after the timeout Boltz "
-                        "can take the lockup back."
+                        "timeout. It does not need the swap service, and after the "
+                        "timeout the service can take the lockup back."
                     ),
                     actions=(ACTION_COOPERATIVE_CLAIM, ACTION_UNILATERAL_CLAIM),
                     metadata={
@@ -427,7 +427,7 @@ def _classify_status(
                     detail=(
                         "The lockup timeout is approaching but the cooperative claim "
                         "should still succeed. Retry now if the swap has been "
-                        "stuck for a while. If Boltz will not co-sign, the "
+                        "stuck for a while. If the swap service will not co-sign, the "
                         "unilateral claim works without it until the timeout."
                     ),
                     actions=(ACTION_COOPERATIVE_CLAIM, ACTION_UNILATERAL_CLAIM),
@@ -497,9 +497,10 @@ def _classify_status(
                 severity=SEVERITY_WARNING,
                 headline="Lockup not yet seen",
                 detail=(
-                    "Lightning paid Boltz but Boltz has not reported its on-chain lockup "
-                    "yet. This is usually transient. If Boltz has stopped answering, the "
-                    "fallback claim looks for the lockup on chain and claims it without Boltz."
+                    "Lightning paid the swap service but it has not reported its on-chain "
+                    "lockup yet. This is usually transient. If the service has stopped "
+                    "answering, the fallback claim looks for the lockup on chain and claims "
+                    "it without the service."
                 ),
                 actions=(ACTION_UNILATERAL_CLAIM,),
                 metadata={"seconds_since_update": int(age)},
@@ -508,7 +509,7 @@ def _classify_status(
             state=STATE_AWAITING_LOCKUP_CONFIRMATION,
             severity=SEVERITY_INFO,
             headline="Awaiting lockup",
-            detail="Lightning side paid; waiting for Boltz to publish the lockup transaction.",
+            detail="Lightning side paid; waiting for the swap service to publish the lockup transaction.",
         )
 
     if status == SwapStatus.PAYING_INVOICE:
@@ -536,7 +537,7 @@ def _classify_status(
             state=STATE_IN_PROGRESS,
             severity=SEVERITY_OK,
             headline="Paying Lightning invoice",
-            detail="LND is paying the Boltz hold invoice.",
+            detail="LND is paying the swap service's hold invoice.",
         )
 
     if status == SwapStatus.CREATED:

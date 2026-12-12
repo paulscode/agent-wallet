@@ -809,8 +809,6 @@ async def _advance_bootstrap_round(db: AsyncSession, run: ChannelMixRun, idx: in
     settle."""
     from app.services.boltz_service import boltz_service
     from app.services.channel_mix_planner import (
-        BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS,
-        BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
         BOOTSTRAP_ROUTING_FEE_PCT,
     )
     from app.services.lnd_service import lnd_service
@@ -1013,21 +1011,28 @@ async def _advance_bootstrap_round(db: AsyncSession, run: ChannelMixRun, idx: in
         chan_id = str(match.get("chan_id") or "")
         drainable = max(0, local - reserve - commit - unsettled)
         drain = int(drainable / (1.0 + BOOTSTRAP_ROUTING_FEE_PCT))
-        drain = min(drain, BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
+        limits = await _bootstrap_swap_limits()
+        if limits is None:
+            # No swap service answers right now; the per-wait backstop
+            # handles an outage that does not end.
+            _bootstrap_flag_stuck_if_waiting(run, entry, idx, "a swap service")
+            return
+        swap_min, swap_max = limits
+        drain = min(drain, swap_max)
 
-        if drain < BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS:
-            # The live channel can't be drained by swap (below Boltz min).
+        if drain < swap_min:
+            # The live channel can't be drained by swap (below the swap minimum).
             # The channel is fine (100% outbound, usable) but this round
             # builds no inbound. Settle it as a no-op and let the run-level
             # logic stop cleanly.
             entry["expected_inbound_sats"] = 0
             entry["recycled_sats"] = 0
-            entry["swap_error"] = "drainable below Boltz minimum — channel kept as outbound"
+            entry["swap_error"] = "drainable below the swap minimum, channel kept as outbound"
             entry["state"] = "settled"
             run.channels[idx] = entry
             run.warnings.append(
                 f"Round {entry.get('round_index')}: channel opened but its drainable "
-                "amount fell below the Boltz minimum — kept as outbound."
+                "amount fell below the swap minimum, so it was kept as outbound."
             )
             run.total_fees_sats = int(run.total_fees_sats or 0) + int(entry.get("open_fee_sats") or 0)
             return
@@ -1175,13 +1180,27 @@ def _bootstrap_audit_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _bootstrap_swap_limits() -> Optional[tuple[int, int]]:
+    """``(smallest minimum, largest maximum)`` among the swap services that
+    answer now, or ``None`` when none does."""
+    from app.services.boltz_service import boltz_service
+
+    try:
+        limits, err = await boltz_service.get_swap_limits()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("bootstrap: swap limits lookup failed: %s", exc)
+        return None
+    if err or limits is None:
+        logger.info("bootstrap: no swap limits (%s)", err)
+        return None
+    return limits
+
+
 async def _bootstrap_maybe_start_round(db: AsyncSession, run: ChannelMixRun) -> None:
     """No round is in flight — decide whether to start a new one or
     finalize the run. Applies all the stop conditions + the chain-truth
     balance re-check (plan §6) before opening."""
     from app.services.channel_mix_planner import (
-        BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS,
-        BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
         BOOTSTRAP_HEADROOM_SATS,
         BOOTSTRAP_MAX_ROUNDS,
         PER_CHANNEL_FLOOR_SATS,
@@ -1236,11 +1255,17 @@ async def _bootstrap_maybe_start_round(db: AsyncSession, run: ChannelMixRun) -> 
     )
     headroom = max(BOOTSTRAP_HEADROOM_SATS, anchor_reserve)
     capacity = confirmed - open_fee - headroom
-    # Cap so this round's drainable doesn't exceed the Boltz max — the
-    # excess would strand as un-recyclable outbound. Leftover confirmed
-    # balance stays on-chain and funds the next round (matches the
-    # planner's estimate; plan §2).
-    capacity = min(capacity, bootstrap_capacity_cap(BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS))
+    # Cap so this round's drainable doesn't exceed the largest swap a
+    # provider takes now; the excess would strand as un-recyclable outbound.
+    # Leftover confirmed balance stays on-chain and funds the next round
+    # (matches the planner's estimate; plan §2). No swap service answering:
+    # wait rather than open a channel nothing can drain.
+    limits = await _bootstrap_swap_limits()
+    if limits is None:
+        run.state = ChannelMixRunState.IN_PROGRESS  # transient, retry
+        return
+    swap_min, swap_max = limits
+    capacity = min(capacity, bootstrap_capacity_cap(swap_max))
 
     if capacity < PER_CHANNEL_FLOOR_SATS:
         if settled == 0:
@@ -1265,8 +1290,8 @@ async def _bootstrap_maybe_start_round(db: AsyncSession, run: ChannelMixRun) -> 
     if (run.bootstrap_params or {}).get("awaiting_since"):
         _set_bootstrap_param(run, "awaiting_since", None)
 
-    drain_est = bootstrap_drain_for_capacity(capacity, boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
-    if drain_est < BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS:
+    drain_est = bootstrap_drain_for_capacity(capacity, boltz_max=swap_max)
+    if drain_est < swap_min:
         # The remaining balance is too small to drain by swap. Stop cleanly
         # and leave it on-chain (spendable) rather than opening a channel we
         # can't recycle.

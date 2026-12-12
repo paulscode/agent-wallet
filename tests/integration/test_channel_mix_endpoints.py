@@ -562,7 +562,7 @@ class TestBootstrapEndpoints:
         assert resp.status_code == 200, resp.text
         plan = resp.json()["plan"]
         assert plan["rounds"] == []
-        assert any("Boltz" in w for w in plan["diagnostics"]["warnings"])
+        assert any("swap service" in w.lower() for w in plan["diagnostics"]["warnings"])
 
 
 # ─── Onboarding funding recommender endpoint ────────────────────────
@@ -637,7 +637,7 @@ class TestOnboardingRecommend:
         body = resp.json()
         assert body["primary"]["strategy"] == "parallel"  # direct/fast
         assert body["alternative"] is None
-        assert any("Boltz" in w for w in body["warnings"])
+        assert any("swap service" in w.lower() for w in body["warnings"])
 
     @pytest.mark.asyncio
     async def test_receive_small_target_defaults_to_fast(self, dashboard_client):

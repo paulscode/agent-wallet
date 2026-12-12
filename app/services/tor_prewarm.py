@@ -4,12 +4,12 @@
 First request to a ``.onion`` blocks ~5-15 s while Tor fetches the
 hidden-service descriptor from the HSDir ring. Operators don't
 notice this on a long-lived process, but they do notice on every
-container restart — the first Boltz quote / LND call / anonymize
+container restart: the first swap quote / LND call / anonymize
 operator probe waits.
 
 This module issues lightweight HEAD requests against the onion
-endpoints we know we'll talk to (LND REST, Boltz operators, the
-configured signed-operator registry) at FastAPI lifespan startup.
+endpoints we know we'll talk to (LND REST and the enabled swap
+providers from the registry) at FastAPI lifespan startup.
 The Tor client caches the resulting descriptors so the first real
 call doesn't pay the round-trip.
 
@@ -36,30 +36,25 @@ def _collect_known_onions() -> list[str]:
 
     Sources:
       * LND REST URL (if .onion).
-      * Boltz onion URLs (shared + per-leg overrides).
-      * Each entry in the signed operator registry.
+      * The onion of each swap provider enabled for new swaps (from the
+        signed registry or ``SWAP_PROVIDERS_OVERRIDE``). Disabled
+        providers are left out: only their old swaps use them, rarely.
 
     De-duplicated by (host, port) so we don't pre-warm the same
     descriptor twice when two services share an onion.
     """
     from app.core.config import settings
 
-    candidates: list[str] = [
-        settings.lnd_rest_url,
-        settings.boltz_onion_url,
-        settings.boltz_submarine_onion_url,
-        settings.boltz_reverse_onion_url,
-    ]
-    # Operators registry — multi-operator wallets have multiple entries.
+    candidates: list[str] = [settings.lnd_rest_url]
     try:
-        from app.services.anonymize.operators import load_operator_registry
+        from app.services.anonymize.operators import load_registry_state
 
-        for entry in load_operator_registry():
+        for entry in load_registry_state().enabled():
             if entry.onion:
                 candidates.append(entry.onion)
     except Exception as exc:  # noqa: BLE001
         # The registry is optional; failures don't block pre-warm.
-        logger.info("tor prewarm: skipping operator registry: %s", exc)
+        logger.info("tor prewarm: skipping swap provider registry: %s", exc)
 
     seen: set[tuple[str, int]] = set()
     onions: list[str] = []
@@ -89,7 +84,7 @@ def _proxy_for_url(url: str) -> str:
     unified ``tor-proxy``).
 
     Split mode: the LND REST endpoint goes through ``tor-lnd``;
-    every other onion (Boltz, operator registry, etc.) goes
+    every other onion (swap providers, etc.) goes
     through ``tor-anonymize``. The pool choice matters because
     each Tor process has its own descriptor cache — prewarming
     through tor-lnd doesn't help tor-anonymize's first call to

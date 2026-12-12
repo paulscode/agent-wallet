@@ -31,8 +31,10 @@ class FakeBoltzServer:
     """Programmable MockTransport-backed Boltz API."""
 
     def __init__(self) -> None:
-        # Recorded (method, path, json_body) for every request.
+        # Recorded (method, path, json_body) for every request, and the
+        # host each one went to (per-provider routing assertions).
         self.requests: list[tuple[str, str, Any]] = []
+        self.hosts: list[str] = []
         # The status the next GET /swap/{id} reports — a test flips this
         # between calls to drive the lifecycle.
         self.swap_status: str = "swap.created"
@@ -59,6 +61,7 @@ class FakeBoltzServer:
         method = request.method
         body = json.loads(request.content) if request.content else None
         self.requests.append((method, path, body))
+        self.hosts.append(request.url.host)
 
         if self.force_status_code is not None:
             return httpx.Response(self.force_status_code, json={"error": "forced"})
@@ -77,11 +80,28 @@ class FakeBoltzServer:
     # ── installation ──────────────────────────────────────────────────
     def install(self, service: Any, monkeypatch: Any) -> "FakeBoltzServer":
         """Point ``service`` at this fake: inject a MockTransport client and
-        pin the Boltz URL to a clearnet host so requests route here."""
+        make the provider registry a single clearnet provider (``fake``, at
+        ``https://boltz.test/v2``) so new swaps route here. Rows made with
+        another provider still go to their own URL, which this transport
+        also answers (see ``hosts``)."""
         from app.core.config import settings
 
         monkeypatch.setattr(settings, "boltz_use_tor", False)
-        monkeypatch.setattr(settings, "boltz_api_url", "https://boltz.test/v2")
+        monkeypatch.setattr(
+            settings,
+            "swap_providers_override",
+            json.dumps(
+                [
+                    {
+                        "operator_id": "fake",
+                        "display_name": "Fake",
+                        "onion": "http://fakeboltzfakeboltzfakeboltzfakeboltzfakeboltzfakeb.onion/v2",
+                        "clearnet_fallback": "https://boltz.test/v2",
+                        "public_key_hex": "",
+                    }
+                ]
+            ),
+        )
         service._client = httpx.AsyncClient(transport=httpx.MockTransport(self._handler))
         return self
 

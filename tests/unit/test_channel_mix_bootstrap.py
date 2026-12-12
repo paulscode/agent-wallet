@@ -153,7 +153,7 @@ class TestDeriveBootstrapSchedule:
         )
         assert plan.rounds == ()
         assert plan.expected_rounds == 0
-        assert any("Boltz is unreachable" in w for w in plan.diagnostics.warnings)
+        assert any("No swap service is answering" in w for w in plan.diagnostics.warnings)
 
     def test_deposit_framing(self):
         peers = self._peers()
@@ -449,6 +449,18 @@ def _seed_round(state, **over):
     )
     entry.update(over)
     return entry
+
+
+@pytest.fixture(autouse=True)
+def _swap_limits_answering(monkeypatch):
+    """The executor reads the live swap limits; here a provider answers
+    with the old fallback range unless a test says otherwise."""
+    from app.tasks import channel_mix_tasks as cmix
+
+    async def _limits():
+        return (BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS, BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
+
+    monkeypatch.setattr(cmix, "_bootstrap_swap_limits", _limits)
 
 
 class TestBootstrapExecutor:
@@ -1264,18 +1276,17 @@ class TestBootstrapSizingAndStops:
 class TestBootstrapBoltzMinStop:
     @pytest.mark.asyncio
     async def test_undrainable_capacity_completes(self, monkeypatch, session_factory):
-        """When the next round's drain would fall below the Boltz minimum,
+        """When the next round's drain would fall below the swap minimum,
         the loop stops COMPLETE with a note and leaves the residual on-chain
         (spendable) rather than opening a channel it can't recycle (§7.8)."""
         from app.tasks import channel_mix_tasks as cmix
 
-        # Force the "drain below min" branch by raising the Boltz minimum
-        # above what a floor-sized channel can drain.
-        monkeypatch.setattr(
-            "app.services.channel_mix_planner.BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS",
-            100_000_000,
-            raising=False,
-        )
+        # Force the "drain below min" branch: the swap services' smallest
+        # minimum is above what a floor-sized channel can drain.
+        async def _limits():
+            return (100_000_000, 200_000_000)
+
+        monkeypatch.setattr(cmix, "_bootstrap_swap_limits", _limits)
         lnd = _BootLnd(confirmed=300_000)
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
         async with session_factory() as s:

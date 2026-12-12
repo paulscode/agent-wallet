@@ -415,7 +415,7 @@ class TestPlanInboundSeed:
         for ch in plan.per_channel:
             assert ch.inbound_seed_strategy == "push_only"
         joined = " ".join(plan.diagnostics.warnings)
-        assert "Boltz" in joined
+        assert "swap service" in joined.lower()
 
     @pytest.mark.asyncio
     async def test_boltz_available_uses_reverse_swap(self):

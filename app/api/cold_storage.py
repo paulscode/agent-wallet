@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """
-Cold Storage API endpoints — Lightning-to-On-Chain via Boltz reverse swaps.
+Cold Storage API endpoints: Lightning to on-chain through reverse swaps at a swap service.
 
 All write operations require admin auth.
 Includes comprehensive Bitcoin address validation for mainnet/testnet/signet.
@@ -29,7 +29,8 @@ from app.core.validation import ONCHAIN_TX_VBYTE_ESTIMATE, validate_bitcoin_addr
 from app.models.api_key import APIKey
 from app.services.audit_service import log_action
 from app.services.boltz_recovery import classify_recovery_state
-from app.services.boltz_service import BOLTZ_MAX_AMOUNT_SATS, BOLTZ_MIN_AMOUNT_SATS, boltz_service
+from app.services.boltz_service import boltz_service, public_swap_error
+from app.services.swap_providers import provider_display_name
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix=f"{API_V1_PREFIX}/cold-storage", tags=["cold-storage"])
@@ -43,9 +44,11 @@ class InitiateSwapRequest(BaseModel):
 
     amount_sats: int = Field(
         ...,
-        ge=BOLTZ_MIN_AMOUNT_SATS,
-        le=BOLTZ_MAX_AMOUNT_SATS,
-        description=f"Amount in sats ({BOLTZ_MIN_AMOUNT_SATS:,} – {BOLTZ_MAX_AMOUNT_SATS:,})",
+        gt=0,
+        description=(
+            "Amount in sats. Must fit the limits of a swap service that is answering; "
+            "GET /fees gives the current range."
+        ),
     )
     destination_address: str = Field(
         ...,
@@ -72,6 +75,8 @@ def _swap_to_response(swap: Any) -> dict:
     return {
         "id": str(swap.id),
         "boltz_swap_id": swap.boltz_swap_id,
+        "provider_id": swap.provider_id,
+        "provider_name": provider_display_name(swap.provider_id),
         "status": swap.status.value,
         "boltz_status": swap.boltz_status,
         "invoice_amount_sats": swap.invoice_amount_sats,
@@ -173,10 +178,14 @@ async def _augment_with_chain_data(resp: dict, swap: Any) -> dict:
 
 @router.get("/fees")
 async def get_swap_fees(api_key: APIKey = Depends(get_api_key)) -> Any:
-    """Get current Boltz reverse swap fees and limits."""
+    """Current reverse swap fees and limits.
+
+    Fees are those of the first swap service that would be tried; the
+    limits span every enabled swap service that is answering (smallest
+    minimum, largest maximum)."""
     pair_info, error = await boltz_service.get_reverse_pair_info()
     if error:
-        raise HTTPException(status_code=503, detail=sanitize_upstream_error(error, "Boltz"))
+        raise HTTPException(status_code=503, detail=public_swap_error(error) or sanitize_upstream_error(error, "Swap"))
     assert pair_info is not None
     return {
         "min_amount_sats": pair_info["min"],
@@ -186,6 +195,9 @@ async def get_swap_fees(api_key: APIKey = Depends(get_api_key)) -> Any:
         "miner_fee_claim_sats": pair_info["fees_miner_claim"],
         "total_miner_fee_sats": pair_info["fees_miner_lockup"] + pair_info["fees_miner_claim"],
         "tor_enabled": settings.boltz_use_tor and bool(settings.lnd_tor_proxy),
+        "provider_id": pair_info.get("provider_id"),
+        "provider_name": pair_info.get("provider_name"),
+        "providers": pair_info.get("providers", []),
     }
 
 
@@ -196,9 +208,10 @@ async def initiate_swap(
     api_key: APIKey = Depends(get_spend_key),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
-    """Start a Boltz reverse swap to send Lightning funds to cold storage.
+    """Start a reverse swap to send Lightning funds to cold storage.
 
-    1. Creates a reverse swap with Boltz (via Tor if configured)
+    1. Creates a reverse swap at the first swap service whose limits fit
+       the amount (via Tor if configured)
     2. Background task pays invoice, monitors, and claims
     3. Returns swap details for status tracking
 
@@ -315,7 +328,11 @@ async def _initiate_swap_inner(
             error_message=error,
             ip_address=request.client.host if request.client else None,
         )
-        raise HTTPException(status_code=502, detail=sanitize_upstream_error(error, "Boltz"))
+        public = public_swap_error(error)
+        if public is not None:
+            status_code = 400 if public.startswith("Amount ") else 503
+            raise HTTPException(status_code=status_code, detail=public)
+        raise HTTPException(status_code=502, detail=sanitize_upstream_error(error, "Swap"))
     assert swap is not None
 
     # Schedule the Celery background task
@@ -426,7 +443,7 @@ async def retry_cooperative_claim_endpoint(
     )
 
     if error:
-        raise HTTPException(status_code=502, detail=sanitize_upstream_error(error, "Boltz"))
+        raise HTTPException(status_code=502, detail=sanitize_upstream_error(error, "Swap"))
 
     return await _augment_with_chain_data(_swap_to_response(swap), swap)
 
@@ -496,7 +513,7 @@ async def unilateral_claim_endpoint(
             if ("timeout has not passed" in error or "only valid" in error or "no recorded timeout" in error)
             else 502
         )
-        raise HTTPException(status_code=status_code, detail=sanitize_upstream_error(error, "Boltz"))
+        raise HTTPException(status_code=status_code, detail=sanitize_upstream_error(error, "Swap"))
 
     return await _augment_with_chain_data(_swap_to_response(swap), swap)
 

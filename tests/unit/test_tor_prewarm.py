@@ -35,87 +35,57 @@ def _tor_proxy_configured(monkeypatch):
 # ── URL collection ────────────────────────────────────────────────
 
 
+def _override(monkeypatch, entries):
+    import json
+
+    from app.core.config import settings
+
+    monkeypatch.setattr(
+        settings,
+        "swap_providers_override",
+        json.dumps(
+            [
+                {"operator_id": oid, "onion": onion, "public_key_hex": "", "enabled_for_new_swaps": enabled}
+                for oid, onion, enabled in entries
+            ]
+        ),
+    )
+
+
+_ONION_A = "http://w2mqd2fcbgiop7oyxoes2ozmdnvgon22oipj7vzh2rquepf7cxauauad.onion/v2"
+_ONION_B = "http://middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2"
+_ONION_OFF = "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2"
+
+
 def test_collects_onion_urls_only(monkeypatch) -> None:
     """A mix of clearnet + onion URLs must surface ONLY the .onions
     — clearnet endpoints don't need pre-warm (no HS descriptor)."""
-    monkeypatch.setattr(
-        "app.core.config.settings.lnd_rest_url",
-        "https://lnd.local:8080",  # clearnet
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_onion_url",
-        "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2",
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_submarine_onion_url",
-        "",
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_reverse_onion_url",
-        "",
-    )
+    monkeypatch.setattr("app.core.config.settings.lnd_rest_url", "https://lnd.local:8080")
+    _override(monkeypatch, [("a", _ONION_A, True)])
     onions = _collect_known_onions()
-    assert any(".onion" in u for u in onions)
-    assert not any("lnd.local" in u for u in onions)
+    assert onions == [_ONION_A]
+
+
+def test_collects_enabled_providers_only(monkeypatch) -> None:
+    """The enabled swap providers' onions are prewarmed; a provider kept
+    only for old swaps (disabled) is not."""
+    monkeypatch.setattr("app.core.config.settings.lnd_rest_url", "https://lnd.local:8080")
+    _override(monkeypatch, [("a", _ONION_A, True), ("b", _ONION_B, True), ("off", _ONION_OFF, False)])
+    assert _collect_known_onions() == [_ONION_A, _ONION_B]
 
 
 def test_collects_dedupes_by_host_port(monkeypatch) -> None:
-    """Two settings pointing at the same .onion:port must
-    deduplicate — pre-warming twice is wasted work."""
-    onion = "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2"
-    monkeypatch.setattr(
-        "app.core.config.settings.lnd_rest_url",
-        "https://lnd.local:8080",
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_onion_url",
-        onion,
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_submarine_onion_url",
-        onion,
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_reverse_onion_url",
-        onion,
-    )
-    # Force empty operator registry so the test isn't sensitive to
-    # the on-disk file state.
-    with patch(
-        "app.services.anonymize.operators.load_operator_registry",
-        return_value=[],
-    ):
-        onions = _collect_known_onions()
-    # Three settings pointed at the same (host, port) — must collapse
-    # to one entry.
-    assert len(onions) == 1
+    """Two entries pointing at the same .onion:port must deduplicate."""
+    monkeypatch.setattr("app.core.config.settings.lnd_rest_url", _ONION_A)
+    _override(monkeypatch, [("a", _ONION_A, True)])
+    assert _collect_known_onions() == [_ONION_A]
 
 
-def test_collects_skips_empty_settings(monkeypatch) -> None:
-    """Empty strings (unset overrides) must not show up as
-    candidates — would cause a urlparse to ".onion"-less URLs."""
-    monkeypatch.setattr(
-        "app.core.config.settings.lnd_rest_url",
-        "",
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_onion_url",
-        "",
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_submarine_onion_url",
-        "",
-    )
-    monkeypatch.setattr(
-        "app.core.config.settings.boltz_reverse_onion_url",
-        "",
-    )
-    with patch(
-        "app.services.anonymize.operators.load_operator_registry",
-        return_value=[],
-    ):
-        onions = _collect_known_onions()
-    assert onions == []
+def test_collects_default_registry_onions(monkeypatch) -> None:
+    """With the shipped registry: SATS Routing and Middle Way."""
+    monkeypatch.setattr("app.core.config.settings.lnd_rest_url", "")
+    onions = _collect_known_onions()
+    assert onions == [_ONION_A, _ONION_B]
 
 
 # ── Prewarm execution ─────────────────────────────────────────────

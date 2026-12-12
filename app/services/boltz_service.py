@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 """
-Boltz Swap Service — Reverse Submarine Swap orchestration.
+Swap service client: reverse swap orchestration (Lightning to on-chain).
 
-Manages the lifecycle of Boltz reverse swaps (Lightning → On-chain) for
-cold storage withdrawals. All Boltz API traffic is routed via Tor by default.
+Talks the Boltz backend's API v2, which every swap provider in the
+registry runs (``app/services/swap_providers.py``). New swaps go to the
+enabled providers in order, skipping one that does not answer or whose
+limits do not fit the amount; every later call on a swap goes to the
+provider and URL recorded on its row. Traffic goes through Tor by default.
 
 Key improvements over earlier implementations:
 - All crypto material encrypted at rest (Fernet)
@@ -48,11 +51,22 @@ from app.services.boltz_lockup_verify import (
     verify_reverse_lockup_address,
 )
 from app.services.health import register_health
+from app.services.swap_providers import (
+    ProviderEndpoint,
+    endpoint_for_swap,
+    new_swap_endpoints,
+    why_no_providers,
+)
 
 logger = logging.getLogger(__name__)
 
-BOLTZ_MIN_AMOUNT_SATS = 25_000
-BOLTZ_MAX_AMOUNT_SATS = 25_000_000
+# Fallbacks only, for a provider whose pair info leaves out a field. The
+# limits and fees in use come from each provider's live pair info.
+FALLBACK_MIN_AMOUNT_SATS = 25_000
+FALLBACK_MAX_AMOUNT_SATS = 25_000_000
+FALLBACK_FEE_PERCENTAGE = 0.5
+FALLBACK_MINER_FEE_LOCKUP_SATS = 462
+FALLBACK_MINER_FEE_CLAIM_SATS = 333
 # Fee cap for the wallet's own claims and refunds, and the size it assumes:
 # a script-path spend of the lockup to one output is about 165 vB, a key-path
 # one about 111 vB. Kept below the claim output check's 25,000-sat allowance.
@@ -72,23 +86,70 @@ MANAGED_BY_EXTERNAL_PAYER = "external_payer"
 _LOCKUP_UNCHECKED = "cannot check the lockup on chain yet"
 
 
+def public_swap_error(error: Optional[str]) -> Optional[str]:
+    """The part of a swap-creation error that is safe and useful to show a
+    user as is (our own limit and availability messages), else ``None``.
+
+    Limit errors carry the limit (Q19). Availability errors are cut before
+    the per-provider detail, which can hold upstream text."""
+    if not error:
+        return None
+    if error.startswith("Amount "):
+        return error
+    if error.startswith("No swap service"):
+        head = error.split(" (", 1)[0].rstrip(".")
+        return head + "."
+    return None
+
+
+def wallet_uses_tor() -> bool:
+    """Whether the wallet's swap traffic goes through its Tor proxy."""
+    return bool(settings.boltz_use_tor and settings.lnd_tor_proxy)
+
+
 def _driven_elsewhere(swap: "BoltzSwap") -> bool:
     return bool(swap.managed_by) and swap.managed_by != MANAGED_BY_EXTERNAL_PAYER
 
 
 WALLET_SWAP_TX_MAX_VBYTES = 170
 
-# Retry + circuit breaker. Boltz is not on the synchronous critical
-# path for everyday wallet operations (only cold-storage withdrawals
-# go through it), so the breaker is a little more permissive: we
-# tolerate a couple more failures before opening because the Tor
-# path is genuinely flaky.
-_BOLTZ_BREAKER = CircuitBreaker(
-    name="boltz",
-    failure_threshold=8,
-    open_duration_s=60.0,
-)
-_BOLTZ_HEALTH = register_health("boltz", breaker=_BOLTZ_BREAKER)
+# Retry + circuit breaker, one per provider, so one provider going down
+# does not stop calls to the others. Swaps are not on the synchronous
+# critical path for everyday wallet operations, so the breaker is a little
+# more permissive: we tolerate a couple more failures before opening because
+# the Tor path is genuinely flaky. ``boltz`` stays as the aggregate health
+# entry (any provider's success or failure) for ``/ready`` and the status
+# page; each provider also gets ``swap:<id>``.
+_SWAP_HEALTH = register_health("boltz")
+_PROVIDER_BREAKERS: dict[str, CircuitBreaker] = {}
+
+
+def _breaker_for(provider_id: str) -> CircuitBreaker:
+    breaker = _PROVIDER_BREAKERS.get(provider_id)
+    if breaker is None:
+        breaker = CircuitBreaker(
+            name=f"swap:{provider_id}",
+            failure_threshold=8,
+            open_duration_s=60.0,
+        )
+        _PROVIDER_BREAKERS[provider_id] = breaker
+        register_health(f"swap:{provider_id}", breaker=breaker)
+    return breaker
+
+
+def _health_for(provider_id: str) -> Any:
+    return register_health(f"swap:{provider_id}", breaker=_breaker_for(provider_id))
+
+
+def _record_success(provider_id: str) -> None:
+    _SWAP_HEALTH.record_success()
+    _health_for(provider_id).record_success()
+
+
+def _record_failure(provider_id: str, error: str) -> None:
+    _SWAP_HEALTH.record_failure(f"{provider_id}: {error}")
+    _health_for(provider_id).record_failure(error)
+
 
 _BOLTZ_RETRYABLE_EXC: tuple[type[BaseException], ...] = (
     httpx.ConnectError,
@@ -276,43 +337,38 @@ def _generate_keypair() -> tuple[str, str]:
         raise RuntimeError(f"EC keypair generation returned invalid data: {e}")
     except FileNotFoundError:
         raise RuntimeError(
-            "Node.js not found. Required for Boltz claim signing. Install Node.js or ensure it is in the Docker image."
+            "Node.js not found. Required for swap claim signing. Install Node.js or ensure it is in the Docker image."
         )
 
 
 class BoltzSwapService:
-    """Manages Boltz Reverse Submarine Swaps for cold storage withdrawals."""
+    """Reverse swaps (Lightning to on-chain) through the swap providers."""
 
     def __init__(self) -> None:
         self._client: Optional[httpx.AsyncClient] = None
-        # Two-slot pair-info cache. ``_fresh`` is the
-        # cache-hit slot subject to TTL; ``_stale`` is updated on
-        # every successful refill and never expires, so when
-        # Boltz is briefly unreachable we can keep serving the
-        # last-known limits/fees with a ``stale=true`` flag rather
-        # than failing every cold-storage withdrawal.
-        self._pair_info_cache: Optional[dict] = None
-        self._pair_info_cached_at: Optional[datetime] = None
-        self._pair_info_stale: Optional[dict] = None
-        # Tor circuit-skip backoff. If Tor connection attempts
-        # have been failing we exponentially extend the window in
-        # which we skip the Tor attempt entirely and go straight to
-        # clearnet (when fallback is enabled). Reset on the next
-        # successful Tor request.
-        self._tor_backoff_until: float = 0.0
-        self._tor_backoff_seconds: float = 0.0
-
-    @property
-    def _boltz_url(self) -> str:
-        if settings.boltz_use_tor and settings.lnd_tor_proxy:
-            return settings.boltz_onion_url
-        return settings.boltz_api_url
+        # Per-provider two-slot pair-info cache. ``fresh`` is the cache-hit
+        # slot subject to TTL; ``stale`` is updated on every successful
+        # refill and never expires, so when a provider is briefly
+        # unreachable we can keep serving its last-known limits/fees with a
+        # ``stale=true`` flag rather than failing every withdrawal.
+        self._pair_info_fresh: dict[str, tuple[dict, datetime]] = {}
+        self._pair_info_stale: dict[str, dict] = {}
+        # Per-provider Tor circuit-skip backoff. If Tor connection attempts
+        # to a provider have been failing we exponentially extend the window
+        # in which we skip the Tor attempt entirely and go straight to
+        # clearnet (when fallback is enabled). Reset on the next successful
+        # Tor request.
+        self._tor_backoff_until: dict[str, float] = {}
+        self._tor_backoff_seconds: dict[str, float] = {}
 
     @property
     def _proxy(self) -> Optional[str]:
-        if settings.boltz_use_tor and settings.lnd_tor_proxy:
+        if wallet_uses_tor():
             return force_remote_dns_socks(settings.lnd_tor_proxy)
         return None
+
+    def _endpoint(self, swap: BoltzSwap) -> Optional[ProviderEndpoint]:
+        return endpoint_for_swap(swap)
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -339,14 +395,15 @@ class BoltzSwapService:
         path: str,
         json_data: Optional[dict] = None,
         *,
+        endpoint: ProviderEndpoint,
         allow_clearnet_fallback: bool = True,
     ) -> tuple[Optional[dict], Optional[str]]:
-        """Make a request to the Boltz API.
+        """Make a request to one provider's API.
 
-        Wraps the call in retry + circuit breaker. Falls back to
-        clearnet if Tor is unavailable and fallback is enabled.
-        Catches ConnectError, ProxyError, and ReadTimeout for Tor
-        resilience.
+        Wraps the call in retry + that provider's circuit breaker. Falls
+        back to the provider's clearnet URL if Tor is unavailable and
+        fallback is enabled. Catches ConnectError, ProxyError, and
+        ReadTimeout for Tor resilience.
 
         Mutating calls (POST) get *one* attempt — re-issuing them
         could create duplicate swaps. The breaker still fast-fails
@@ -361,21 +418,27 @@ class BoltzSwapService:
         clearnet.
         """
         idempotent = method.upper() == "GET"
-        url = f"{self._boltz_url}{path}"
-
-        # If a recent Tor failure put us in a backoff window,
-        # skip the Tor attempt entirely and go straight to clearnet
-        # (when fallback is enabled). Avoids wasting one request
-        # timeout per call while Tor is wedged.
-        import time as _time
-
-        if (
-            settings.boltz_use_tor
+        pid = endpoint.provider_id
+        name = endpoint.display_name or pid
+        breaker = _breaker_for(pid)
+        url = f"{endpoint.base_url}{path}"
+        tor = wallet_uses_tor()
+        can_fall_back = (
+            tor
             and settings.boltz_fallback_clearnet
             and allow_clearnet_fallback
-            and self._tor_backoff_until > _time.monotonic()
-        ):
-            return await self._request_clearnet(method, path, json_data)
+            and bool(endpoint.clearnet_url)
+            and endpoint.clearnet_url != endpoint.base_url
+        )
+
+        # If a recent Tor failure put this provider in a backoff window,
+        # skip the Tor attempt entirely and go straight to clearnet (when
+        # fallback is enabled). Avoids wasting one request timeout per call
+        # while Tor is wedged.
+        import time as _time
+
+        if can_fall_back and self._tor_backoff_until.get(pid, 0.0) > _time.monotonic():
+            return await self._request_clearnet(method, path, json_data, endpoint=endpoint)
 
         async def _attempt() -> dict:
             client = await self._get_client()
@@ -390,71 +453,64 @@ class BoltzSwapService:
                 data = await with_retry(
                     _attempt,
                     retryable=_BOLTZ_RETRYABLE_EXC + (_BoltzRetryable5xxError,),
-                    breaker=_BOLTZ_BREAKER,
-                    op_name=f"boltz {method} {path}",
+                    breaker=breaker,
+                    op_name=f"swap {pid} {method} {path}",
                 )
             else:
-                await _BOLTZ_BREAKER.before_call()
+                await breaker.before_call()
                 try:
                     data = await _attempt()
                 except BaseException as e:
-                    _BOLTZ_BREAKER.record_failure(f"{type(e).__name__}: {e}")
+                    breaker.record_failure(f"{type(e).__name__}: {e}")
                     raise
                 else:
-                    _BOLTZ_BREAKER.record_success()
-            _BOLTZ_HEALTH.record_success()
+                    breaker.record_success()
+            _record_success(pid)
             # Successful Tor request — clear any backoff.
-            if settings.boltz_use_tor:
-                self._tor_backoff_until = 0.0
-                self._tor_backoff_seconds = 0.0
+            if tor:
+                self._tor_backoff_until.pop(pid, None)
+                self._tor_backoff_seconds.pop(pid, None)
             return data, None
         except BreakerOpenError as e:
-            logger.warning("Boltz breaker is open: %s", e)
-            _BOLTZ_HEALTH.record_failure(str(e))
-            return None, "Boltz temporarily unavailable (circuit breaker open)"
+            logger.warning("Swap service %s breaker is open: %s", pid, e)
+            _record_failure(pid, str(e))
+            return None, f"{name} temporarily unavailable (circuit breaker open)"
         except _BoltzRetryable5xxError as e:
-            _BOLTZ_HEALTH.record_failure(f"5xx: {e.status_code}")
-            return None, f"Boltz API error {e.status_code}: {e.body}"
+            _record_failure(pid, f"5xx: {e.status_code}")
+            return None, f"{name} API error {e.status_code}: {e.body}"
         except (httpx.ConnectError, httpx.ProxyError, httpx.ReadTimeout) as e:
-            _BOLTZ_HEALTH.record_failure(f"{type(e).__name__}: {e}")
-            if settings.boltz_fallback_clearnet and settings.boltz_use_tor and allow_clearnet_fallback:
+            _record_failure(pid, f"{type(e).__name__}: {e}")
+            if can_fall_back:
                 # Extend the Tor backoff window exponentially
                 # (1s → 2s → 4s → … capped at 5 min). Reset to 0 on
                 # the next Tor success.
-                next_backoff = max(1.0, self._tor_backoff_seconds * 2.0)
-                if next_backoff > 300.0:
-                    next_backoff = 300.0
-                self._tor_backoff_seconds = next_backoff
-                self._tor_backoff_until = _time.monotonic() + next_backoff
+                next_backoff = min(300.0, max(1.0, self._tor_backoff_seconds.get(pid, 0.0) * 2.0))
+                self._tor_backoff_seconds[pid] = next_backoff
+                self._tor_backoff_until[pid] = _time.monotonic() + next_backoff
                 logger.warning(
-                    "Tor connection to Boltz failed, trying clearnet (next Tor attempt skipped for %.1fs): %s",
+                    "Tor connection to swap service %s failed, trying clearnet (next Tor attempt skipped for %.1fs): %s",
+                    pid,
                     next_backoff,
                     e,
                 )
                 try:
-                    import asyncio
-
                     from app.services.alert_service import send_alert
 
                     asyncio.ensure_future(
                         send_alert(
                             "tor_fallback",
-                            f"Boltz Tor connection failed, falling back to clearnet: {e}",
+                            f"Tor connection to swap service {name} failed, falling back to clearnet: {e}",
                         )
                     )
                 except Exception:
                     pass
                 # Clearnet fallback inserts a small inter-attempt delay
                 # so we don't fire it immediately at the same instant
-                # the Tor attempt failed. The breaker has
-                # already recorded a failure for the Tor attempt; if
-                # clearnet succeeds the next call will close it.
-                import asyncio as _asyncio
-
-                await _asyncio.sleep(0.5)
-                return await self._request_clearnet(method, path, json_data)
+                # the Tor attempt failed.
+                await asyncio.sleep(0.5)
+                return await self._request_clearnet(method, path, json_data, endpoint=endpoint)
             error_type = type(e).__name__
-            return None, f"Connection failed ({error_type}): {e}"
+            return None, f"Connection to {name} failed ({error_type}): {e}"
         except httpx.HTTPStatusError as e:
             body = e.response.text
             try:
@@ -462,19 +518,22 @@ class BoltzSwapService:
                 body = error_body.get("error", body)
             except Exception:
                 pass
-            _BOLTZ_HEALTH.record_failure(f"{e.response.status_code}: {body[:120]}")
-            return None, f"Boltz API error {e.response.status_code}: {body}"
+            _record_failure(pid, f"{e.response.status_code}: {body[:120]}")
+            return None, f"{name} API error {e.response.status_code}: {body}"
         except Exception as e:
-            _BOLTZ_HEALTH.record_failure(f"{type(e).__name__}: {e}")
-            return None, f"Boltz request failed: {e}"
+            _record_failure(pid, f"{type(e).__name__}: {e}")
+            return None, f"{name} request failed: {e}"
 
     async def _request_clearnet(
         self,
         method: str,
         path: str,
         json_data: Optional[dict] = None,
+        *,
+        endpoint: ProviderEndpoint,
     ) -> tuple[Optional[dict], Optional[str]]:
-        """Fallback clearnet request (no Tor proxy).
+        """Fallback clearnet request (no Tor proxy) to the provider's
+        clearnet URL.
 
         The destination IP is resolved once and pinned, with the original
         ``Host`` and the real SNI preserved, so the address that passes the
@@ -482,7 +541,10 @@ class BoltzSwapService:
         answer changes between resolution and connect cannot redirect the
         request at internal infrastructure).
         """
-        url = f"{settings.boltz_api_url}{path}"
+        name = endpoint.display_name or endpoint.provider_id
+        if not endpoint.clearnet_url:
+            return None, f"{name} has no clearnet address"
+        url = f"{endpoint.clearnet_url}{path}"
         request_url = url
         headers: dict[str, str] = {}
         extensions: dict[str, str] = {}
@@ -491,7 +553,7 @@ class BoltzSwapService:
             try:
                 request_url, headers, extensions = pin_request_args(url)
             except BlockedHostError as exc:
-                return None, f"refusing to connect to Boltz clearnet host: {exc}"
+                return None, f"refusing to connect to {name}'s clearnet host: {exc}"
             except ValueError:
                 request_url = url
         try:
@@ -512,59 +574,153 @@ class BoltzSwapService:
                 body = e.response.json().get("error", body)
             except Exception:
                 pass
-            return None, f"Boltz API error {e.response.status_code}: {body}"
+            return None, f"{name} API error {e.response.status_code}: {body}"
         except Exception as e:
-            return None, f"Boltz clearnet request failed: {e}"
+            return None, f"{name} clearnet request failed: {e}"
+
+    async def _swap_request(
+        self,
+        swap: BoltzSwap,
+        method: str,
+        path: str,
+        json_data: Optional[dict] = None,
+    ) -> tuple[Optional[dict], Optional[str]]:
+        """A call on an existing swap, to the provider recorded on its row."""
+        endpoint = self._endpoint(swap)
+        if endpoint is None:
+            return None, f"no address known for swap service {swap.provider_id!r}"
+        return await self._request(method, path, json_data, endpoint=endpoint)
 
     # ─── Public API ───────────────────────────────────────────────────
 
-    async def get_reverse_pair_info(self) -> tuple[Optional[dict], Optional[str]]:
-        """Fetch current BTC/BTC reverse swap fees and limits.
+    async def get_reverse_pair_info(
+        self, endpoint: Optional[ProviderEndpoint] = None
+    ) -> tuple[Optional[dict], Optional[str]]:
+        """BTC/BTC reverse swap fees and limits.
 
-        Cached for 60 s in the fresh slot. On a fetch failure we
-        fall back to the never-expiring stale slot (last successful
-        response) and decorate the result with ``stale=True`` so
-        callers can flag it to the user. If neither slot is filled
-        we propagate the error.
+        With ``endpoint``: that provider's pair info, cached for 60 s in the
+        fresh slot. On a fetch failure we fall back to the never-expiring
+        stale slot (last successful response) and decorate the result with
+        ``stale=True`` so callers can flag it to the user. If neither slot
+        is filled we propagate the error.
+
+        Without ``endpoint``: a summary over the providers enabled for new
+        swaps (see :meth:`get_swap_limits`), shaped like one provider's
+        answer: the fees of the first provider that answers, ``min`` / ``max``
+        across all that answer, and a ``providers`` list.
         """
+        if endpoint is None:
+            return await self._aggregate_reverse_pair_info()
+        pid = endpoint.provider_id
         now = _utc_now()
-        if (
-            self._pair_info_cache
-            and self._pair_info_cached_at
-            and (now - self._pair_info_cached_at).total_seconds() < 60
-        ):
-            return self._pair_info_cache, None
+        fresh = self._pair_info_fresh.get(pid)
+        if fresh is not None and (now - fresh[1]).total_seconds() < 60:
+            return fresh[0], None
 
-        data, error = await self._request("GET", "/swap/reverse")
+        data, error = await self._request("GET", "/swap/reverse", endpoint=endpoint)
         if error:
-            if self._pair_info_stale is not None:
+            stale = self._pair_info_stale.get(pid)
+            if stale is not None:
                 logger.warning(
-                    "Boltz pair-info fetch failed (%s) — serving stale cache from %s",
+                    "Swap service %s pair-info fetch failed (%s); serving its stale cache",
+                    pid,
                     error,
-                    self._pair_info_cached_at,
                 )
-                return {**self._pair_info_stale, "stale": True}, None
+                return {**stale, "stale": True}, None
             return None, error
         assert data is not None
 
         try:
             btc_pair = data.get("BTC", {}).get("BTC", {})
             if not btc_pair:
-                return None, "BTC/BTC reverse pair not found in Boltz response"
+                return None, f"BTC/BTC reverse pair not found in {endpoint.display_name}'s response"
+            limits = btc_pair.get("limits", {}) or {}
+            fees = btc_pair.get("fees", {}) or {}
+            miner = fees.get("minerFees", {}) or {}
             info = {
-                "min": btc_pair.get("limits", {}).get("minimal", BOLTZ_MIN_AMOUNT_SATS),
-                "max": btc_pair.get("limits", {}).get("maximal", BOLTZ_MAX_AMOUNT_SATS),
-                "fees_percentage": btc_pair.get("fees", {}).get("percentage", 0.5),
-                "fees_miner_lockup": btc_pair.get("fees", {}).get("minerFees", {}).get("lockup", 462),
-                "fees_miner_claim": btc_pair.get("fees", {}).get("minerFees", {}).get("claim", 333),
+                "min": int(limits.get("minimal", FALLBACK_MIN_AMOUNT_SATS)),
+                "max": int(limits.get("maximal", FALLBACK_MAX_AMOUNT_SATS)),
+                "fees_percentage": fees.get("percentage", FALLBACK_FEE_PERCENTAGE),
+                "fees_miner_lockup": miner.get("lockup", FALLBACK_MINER_FEE_LOCKUP_SATS),
+                "fees_miner_claim": miner.get("claim", FALLBACK_MINER_FEE_CLAIM_SATS),
                 "hash": btc_pair.get("hash", ""),
+                "provider_id": pid,
+                "provider_name": endpoint.display_name,
             }
-            self._pair_info_cache = info
-            self._pair_info_cached_at = now
-            self._pair_info_stale = info
+            self._pair_info_fresh[pid] = (info, now)
+            self._pair_info_stale[pid] = info
             return info, None
         except Exception as e:
-            return None, f"Failed to parse pair info: {e}"
+            return None, f"Failed to parse pair info from {endpoint.display_name}: {e}"
+
+    async def _answering_providers(self) -> tuple[list[tuple[ProviderEndpoint, dict]], Optional[str]]:
+        """``(endpoint, pair_info)`` for each provider enabled for new
+        reverse swaps that answers now (a stale cached answer does not
+        count), in registry order. The error says why the list is empty."""
+        endpoints = new_swap_endpoints("reverse")
+        if not endpoints:
+            return [], why_no_providers("reverse")
+        results = await asyncio.gather(
+            *(self.get_reverse_pair_info(ep) for ep in endpoints),
+            return_exceptions=True,
+        )
+        out: list[tuple[ProviderEndpoint, dict]] = []
+        errors: list[str] = []
+        for ep, res in zip(endpoints, results):
+            if isinstance(res, BaseException):
+                errors.append(f"{ep.display_name}: {res}")
+                continue
+            info, err = res
+            if err or not info:
+                errors.append(f"{ep.display_name}: {err}")
+                continue
+            if info.get("stale"):
+                errors.append(f"{ep.display_name}: not answering")
+                continue
+            out.append((ep, info))
+        if not out:
+            return [], "No swap service is answering right now (" + "; ".join(errors) + ")"
+        return out, None
+
+    async def _aggregate_reverse_pair_info(self) -> tuple[Optional[dict], Optional[str]]:
+        answering, err = await self._answering_providers()
+        if not answering:
+            return None, err
+        first = answering[0][1]
+        return {
+            **first,
+            "min": min(int(i["min"]) for _ep, i in answering),
+            "max": max(int(i["max"]) for _ep, i in answering),
+            "providers": [
+                {
+                    "provider_id": ep.provider_id,
+                    "provider_name": ep.display_name,
+                    "min": int(i["min"]),
+                    "max": int(i["max"]),
+                    "fees_percentage": i["fees_percentage"],
+                }
+                for ep, i in answering
+            ],
+        }, None
+
+    async def get_swap_limits(self) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+        """``(smallest minimum, largest maximum)`` among the enabled
+        providers that answer now, or ``(None, reason)``."""
+        answering, err = await self._answering_providers()
+        if not answering:
+            return None, err
+        return (
+            min(int(i["min"]) for _ep, i in answering),
+            max(int(i["max"]) for _ep, i in answering),
+        ), None
+
+    async def any_provider_answering(self) -> bool:
+        """Whether some provider enabled for new swaps answers now."""
+        try:
+            answering, _err = await self._answering_providers()
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(answering)
 
     async def create_reverse_swap(
         self,
@@ -575,26 +731,91 @@ class BoltzSwapService:
         outgoing_chan_id: Optional[str] = None,
         managed_by: Optional[str] = None,
     ) -> tuple[Optional[BoltzSwap], Optional[str]]:
-        """Create a Boltz reverse swap for cold storage withdrawal.
+        """Create a reverse swap, trying the enabled providers in order.
+
+        A provider is skipped when it does not answer, when the amount is
+        outside its live limits, or when creating the swap there fails
+        (including a response that fails our checks). The row records the
+        provider used. An amount above every answering provider's maximum
+        (or below every minimum) is refused with the limit in the error.
 
         ``managed_by=MANAGED_BY_EXTERNAL_PAYER`` when someone other than our
         LND pays the invoice, so the processor never pays it.
-
-        1. Validates amount within Boltz limits
-        2. Generates preimage + claim keypair
-        3. Calls Boltz /swap/reverse
-        4. Persists complete swap state (encrypted crypto material)
         """
-        pair_info, err = await self.get_reverse_pair_info()
-        if err:
-            return None, f"Failed to fetch Boltz pair info: {err}"
-        assert pair_info is not None
+        endpoints = new_swap_endpoints("reverse")
+        if not endpoints:
+            return None, why_no_providers("reverse")
 
-        min_amt = pair_info["min"]
-        max_amt = pair_info["max"]
-        if invoice_amount_sats < min_amt or invoice_amount_sats > max_amt:
-            return None, f"Amount must be between {min_amt:,} and {max_amt:,} sats"
+        attempts: list[str] = []
+        limits_seen: list[tuple[int, int]] = []
+        for endpoint in endpoints:
+            pair_info, err = await self.get_reverse_pair_info(endpoint)
+            if err or pair_info is None:
+                attempts.append(f"{endpoint.display_name}: not answering ({err})")
+                continue
+            if pair_info.get("stale"):
+                attempts.append(f"{endpoint.display_name}: not answering")
+                continue
+            min_amt = int(pair_info["min"])
+            max_amt = int(pair_info["max"])
+            limits_seen.append((min_amt, max_amt))
+            if invoice_amount_sats < min_amt or invoice_amount_sats > max_amt:
+                attempts.append(f"{endpoint.display_name}: amount outside {min_amt:,} to {max_amt:,} sats")
+                continue
+            swap, create_err = await self._create_reverse_swap_at(
+                db,
+                endpoint,
+                pair_info,
+                api_key_id=api_key_id,
+                invoice_amount_sats=invoice_amount_sats,
+                destination_address=destination_address,
+                outgoing_chan_id=outgoing_chan_id,
+                managed_by=managed_by,
+            )
+            if swap is not None:
+                return swap, None
+            logger.warning("Reverse swap at %s failed, trying the next provider: %s", endpoint.provider_id, create_err)
+            attempts.append(f"{endpoint.display_name}: {create_err}")
 
+        if limits_seen and not any(lo <= invoice_amount_sats <= hi for lo, hi in limits_seen):
+            largest = max(hi for _lo, hi in limits_seen)
+            smallest = min(lo for lo, _hi in limits_seen)
+            if invoice_amount_sats > largest:
+                return None, (
+                    f"Amount {invoice_amount_sats:,} sats is above the largest swap the swap services "
+                    f"accept right now ({largest:,} sats)."
+                )
+            if invoice_amount_sats < smallest:
+                return None, (
+                    f"Amount {invoice_amount_sats:,} sats is below the smallest swap the swap services "
+                    f"accept right now ({smallest:,} sats)."
+                )
+        if not limits_seen:
+            return None, "No swap service is answering right now (" + "; ".join(attempts) + ")"
+        return None, "Swap creation failed at every swap service (" + "; ".join(attempts) + ")"
+
+    async def _create_reverse_swap_at(
+        self,
+        db: AsyncSession,
+        endpoint: ProviderEndpoint,
+        pair_info: dict,
+        *,
+        api_key_id: UUID,
+        invoice_amount_sats: int,
+        destination_address: str,
+        outgoing_chan_id: Optional[str],
+        managed_by: Optional[str],
+    ) -> tuple[Optional[BoltzSwap], Optional[str]]:
+        """Create the swap at one provider.
+
+        1. Generates preimage + claim keypair
+        2. Calls the provider's /swap/reverse
+        3. Checks the response (invoice hash and amount, on-chain amount,
+           lockup address and timeout)
+        4. Persists complete swap state (encrypted crypto material) with
+           the provider recorded
+        """
+        name = endpoint.display_name
         try:
             preimage_hex, preimage_hash_hex = _generate_preimage()
             claim_private_key_hex, claim_public_key_hex = _generate_keypair()
@@ -609,14 +830,14 @@ class BoltzSwapService:
             "invoiceAmount": invoice_amount_sats,
             "claimAddress": destination_address,
         }
-        # NOTE: ``pairHash`` is intentionally omitted. Boltz treats
+        # NOTE: ``pairHash`` is intentionally omitted. The provider treats
         # ``pairHash`` as an opt-in freshness assertion; if the echoed hash
-        # doesn't match Boltz's current reverse-pair config the request is
+        # doesn't match its current reverse-pair config the request is
         # rejected with "invalid pair hash". The pair info is cached for 60s
-        # on our side and Boltz rotates its fee/limit config frequently, so
-        # any cache-vs-live (or even fetch-vs-create) drift turned a
+        # on our side and providers rotate their fee/limit config frequently,
+        # so any cache-vs-live (or even fetch-vs-create) drift turned a
         # legitimate withdrawal into a hard failure with no
-        # recovery. Omitting ``pairHash`` makes Boltz price the swap at
+        # recovery. Omitting ``pairHash`` makes the provider price the swap at
         # current rates. Safety is unaffected: the returned hold-invoice is
         # still bound to OUR preimage hash and amount below before we pay it.
 
@@ -624,16 +845,17 @@ class BoltzSwapService:
             "POST",
             "/swap/reverse",
             swap_request,
+            endpoint=endpoint,
             allow_clearnet_fallback=False,
         )
         if error:
-            return None, f"Boltz swap creation failed: {error}"
+            return None, f"swap creation failed: {error}"
         assert data is not None
 
         # Bind the returned hold-invoice to OUR preimage hash before paying
         # it. A reverse swap is only trustless when the invoice we pay
         # commits to sha256(preimage) we generated; otherwise a malicious
-        # Boltz returns an invoice whose payment hash it already knows the
+        # provider returns an invoice whose payment hash it already knows the
         # preimage for, settles the HTLC to take our LN funds, and never
         # reveals the preimage we need to claim the on-chain lockup.
         from app.core.bolt11 import (
@@ -644,7 +866,7 @@ class BoltzSwapService:
         returned_invoice = data.get("invoice")
         invoice_payment_hash = payment_hash_from_bolt11(returned_invoice) if isinstance(returned_invoice, str) else None
         if invoice_payment_hash is None or not hmac.compare_digest(invoice_payment_hash, preimage_hash_hex.lower()):
-            return None, "Boltz reverse invoice payment_hash does not commit to our preimage hash"
+            return None, f"{name} reverse invoice payment_hash does not commit to our preimage hash"
 
         # Bind the invoice principal to the amount we asked to send. The
         # operator picks the hold-invoice amount, so without this an
@@ -655,26 +877,26 @@ class BoltzSwapService:
         invoice_principal = principal_sats_from_bolt11(returned_invoice) if isinstance(returned_invoice, str) else None
         if invoice_principal is None or invoice_principal != int(invoice_amount_sats):
             return None, (
-                f"Boltz reverse invoice principal {invoice_principal} does not match "
+                f"{name} reverse invoice principal {invoice_principal} does not match "
                 f"requested amount {int(invoice_amount_sats)}; refusing"
             )
 
-        # Fairness band: the on-chain amount Boltz will lock up must be at
-        # least (invoice − declared fees), or a malicious operator could
-        # quote a fair LN invoice but deliver far less on-chain.
+        # Fairness band: the on-chain amount the provider will lock up must
+        # be at least (invoice − declared fees), or a malicious operator
+        # could quote a fair LN invoice but deliver far less on-chain.
         try:
             raw_onchain_amount: Any = data.get("onchainAmount")
             onchain_amount = int(raw_onchain_amount)
         except (TypeError, ValueError):
-            return None, "Boltz reverse response missing/invalid onchainAmount"
+            return None, f"{name} reverse response missing/invalid onchainAmount"
         pct_fee = int(invoice_amount_sats * float(pair_info["fees_percentage"]) / 100.0)
         miner_fee = int(pair_info["fees_miner_lockup"]) + int(pair_info["fees_miner_claim"])
         fair_min = invoice_amount_sats - pct_fee - miner_fee
         slack = max(1000, int(invoice_amount_sats * 0.01))  # tolerate fee-estimate drift
         if onchain_amount < fair_min - slack:
             return None, (
-                f"Boltz reverse onchainAmount {onchain_amount} below fair minimum "
-                f"{fair_min} (invoice {invoice_amount_sats} − fees); refusing"
+                f"{name} reverse onchainAmount {onchain_amount} below fair minimum "
+                f"{fair_min} (invoice {invoice_amount_sats} minus fees); refusing"
             )
 
         # Reconstruct the lockup taproot from the swap tree + our claim key
@@ -685,7 +907,7 @@ class BoltzSwapService:
         # before the hold invoice is paid, mirroring the submarine path.
         reverse_lockup_address = data.get("lockupAddress")
         if not reverse_lockup_address:
-            return None, "Boltz reverse response missing lockupAddress"
+            return None, f"{name} reverse response missing lockupAddress"
         ok, reason = verify_reverse_lockup_address(
             swap_tree_json=data.get("swapTree"),
             claim_public_key_hex=claim_public_key_hex,
@@ -697,11 +919,13 @@ class BoltzSwapService:
             current_block_height=await self._tip_height_for_check(),
         )
         if not ok:
-            return None, f"Boltz reverse lockup address failed verification: {reason}"
+            return None, f"{name} reverse lockup address failed verification: {reason}"
 
         swap = BoltzSwap(
             boltz_swap_id=data["id"],
             api_key_id=api_key_id,
+            provider_id=endpoint.provider_id,
+            provider_base_url=endpoint.base_url,
             invoice_amount_sats=invoice_amount_sats,
             onchain_amount_sats=data.get("onchainAmount"),
             destination_address=destination_address,
@@ -726,6 +950,7 @@ class BoltzSwapService:
                     "status": "created",
                     "boltz_status": "swap.created",
                     "timestamp": _utc_now().isoformat(),
+                    "provider_id": endpoint.provider_id,
                 }
             ],
         )
@@ -734,28 +959,28 @@ class BoltzSwapService:
         await db.refresh(swap)
 
         logger.info(
-            "Boltz reverse swap created: %s, amount=%d sats, dest=%s...",
+            "Reverse swap created at %s: %s, amount=%d sats, dest=%s...",
+            endpoint.provider_id,
             swap.boltz_swap_id,
             invoice_amount_sats,
             destination_address[:12],
         )
         return swap, None
 
-    async def get_swap_status_from_boltz(
-        self, boltz_swap_id: str
-    ) -> tuple[Optional[str], Optional[dict], Optional[str]]:
-        """Query Boltz for current swap status."""
-        data, error = await self._request("GET", f"/swap/{quote(boltz_swap_id, safe='')}")
+    async def get_swap_status_from_boltz(self, swap: BoltzSwap) -> tuple[Optional[str], Optional[dict], Optional[str]]:
+        """Ask the swap's provider for its current status."""
+        data, error = await self._swap_request(swap, "GET", f"/swap/{quote(swap.boltz_swap_id, safe='')}")
         if error:
             return None, None, error
         assert data is not None
         return data.get("status"), data, None
 
-    async def get_lockup_transaction(self, boltz_swap_id: str) -> tuple[Optional[str], Optional[str]]:
-        """Fetch the lockup transaction hex from Boltz."""
-        data, error = await self._request(
+    async def get_lockup_transaction(self, swap: BoltzSwap) -> tuple[Optional[str], Optional[str]]:
+        """Fetch the lockup transaction hex from the swap's provider."""
+        data, error = await self._swap_request(
+            swap,
             "GET",
-            f"/swap/reverse/{quote(boltz_swap_id, safe='')}/transaction",
+            f"/swap/reverse/{quote(swap.boltz_swap_id, safe='')}/transaction",
         )
         if error:
             return None, error
@@ -869,7 +1094,7 @@ class BoltzSwapService:
                     None,
                     None,
                     (
-                        f"{label}: Boltz did not broadcast ({event.get('error')}) and the "
+                        f"{label}: the swap service did not broadcast ({event.get('error')}) and the "
                         "script returned no transaction to broadcast ourselves"
                     ),
                 )
@@ -917,7 +1142,7 @@ class BoltzSwapService:
                     None,
                     None,
                     (
-                        f"{label}: Boltz did not broadcast ({event.get('error')}) and LND "
+                        f"{label}: the swap service did not broadcast ({event.get('error')}) and LND "
                         f"could not either: {publish_err}"
                     ),
                 )
@@ -1122,14 +1347,20 @@ class BoltzSwapService:
             # A caller routing through its own operator must name it; an
             # empty URL must not fall back to the wallet's Boltz and circuit.
             return None, None, "no swap operator URL for this claim"
-        if fee_rate_sat_vb is None and boltz_url is None:
-            # Wallet claims use a current estimate. A caller that routes to
-            # its own operator (Anonymize) passes its own rate.
-            fee_rate_sat_vb = await self._wallet_fee_rate()
+        if boltz_url is None:
+            # The wallet's own channel: the provider recorded on the swap.
+            endpoint = self._endpoint(swap)
+            if endpoint is None:
+                return None, None, f"no address known for swap service {swap.provider_id!r}"
+            script_url = endpoint.base_url
+            if fee_rate_sat_vb is None:
+                # Wallet claims use a current estimate. A caller that routes
+                # to its own operator (Anonymize) passes its own rate.
+                fee_rate_sat_vb = await self._wallet_fee_rate()
 
         claim_input: dict[str, Any] = {
             "mode": mode,
-            "boltzUrl": boltz_url or self._boltz_url,
+            "boltzUrl": boltz_url if boltz_url is not None else script_url,
             "swapId": swap.boltz_swap_id,
             "preimage": decrypt_field(swap.preimage_hex),  # type: ignore[arg-type]
             "claimPrivateKey": decrypt_field(swap.claim_private_key_hex),  # type: ignore[arg-type]
@@ -1198,7 +1429,7 @@ class BoltzSwapService:
                 "cooperative claim retry is only valid while the swap is claiming."
             )
 
-        lockup_hex, lockup_err = await self.get_lockup_transaction(swap.boltz_swap_id)
+        lockup_hex, lockup_err = await self.get_lockup_transaction(swap)
         if lockup_err or not lockup_hex:
             return None, lockup_err or "Lockup transaction unavailable"
         lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
@@ -1363,9 +1594,9 @@ class BoltzSwapService:
         fails there rather than being spent.
         """
         if submarine:
-            hex_, err = await self.get_submarine_lockup_transaction(swap.boltz_swap_id)
+            hex_, err = await self.get_submarine_lockup_transaction(swap)
         else:
-            hex_, err = await self.get_lockup_transaction(swap.boltz_swap_id)
+            hex_, err = await self.get_lockup_transaction(swap)
         if hex_ and not err:
             return hex_, None
         chain_hex, chain_err = await self._lockup_tx_hex_from_chain(swap)
@@ -1376,7 +1607,7 @@ class BoltzSwapService:
                 err,
             )
             return chain_hex, None
-        return None, f"lockup tx unavailable from Boltz ({err}) and from the chain ({chain_err})"
+        return None, f"lockup tx unavailable from the swap service ({err}) and from the chain ({chain_err})"
 
     async def _reverse_lockup_problem(
         self, swap: BoltzSwap, lockup_hex: Optional[str], *, require_full_amount: bool = True
@@ -1441,17 +1672,9 @@ class BoltzSwapService:
             return None, "chain backend returned a UTXO without a txid"
         return await mempool_fee_service.get_transaction_hex(str(txid))
 
-    async def broadcast_transaction(self, tx_hex: str) -> tuple[Optional[str], Optional[str]]:
-        """Broadcast a raw transaction via Boltz API."""
-        data, error = await self._request("POST", "/chain/BTC/transaction", {"hex": tx_hex})
-        if error:
-            return None, error
-        assert data is not None
-        return data.get("id"), None
-
     async def get_submarine_lockup_transaction(
         self,
-        boltz_swap_id: str,
+        swap: BoltzSwap,
     ) -> tuple[Optional[str], Optional[str]]:
         """Fetch the lockup transaction hex for a submarine swap.
 
@@ -1461,9 +1684,10 @@ class BoltzSwapService:
         from the on-chain UTXO the wallet locked at swap funding
         time.
         """
-        data, error = await self._request(
+        data, error = await self._swap_request(
+            swap,
             "GET",
-            f"/swap/submarine/{quote(boltz_swap_id, safe='')}/transaction",
+            f"/swap/submarine/{quote(swap.boltz_swap_id, safe='')}/transaction",
         )
         if error:
             return None, error
@@ -1472,7 +1696,7 @@ class BoltzSwapService:
 
     async def get_submarine_swap_info(
         self,
-        boltz_swap_id: str,
+        swap: BoltzSwap,
     ) -> tuple[Optional[dict], Optional[str]]:
         """Fetch full swap details from Boltz.
 
@@ -1485,9 +1709,10 @@ class BoltzSwapService:
         (returns 404). Same endpoint ``get_swap_status_from_boltz``
         already uses successfully.
         """
-        data, error = await self._request(
+        data, error = await self._swap_request(
+            swap,
             "GET",
-            f"/swap/{quote(boltz_swap_id, safe='')}",
+            f"/swap/{quote(swap.boltz_swap_id, safe='')}",
         )
         if error:
             return None, error
@@ -1516,7 +1741,7 @@ class BoltzSwapService:
         if not claim_pubkey:
             claim_pubkey = _extract_claim_pubkey_from_swap_tree(swap.boltz_swap_tree_json)
         if not claim_pubkey:
-            info, err = await self.get_submarine_swap_info(swap.boltz_swap_id)
+            info, err = await self.get_submarine_swap_info(swap)
             if not err and info:
                 candidate = info.get("claimPublicKey")
                 if candidate:
@@ -1649,8 +1874,8 @@ class BoltzSwapService:
                 None,
                 None,
                 (
-                    "cannot determine Boltz claim public key "
-                    "(missing on row, not returned by Boltz status endpoint, "
+                    "cannot determine the swap service's claim public key "
+                    "(missing on row, not returned by the service's status endpoint, "
                     "and could not be extracted from the persisted swap tree)"
                 ),
             )
@@ -1662,12 +1887,20 @@ class BoltzSwapService:
             if lookup_err or not lockup_tx_hex:
                 return None, None, f"cannot fetch lockup tx for {mode} refund: {lookup_err}"
 
-        if fee_rate_sat_vb is None and not own_channel:
-            fee_rate_sat_vb = await self._wallet_fee_rate()
+        if own_channel:
+            assert boltz_url is not None
+            refund_url = boltz_url
+        else:
+            endpoint = self._endpoint(swap)
+            if endpoint is None:
+                return None, None, f"no address known for swap service {swap.provider_id!r}"
+            refund_url = endpoint.base_url
+            if fee_rate_sat_vb is None:
+                fee_rate_sat_vb = await self._wallet_fee_rate()
 
         refund_input: dict[str, Any] = {
             "mode": mode,
-            "boltzUrl": boltz_url or self._boltz_url,
+            "boltzUrl": refund_url,
             "swapId": swap.boltz_swap_id,
             "refundPrivateKey": decrypt_field(swap.claim_private_key_hex),
             "refundPublicKey": swap.claim_public_key_hex,
@@ -1774,7 +2007,7 @@ class BoltzSwapService:
         """
         if _driven_elsewhere(swap):
             return swap, None
-        boltz_status, boltz_data, err = await self.get_swap_status_from_boltz(swap.boltz_swap_id)
+        boltz_status, boltz_data, err = await self.get_swap_status_from_boltz(swap)
         if err:
             logger.warning("Failed to check Boltz status for %s: %s", swap.boltz_swap_id, err)
             return swap, err
@@ -1797,7 +2030,7 @@ class BoltzSwapService:
         # Terminal failure states
         if boltz_status in ("invoice.expired", "swap.expired", "transaction.failed"):
             swap.status = SwapStatus.FAILED
-            swap.error_message = f"Boltz swap ended: {boltz_status}"
+            swap.error_message = f"The swap service ended the swap: {boltz_status}"
             swap.completed_at = _utc_now()
             logger.warning("Swap %s failed: %s", swap.boltz_swap_id, boltz_status)
 
@@ -1812,7 +2045,7 @@ class BoltzSwapService:
             # in-flight HTLC. The user's LN sats stay put; no
             # action required.
             swap.error_message = (
-                "Boltz refunded the on-chain lockup. The on-chain leg "
+                "The swap service refunded the on-chain lockup. The on-chain leg "
                 "of this swap did not complete; your Lightning HTLC "
                 "will be cancelled and your sats remain in your "
                 "channel balance. No further action required."
@@ -1945,7 +2178,7 @@ class BoltzSwapService:
 
             if lockup_addr_mismatch:
                 swap.error_message = (
-                    "Independent verification found the Boltz lockup transaction does "
+                    "Independent verification found the swap service's lockup transaction does "
                     "not pay the address committed at swap creation; the claim is "
                     "withheld pending operator review."
                 )
@@ -1953,7 +2186,7 @@ class BoltzSwapService:
                 return swap, swap.error_message
 
             if swap.status == SwapStatus.CLAIMING and not swap.claim_txid:
-                lockup_hex, lockup_err = await self.get_lockup_transaction(swap.boltz_swap_id)
+                lockup_hex, lockup_err = await self.get_lockup_transaction(swap)
                 if lockup_err:
                     logger.warning("Failed to fetch lockup tx: %s", lockup_err)
                     await db.commit()

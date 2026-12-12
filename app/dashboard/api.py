@@ -62,12 +62,13 @@ from app.services import api_key_service, utxo_service
 from app.services.alert_service import send_alert
 from app.services.api_key_service import DashboardActor
 from app.services.audit_service import log_dashboard_action, reanchor_chain, verify_chain
-from app.services.boltz_service import boltz_service
+from app.services.boltz_service import boltz_service, public_swap_error
 from app.services.channel_mix_planner import BootstrapPlan, OutboundOption, PeerMixMode, Plan
 from app.services.lnd_service import lnd_service
 from app.services.lnd_types import Outpoint
 from app.services.lnurl_service import get_lnurl_service
 from app.services.mempool_fee_service import mempool_fee_service
+from app.services.swap_providers import provider_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -2228,7 +2229,10 @@ async def rebalance_recent(
 async def cold_storage_fees() -> Any:
     data, error = await boltz_service.get_reverse_pair_info()
     if error:
-        return JSONResponse(status_code=502, content={"detail": sanitize_upstream_error(error, "Boltz")})
+        return JSONResponse(
+            status_code=502,
+            content={"detail": public_swap_error(error) or sanitize_upstream_error(error, "Swap")},
+        )
     return data
 
 
@@ -2798,9 +2802,9 @@ async def onboarding_recommend(request: Request, body: _OnboardingRecommendReque
     else:
         primary, alternative = fast, efficient
 
-    # Surface why efficient isn't available (e.g. Boltz down) when it's absent.
+    # Surface why efficient isn't available (e.g. no swap service answering) when it's absent.
     if efficient is None:
-        warnings.extend(w for w in bplan.diagnostics.warnings if "Boltz" in w)
+        warnings.extend(w for w in bplan.diagnostics.warnings if "swap service" in w.lower())
     if primary is None and fplan is not None:
         warnings.extend(fplan.diagnostics.warnings)
     return {"primary": primary, "alternative": alternative, "warnings": warnings}
@@ -2917,8 +2921,8 @@ async def cold_storage_initiate(
         outgoing_chan_id=body.outgoing_chan_id,
     )
     if error:
-        # Boltz rejected the swap (e.g. amount out of range, peer
-        # unreachable). Audit the failure so operators reviewing
+        # No swap service took the swap (amount out of range, none
+        # answering, or each one failed). Audit the failure so operators reviewing
         # the log can correlate user-reported "couldn't start a
         # swap" tickets without log-grepping the Celery worker.
         await log_dashboard_action(
@@ -2929,14 +2933,17 @@ async def cold_storage_initiate(
             amount_sats=body.amount_sats,
             details={
                 "purpose": purpose,
-                "reason": "boltz_rejected",
+                "reason": "swap_service_rejected",
                 "destination_address": body.destination_address,
             },
             success=False,
             error_message=error,
             ip_address=ip,
         )
-        return JSONResponse(status_code=400, content={"detail": sanitize_upstream_error(error, "Boltz")})
+        return JSONResponse(
+            status_code=400,
+            content={"detail": public_swap_error(error) or sanitize_upstream_error(error, "Swap")},
+        )
     assert swap is not None
 
     # Schedule the Celery background task to pay the Boltz invoice
@@ -2968,6 +2975,8 @@ async def cold_storage_initiate(
     return {
         "id": str(swap.id),
         "boltz_swap_id": swap.boltz_swap_id,
+        "provider_id": swap.provider_id,
+        "provider_name": provider_display_name(swap.provider_id),
         "status": swap.status.value,
         "invoice": swap.boltz_invoice,
         "onchain_amount_sats": swap.onchain_amount_sats,
@@ -2999,6 +3008,8 @@ async def cold_storage_swaps(
         {
             "id": str(s.id),
             "boltz_swap_id": s.boltz_swap_id,
+            "provider_id": s.provider_id,
+            "provider_name": provider_display_name(s.provider_id),
             "status": s.status.value,
             "invoice_amount_sats": s.invoice_amount_sats,
             "onchain_amount_sats": s.onchain_amount_sats,
@@ -3090,6 +3101,8 @@ async def cold_storage_swap_detail(
     resp: dict[str, Any] = {
         "id": str(swap.id),
         "boltz_swap_id": swap.boltz_swap_id,
+        "provider_id": swap.provider_id,
+        "provider_name": provider_display_name(swap.provider_id),
         "status": swap.status.value,
         "boltz_status": swap.boltz_status,
         "invoice_amount_sats": swap.invoice_amount_sats,
@@ -3191,7 +3204,7 @@ async def cold_storage_cancel(
     )
     if not ok:
         return JSONResponse(
-            status_code=400, content={"detail": sanitize_upstream_error(error or "Cancel failed", "Boltz")}
+            status_code=400, content={"detail": sanitize_upstream_error(error or "Cancel failed", "Swap")}
         )
     return {"status": "cancelled"}
 
@@ -3237,7 +3250,7 @@ async def cold_storage_cooperative_claim(
     if error:
         return JSONResponse(
             status_code=502,
-            content={"detail": sanitize_upstream_error(error, "Boltz")},
+            content={"detail": sanitize_upstream_error(error, "Swap")},
         )
     return {"status": "claimed", "claim_txid": txid}
 
@@ -3294,7 +3307,7 @@ async def cold_storage_unilateral_claim(
         is_safety = "timeout has not passed" in error or "only valid" in error or "no recorded timeout" in error
         return JSONResponse(
             status_code=400 if is_safety else 502,
-            content={"detail": sanitize_upstream_error(error, "Boltz")},
+            content={"detail": sanitize_upstream_error(error, "Swap")},
         )
     return {"status": "claimed", "claim_txid": txid}
 
@@ -4925,38 +4938,28 @@ async def dash_anonymize_quote(
     # For on-chain sources, pre-compute the operator selection
     # via the async selector. The result (or sentinel) is interpreted
     # below and mapped to either an HTTP 409 / 503 or a successful
-    # build_quote call.
-    #
-    # URL-pin bypass: when either ``BOLTZ_SUBMARINE_ONION_URL`` or
-    # ``BOLTZ_REVERSE_ONION_URL`` is set, the chain selector is
-    # suppressed and the legacy single-operator flow takes over per
-    # plan. The pinned URLs are read by the swap egress code
-    # directly via ``resolve_*_leg_url`` at session execute time;
-    # no selector / probe runs at quote time.
+    # build_quote call. Only operators enabled for new swaps take part;
+    # with none, the builder refuses the quote.
+    from app.services.anonymize.operators import load_registry_state
+    from app.services.anonymize.policy import quantize_to_bin
+
+    registry_state = load_registry_state()
     selection_obj = None
-    url_pins_active = bool(
-        getattr(settings, "boltz_submarine_onion_url", "") or getattr(settings, "boltz_reverse_onion_url", "")
-    )
-    if source_kind in {"onchain-self", "ext-onchain"} and not url_pins_active:
+    if source_kind in {"onchain-self", "ext-onchain"}:
         from app.services.anonymize.operator_selection import (
             ReverseProbeFailed,
             SubmarineChainExhausted,
             emit_reverse_probe_failed_audit,
             select_operators_for_onchain_session,
         )
-        from app.services.anonymize.operators import (
-            load_signed_operator_registry,
-        )
 
-        try:
-            registry = load_signed_operator_registry()
-        except Exception:  # noqa: BLE001
-            registry = []
+        registry = registry_state.enabled()
+        bin_for_selection = quantize_to_bin(int(requested_amount_sat), settings.anonymize_amount_bins_list)
         if registry:
             try:
                 selection_obj = await select_operators_for_onchain_session(
                     registry=registry,
-                    bin_amount_sat=int(requested_amount_sat),
+                    bin_amount_sat=int(bin_for_selection),
                     allow_single_operator_fallback=allow_single_operator_fallback,
                     db=db,
                 )
@@ -5009,7 +5012,9 @@ async def dash_anonymize_quote(
         result = build_quote(
             qreq,
             keyset=keyset,
-            operator_registry_size=int(health.get("operator_registry_size", 0)),
+            # Operators enabled for new swaps (Q6), read live.
+            operator_registry_size=len(registry_state.enabled()),
+            registry_verified=registry_state.verified,
             egress_endpoints_onion_only=bool(health.get("egress_endpoints_onion_only", True)),
             tor_process_shared_with_lnd=False,  # gate refuses otherwise
             # A trusted local backend is not "public" — no third-party observer,
@@ -6600,21 +6605,26 @@ async def dash_anonymize_policy(request: Request) -> Any:
     if not settings.anonymize_enabled:
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     from app.services.anonymize.disclosures import disclosures_for_source_kind
+    from app.services.anonymize.operator_selection import bin_is_offered
     from app.services.anonymize.operators import (
-        has_distinct_legs_configured,
-        load_signed_operator_registry,
+        distinct_operators_available,
+        load_registry_state,
     )
 
-    # Does this deployment have two distinct Boltz operator
-    # URLs configured? When False, on-chain sessions are admitted but
-    # the scorer caps them at ``moderate``; the SPA surfaces an
+    # Can on-chain sessions put their two legs at different operators
+    # (enabled for new swaps)? When False, on-chain sessions are admitted
+    # but the scorer caps them at ``moderate``; the SPA surfaces an
     # advisory banner (with a Learn more link) so users understand
     # they are trusting a single operator's correlation policy.
-    distinct_operators = has_distinct_legs_configured()
-    try:
-        operator_registry_size = len(load_signed_operator_registry())
-    except Exception:  # noqa: BLE001 — registry-load failure non-fatal here
-        operator_registry_size = 0
+    registry_state = load_registry_state()
+    distinct_operators = distinct_operators_available(registry_state)
+    enabled_operators = registry_state.enabled()
+    operator_registry_size = len(enabled_operators)
+    # A bin is offered only if some assignment of enabled operators fits
+    # it under their live limits (both legs' invoices are the bin amount).
+    all_bins = settings.anonymize_amount_bins_list
+    amount_bins = [b for b in all_bins if bin_is_offered(enabled_operators, b, onchain=False)]
+    onchain_amount_bins = [b for b in all_bins if bin_is_offered(enabled_operators, b, onchain=True)]
 
     # Clock-skew probe status. The wizard reads this on open
     # and polls it during ``warming_up`` to render the calibrating
@@ -6651,7 +6661,10 @@ async def dash_anonymize_policy(request: Request) -> Any:
     return {
         "min_sat": settings.anonymize_min_sat,
         "max_sat": settings.anonymize_max_sat,
-        "amount_bins_sat": settings.anonymize_amount_bins_list,
+        "amount_bins_sat": amount_bins,
+        # The subset on-chain sources can use (a submarine and a reverse
+        # operator must both fit).
+        "onchain_amount_bins_sat": onchain_amount_bins,
         # Surfaced so the SPA can render network-specific address
         # hints + run pre-flight client-side validation against the
         # same network the server's ``parse_and_validate_destination``

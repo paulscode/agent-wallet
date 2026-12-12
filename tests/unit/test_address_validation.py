@@ -113,13 +113,15 @@ class TestEdgeCases:
         with pytest.raises(ValidationError):
             _make_request("")
 
-    def test_amount_below_minimum(self):
+    def test_amount_must_be_positive(self):
+        # The swap limits come from the swap services at creation time;
+        # the request model only refuses a non-positive amount.
         with pytest.raises(ValidationError):
-            _make_request(VALID_MAINNET[0], amount=1_000)
+            _make_request(VALID_MAINNET[0], amount=0)
 
-    def test_amount_above_maximum(self):
-        with pytest.raises(ValidationError):
-            _make_request(VALID_MAINNET[0], amount=100_000_000)
+    def test_amount_above_old_boltz_maximum_is_not_refused_by_the_model(self):
+        req = _make_request(VALID_MAINNET[0], amount=100_000_000)
+        assert req.amount_sats == 100_000_000
 
     def test_unknown_network_accepts_any(self):
         """Unknown network should accept any plausible address."""

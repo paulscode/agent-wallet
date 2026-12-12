@@ -262,7 +262,7 @@ def test_recovery_panel_offers_the_fallback_claim_when_boltz_went_silent():
 
     swap = _row(status=SwapStatus.FAILED, error_message="Max retries exceeded")
     hint = classify_recovery_state(swap)
-    assert hint.headline == "Boltz stopped answering"
+    assert hint.headline == "The swap service stopped answering"
     assert ACTION_UNILATERAL_CLAIM in hint.actions
 
 
@@ -300,7 +300,9 @@ async def test_wallet_claim_uses_a_current_fee_rate():
         await svc.cooperative_claim(swap, "0200lock")
     assert captured["feeRate"] == 12.0
     assert captured["broadcast"] is True
-    assert captured["boltzUrl"] == svc._boltz_url
+    from app.services.swap_providers import endpoint_for_swap
+
+    assert captured["boltzUrl"] == endpoint_for_swap(swap).base_url
 
 
 @pytest.mark.asyncio

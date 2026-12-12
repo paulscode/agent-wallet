@@ -544,8 +544,8 @@ async def _mark_swap_failed(swap_id: str, error_message: str, *, keep_if_paid: b
             )
         ):
             swap.error_message = (
-                "Boltz has not answered for a long time. If its lockup is on chain, "
-                "the fallback claim can take it without Boltz."
+                "The swap service has not answered for a long time. If its lockup is on chain, "
+                "the fallback claim can take it without the service."
             )
             await db.commit()
             return
