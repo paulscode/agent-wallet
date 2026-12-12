@@ -290,11 +290,8 @@ test before declaring it fixed:
    The session should reach `COMPLETED` within ~10 minutes
    without operator intervention.
 
-2. Braiins Deposit happy-path. Dashboard → New Deposit → small
-   amount → confirm the deposit reaches `COMPLETED`.
-
-3. Dashboard Tor Health modal: all breakers closed, watchdog
+2. Dashboard Tor Health modal: all breakers closed, watchdog
    alive, event stream connected, no per-listener row red.
 
-If all three are clean, the wallet's Tor stack is healthy. If
+If both are clean, the wallet's Tor stack is healthy. If
 not, restart at the playbook step that matches the symptom.

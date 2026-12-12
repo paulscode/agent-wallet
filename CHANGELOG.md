@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **Braiins Hashpower deposits are gone.** Finish or cancel any deposit
+  before you update. The Braiins Deposit tab, its deposit dialog, the
+  "Depositing to Braiins Hashpower?" hint in the on-chain send dialog, the
+  `BRAIINS_DEPOSIT_*` settings and `scripts/diagnose_braiins_submarine.py`
+  and `scripts/recover_braiins_submarine.py` are removed. An existing
+  `.env` that still lists the settings keeps working; they are ignored.
+  The database upgrade drops the deposit sessions table and writes any
+  unfinished deposit to the log once. The swaps behind deposits stay, so a
+  deposit that was still open when you update ends like this:
+  - Paid from another Lightning wallet: the wallet claims the swap to one
+    of its own addresses as before, but the funds stay in this wallet
+    instead of going on to Braiins.
+  - Funded on chain (a submarine swap): if its funds are still in the swap
+    lockup, the dashboard shows a banner with a refund to this wallet (see
+    Added).
+  - Any other step: the funds are already in this wallet (a UTXO or a
+    channel), or were never sent.
 - **The Liquid option in Anonymize is gone.** "Route through Liquid" never
   actually routed through Liquid: no session ever entered the Liquid step,
   so sessions that chose it ran as ordinary sessions, and the wallet never
@@ -23,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Liquid step to failed (none are expected) and drops the Liquid
   columns and table; `scripts/check_liquid_sessions.py` lists what it would
   touch, so you can check before upgrading.
+
+### Added
+
+- **Funds in a swap lockup.** At startup and every 10 minutes the wallet
+  checks, through its own chain backend, whether a submarine swap's lockup
+  address still holds funds. Each one gets a dashboard banner ("N sats are
+  in a swap lockup, refundable from block N") with **Refund to wallet**,
+  which refunds to a new wallet address: right away if the swap provider
+  co-signs, otherwise once that block is reached. A lockup that is spent
+  drops out by itself. `scripts/recover_submarine_swap.py list` and
+  `refund <swap-id>` do the same from the command line.
 
 ### Changed
 

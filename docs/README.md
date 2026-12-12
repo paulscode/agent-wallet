@@ -14,7 +14,6 @@ for an overview, and see the [DISCLAIMER](../DISCLAIMER.md) before use.
 | [bolt12.md](bolt12.md) | BOLT 12 protocol notes, the Rust onion-message gateway, optional mTLS, and threat model |
 | [boltz.md](boltz.md) | Boltz Exchange swap integration used for cold-storage sweeps and Anonymize hops |
 | [boltz_recovery.md](boltz_recovery.md) | Recovering stuck or pending Boltz swaps |
-| [braiins_deposit.md](braiins_deposit.md) | Guided round-amount deposit flow for Braiins Hashpower and similar services |
 | [electrs.md](electrs.md) | Opting in to a self-hosted electrs chain backend in place of the Mempool Explorer HTTP backend |
 | [lnurl.md](lnurl.md) | LNURL-pay and Lightning Address send flow (dashboard-only) |
 | [operator_tor_runbook.md](operator_tor_runbook.md) | Operating the bundled Tor SOCKS5 proxy: monitoring, data-directory growth, and troubleshooting |

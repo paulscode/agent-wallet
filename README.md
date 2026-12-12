@@ -101,16 +101,6 @@ open-source software.
   picks. See [docs/anonymize.md](docs/anonymize.md) and
   [docs/anonymize_operator_diversity.md](docs/anonymize_operator_diversity.md)
   for the operator runbook, score-tier definitions, and registry vetting checklist.
-- **Braiins Deposit** — guided round-amount deposit flow for Braiins
-  Hashpower (and any service with a similar anti-fraud heuristic).
-  Converts a slice of your balance to a fresh Taproot UTXO via a
-  Boltz reverse swap, then sends a clean single-input round-amount
-  transaction (50k / 100k / 250k / 500k / 1M / 2M / 3M / 4M / 5M sats)
-  to the destination — bypassing manual review. Deposit from any
-  wallet — Lightning or on-chain, internal or external — by paying a
-  one-time invoice or sending to a fresh address; no upfront transfer
-  into this wallet required.
-  See [docs/braiins_deposit.md](docs/braiins_deposit.md)
 - **Sign / verify message** — prove control of an on-chain address
   (BIP-322 simple / BIP-137 legacy) or the LN node identity (zbase32)
 - **Mempool explorer** — fee estimation, transaction tracking, address

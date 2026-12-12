@@ -1,7 +1,7 @@
 # Boltz swap recovery
 
 The wallet uses Boltz swaps to move sats between Lightning and
-on-chain Bitcoin (Cold Storage, Braiins Deposit, Anonymize). Most
+on-chain Bitcoin (Cold Storage, Anonymize). Most
 swaps complete in a few minutes without any operator interaction. This page describes what happens when one
 doesn't, and how to get unstuck.
 
@@ -21,9 +21,8 @@ doesn't, and how to get unstuck.
 ## 1. The recovery banner
 
 When the dashboard detects that a swap has stalled, it surfaces a
-coloured banner under the swap row (Cold Storage tab, Anonymize
-tab, or Braiins Deposit reconciliation tab depending on where the
-swap lives). The banner has four parts:
+coloured banner under the swap row (Cold Storage tab or Anonymize
+tab, depending on where the swap lives). The banner has four parts:
 
 | Part            | What it means                                                                    |
 |-----------------|----------------------------------------------------------------------------------|
@@ -213,7 +212,45 @@ status history to determine the right manual intervention.
 
 ---
 
-## 6. Related reading
+## 6. Funds in a swap lockup
+
+The pool deposit feature, removed in 0.5.0, made submarine swaps: the
+wallet locked on-chain funds at the swap provider's lockup address. If one
+of those was still open when you updated, its funds can still be sitting in
+the lockup. The swap's row in the database keeps everything a refund needs.
+
+At startup and every 10 minutes the wallet asks its own chain backend
+whether each of these lockup addresses still has an unspent output. For
+each one that does, the dashboard shows a yellow banner above the balance
+cards: "N sats are in a swap lockup, refundable from block N". A lockup
+that is spent (the provider claimed it, or it was refunded) drops out by
+itself.
+
+**Refund to wallet** sends the funds to a new address in this wallet:
+
+- If the swap provider answers and co-signs, the refund goes out right
+  away (the cooperative refund).
+- If it does not, the wallet can refund on its own once the chain reaches
+  the block shown on the banner (the script-path refund). Before that
+  block the button tells you which block to wait for.
+
+The refund transaction is sent through the provider and through your LND,
+the swap is marked refunded, and the funds show in your on-chain balance
+once the transaction confirms.
+
+The same from the command line, inside the api container:
+
+```bash
+python scripts/recover_submarine_swap.py list
+python scripts/recover_submarine_swap.py refund <swap-id>
+```
+
+`list` changes nothing; it exits 1 when a lockup holds funds and 2 when
+the chain backend could not be asked about every swap.
+
+---
+
+## 7. Related reading
 
 - [Encryption-key backup](./secret_key_backup.md): `SECRET_KEY`
   handling.

@@ -408,8 +408,8 @@ the clock-skew probe to re-measure.
 on-chain funds to Lightning it uses a submarine swap, which requires
 the node to **receive** the bin amount over Lightning from the swap
 provider (inbound routing into us). Immediately before broadcasting
-the on-chain lockup, the wallet re-checked inbound capacity (mirroring
-the Braiins on-chain deposit gate) and found it can no longer cover the
+the on-chain lockup, the wallet re-checked inbound capacity and found
+it can no longer cover the
 amount — inbound that was sufficient at session creation has since
 dropped (most often on `ext-onchain`, which dwells waiting for the
 deposit). It aborted **before** the lockup.
