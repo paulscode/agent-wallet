@@ -176,15 +176,29 @@ async def test_lockup_prefers_boltz_and_reports_both_failures():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("pay_status", "expected"),
-    [("SUCCEEDED", True), ("IN_FLIGHT", True), ("FAILED", False), ("UNKNOWN", False)],
+    [("SUCCEEDED", True), ("IN_FLIGHT", True), ("FAILED", False), ("UNKNOWN", False), ("NOT_INITIATED", False)],
 )
 async def test_failed_while_paid_requires_our_payment(pay_status, expected):
     svc = BoltzSwapService()
     swap = _row(status=SwapStatus.FAILED, error_message="Max retries exceeded", lnd_payment_hash="cd" * 32)
     lnd = MagicMock()
-    lnd.lookup_payment = AsyncMock(return_value=({"status": pay_status}, None))
+    lnd.track_payment = AsyncMock(return_value=({"status": pay_status}, None))
     with patch("app.services.lnd_service.lnd_service", lnd):
         assert await svc._failed_while_paid(swap) is expected
+
+
+@pytest.mark.asyncio
+async def test_failed_while_paid_looks_the_payment_up_by_hash():
+    """By hash, not in LND's last 100 payments: an older held payment counts."""
+    svc = BoltzSwapService()
+    swap = _row(status=SwapStatus.FAILED, error_message="Max retries exceeded", lnd_payment_hash="cd" * 32)
+    lnd = MagicMock()
+    lnd.track_payment = AsyncMock(return_value=({"status": "IN_FLIGHT"}, None))
+    lnd.lookup_payment = AsyncMock(return_value=({"status": "UNKNOWN"}, None))
+    with patch("app.services.lnd_service.lnd_service", lnd):
+        assert await svc._failed_while_paid(swap) is True
+    lnd.track_payment.assert_awaited_once_with("cd" * 32)
+    lnd.lookup_payment.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -195,7 +209,7 @@ async def test_the_payment_decides_not_the_recorded_reason(pay_status, expected)
     svc = BoltzSwapService()
     swap = _row(status=SwapStatus.FAILED, error_message="claim script timed out (120s)", lnd_payment_hash="cd" * 32)
     lnd = MagicMock()
-    lnd.lookup_payment = AsyncMock(return_value=({"status": pay_status}, None))
+    lnd.track_payment = AsyncMock(return_value=({"status": pay_status}, None))
     with patch("app.services.lnd_service.lnd_service", lnd):
         assert await svc._failed_while_paid(swap) is expected
 
@@ -211,7 +225,7 @@ async def test_a_failed_fallback_claim_can_be_retried(db_session):
     db_session.add(swap)
     await db_session.commit()
     lnd = MagicMock()
-    lnd.lookup_payment = AsyncMock(return_value=({"status": "SUCCEEDED"}, None))
+    lnd.track_payment = AsyncMock(return_value=({"status": "SUCCEEDED"}, None))
     claim = AsyncMock(side_effect=[(None, "claim script timed out (120s)"), ("ab" * 32, None)])
     with (
         patch("app.services.lnd_service.lnd_service", lnd),

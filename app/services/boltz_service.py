@@ -1809,7 +1809,9 @@ class BoltzSwapService:
             return False
         from app.services.lnd_service import lnd_service
 
-        lookup, err = await lnd_service.lookup_payment(payment_hash)
+        # By hash (TrackPaymentV2): LND's recent-payments list holds only the
+        # last 100, and an older held payment must still count.
+        lookup, err = await lnd_service.track_payment(payment_hash)
         if err is not None or not lookup:
             return False
         return str(lookup.get("status") or "").upper() in ("IN_FLIGHT", "SUCCEEDED")

@@ -143,17 +143,40 @@ celery_app.conf.update(
 )
 
 
-def _provider_takes_new_swaps(provider_id: Optional[str]) -> bool:
-    """Whether ``provider_id`` is enabled for new reverse swaps now (the
-    signed registry or ``SWAP_PROVIDERS_OVERRIDE``). An unpaid swap at any
-    other provider is not paid."""
+_registry_skip_logged = False
+
+
+def _provider_takes_new_swaps(provider_id: Optional[str]) -> Optional[bool]:
+    """Whether ``provider_id`` is enabled for new reverse swaps now.
+
+    ``True``/``False`` only when a verified registry (the signed
+    ``operators.json`` or ``SWAP_PROVIDERS_OVERRIDE``) says so. ``None`` when
+    that cannot be known: the registry did not verify or could not be read,
+    or the lookup raised. An unpaid swap is then neither paid nor cancelled;
+    the next pass asks again.
+    """
+    global _registry_skip_logged
+    from app.services.anonymize.operators import load_registry_state
     from app.services.swap_providers import providers_for_new_swaps
 
     try:
-        enabled = providers_for_new_swaps("reverse")
+        state = load_registry_state()
+        if not state.verified:
+            if not _registry_skip_logged:
+                logger.warning(
+                    "Swap provider registry is not verified (%s); unpaid swaps are left as they are "
+                    "until it is (fix the registry or set SWAP_PROVIDERS_OVERRIDE)",
+                    state.source,
+                )
+                _registry_skip_logged = True
+            return None
+        enabled = providers_for_new_swaps("reverse", state)
     except Exception:  # noqa: BLE001
-        logger.exception("Swap provider registry lookup failed; not paying unpaid swaps")
-        return False
+        if not _registry_skip_logged:
+            logger.exception("Swap provider registry lookup failed; unpaid swaps are left as they are")
+            _registry_skip_logged = True
+        return None
+    _registry_skip_logged = False
     return any(entry.operator_id == provider_id for entry in enabled)
 
 
@@ -228,12 +251,16 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                     payment_hash_from_bolt11(swap.boltz_invoice) if swap.boltz_invoice else None
                 )
                 if reentry_hash:
-                    lookup, lookup_err = await lnd.lookup_payment(reentry_hash)
+                    # By hash (TrackPaymentV2), not LND's recent-payments list:
+                    # an older in-flight payment missing from that list must
+                    # not read as unpaid (re-paid, or cancelled below).
+                    lookup, lookup_err = await lnd.track_payment(reentry_hash)
                     if lookup_err is None and lookup is not None:
                         pay_state = str(lookup.get("status") or "UNKNOWN").upper()
-                        if pay_state in ("FAILED", "UNKNOWN"):
-                            # No in-flight or succeeded HTLC exists — safe to
-                            # (re)send without risk of a duplicate payment.
+                        if pay_state in ("FAILED", "NOT_INITIATED"):
+                            # LND says the payment failed or was never made:
+                            # no in-flight or succeeded HTLC exists, so it is
+                            # safe to (re)send without a duplicate payment.
                             logger.warning(
                                 "Swap %s stuck in PAYING_INVOICE with no live "
                                 "LND payment (lookup=%s); re-attempting the "
@@ -263,11 +290,19 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                                 }
                             )
                             await db.commit()
-                        # IN_FLIGHT → a payment is live; leave as-is and let
-                        # advance_swap reconcile against the Boltz side.
-                    # lookup_err → LND flaky; stay conservative (don't re-pay).
+                        # IN_FLIGHT / INITIATED → a payment is live; UNKNOWN →
+                        # LND cannot say. Leave as-is and let advance_swap
+                        # reconcile against the Boltz side.
+                    # lookup_err → LND flaky or slow; stay conservative
+                    # (neither re-pay nor cancel; the next pass asks again).
 
-            if should_pay and not _provider_takes_new_swaps(swap.provider_id):
+            takes_new_swaps = _provider_takes_new_swaps(swap.provider_id) if should_pay else True
+            if should_pay and takes_new_swaps is None:
+                # The registry cannot be trusted right now: neither pay nor
+                # cancel. The task retries, and the next pass asks again.
+                return {"status": swap.status.value, "detail": "provider_registry_unverified"}
+
+            if should_pay and takes_new_swaps is False:
                 # Nothing is paid yet (CREATED, or PAYING_INVOICE with no
                 # live payment in LND). A swap made with a provider that is
                 # no longer enabled for new swaps (for example a 0.4.x Boltz

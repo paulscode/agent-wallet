@@ -1209,6 +1209,111 @@ class _FakeStreamClient:
         return _FakeStreamCtx(self._resp)
 
 
+class _RecordingStreamClient(_FakeStreamClient):
+    def __init__(self, resp):
+        super().__init__(resp)
+        self.calls = []
+
+    def stream(self, method, path, **kw):
+        self.calls.append((method, path, kw))
+        return _FakeStreamCtx(self._resp)
+
+
+class _ErrBodyStreamResponse(_FakeStreamResponse):
+    def __init__(self, status_code, body):
+        super().__init__(status_code, [])
+        self._body = body
+
+    async def aread(self):
+        return self._body
+
+
+class TestTrackPayment:
+    """track_payment looks one payment up by hash (TrackPaymentV2), so a
+    payment older than LND's last 100 is still found."""
+
+    HASH = "ab" * 32
+
+    async def _track(self, resp):
+        svc = LNDService()
+        client = _RecordingStreamClient(resp)
+        with patch.object(svc, "_get_client", new_callable=AsyncMock, return_value=client):
+            result = await svc.track_payment(self.HASH, timeout_seconds=2)
+        return result, client
+
+    @pytest.mark.asyncio
+    async def test_first_update_gives_the_state(self):
+        import base64 as b64
+
+        resp = _FakeStreamResponse(
+            200, ['{"result": {"status": "IN_FLIGHT", "value_sat": "1000", "fee_sat": "0", "payment_preimage": ""}}']
+        )
+        (data, err), client = await self._track(resp)
+        assert err is None
+        assert data["status"] == "IN_FLIGHT"
+        assert data["value_sat"] == 1000
+        method, path, _kw = client.calls[0]
+        assert method == "GET"
+        assert path == "/v2/router/track/" + b64.urlsafe_b64encode(bytes.fromhex(self.HASH)).decode()
+
+    @pytest.mark.asyncio
+    async def test_not_initiated_in_stream(self):
+        resp = _FakeStreamResponse(200, ['{"error": {"code": 5, "message": "payment isn\'t initiated"}}'])
+        (data, err), _ = await self._track(resp)
+        assert err is None
+        assert data["status"] == "NOT_INITIATED"
+
+    @pytest.mark.asyncio
+    async def test_not_initiated_as_http_error(self):
+        resp = _ErrBodyStreamResponse(404, b'{"code": 5, "message": "payment isn\'t initiated"}')
+        (data, err), _ = await self._track(resp)
+        assert err is None
+        assert data["status"] == "NOT_INITIATED"
+
+    @pytest.mark.asyncio
+    async def test_bare_404_is_an_error_not_unpaid(self):
+        resp = _ErrBodyStreamResponse(404, b"Not Found")
+        (data, err), _ = await self._track(resp)
+        assert data is None and "404" in err
+
+    @pytest.mark.asyncio
+    async def test_other_stream_error_is_an_error(self):
+        resp = _FakeStreamResponse(200, ['{"error": {"code": 14, "message": "unavailable"}}'])
+        (data, err), _ = await self._track(resp)
+        assert data is None and "unavailable" in err
+
+    @pytest.mark.asyncio
+    async def test_no_update_is_an_error(self):
+        (data, err), _ = await self._track(_FakeStreamResponse(200, []))
+        assert data is None and err
+
+    @pytest.mark.asyncio
+    async def test_slow_lnd_times_out_as_an_error(self):
+        import asyncio as aio
+
+        class _Slow(_FakeStreamResponse):
+            async def aiter_lines(self):
+                await aio.sleep(5)
+                yield '{"result": {"status": "FAILED"}}'
+
+        svc = LNDService()
+        with patch.object(svc, "_get_client", new_callable=AsyncMock, return_value=_FakeStreamClient(_Slow(200, []))):
+            data, err = await svc.track_payment(self.HASH, timeout_seconds=0.1)
+        assert data is None and "No answer" in err
+
+    @pytest.mark.asyncio
+    async def test_connection_error_is_an_error(self):
+        svc = LNDService()
+        with patch.object(svc, "_get_client", new_callable=AsyncMock, side_effect=httpx.ConnectError("refused")):
+            data, err = await svc.track_payment(self.HASH)
+        assert data is None and "refused" in err
+
+    @pytest.mark.asyncio
+    async def test_bad_hash(self):
+        data, err = await LNDService().track_payment("zz")
+        assert data is None and err
+
+
 class TestCloseChannelStreaming:
     """close_channel consumes LND's streaming CloseChannel endpoint and
     returns as soon as the close is initiated (close_pending/chan_close),

@@ -1702,6 +1702,97 @@ class LNDService:
             return not_found, None
         return None, "Failed to query payments from LND"
 
+    async def track_payment(
+        self, payment_hash_hex: str, *, timeout_seconds: float = 15.0
+    ) -> tuple[Optional[PaymentLookup], Optional[str]]:
+        """Look up one outgoing payment by its hash, however old it is.
+
+        Wraps ``GET /v2/router/track/{payment_hash}`` (routerrpc
+        ``TrackPaymentV2``) and reads only the first streamed update, which
+        carries the payment's current state. Unlike :meth:`lookup_payment`
+        (LND's last 100 payments), this finds any payment LND knows of.
+
+        ``status`` is LND's (``IN_FLIGHT``, ``SUCCEEDED``, ``FAILED``,
+        ``INITIATED``), or ``NOT_INITIATED`` when LND reports that no payment
+        was ever made for this hash. Anything else (timeout, connection
+        error, an unexpected answer) is returned as an error: the caller
+        cannot tell whether a payment exists and must not act as if none did.
+        """
+        try:
+            hash_bytes = bytes.fromhex(payment_hash_hex)
+        except ValueError:
+            return None, "payment hash must be hex"
+        if len(hash_bytes) != 32:
+            return None, "payment hash must be 32 bytes"
+        # A bytes path parameter is base64 in LND's REST gateway; the
+        # URL-safe alphabet keeps '/' out of the path.
+        path = f"/v2/router/track/{base64.urlsafe_b64encode(hash_bytes).decode('ascii')}"
+
+        def _not_initiated(message: str) -> bool:
+            low = message.lower()
+            # LND's ErrPaymentNotInitiated ("payment isn't initiated",
+            # gRPC NotFound). A bare 404 is not enough: it could be a
+            # proxy or a gateway without the route.
+            return "isn't initiated" in low or "not initiated" in low
+
+        not_initiated: PaymentLookup = {
+            "status": "NOT_INITIATED",
+            "payment_hash": payment_hash_hex,
+            "fee_sat": 0,
+            "payment_preimage": "",
+            "value_sat": 0,
+        }
+
+        async def _first_update() -> tuple[Optional[PaymentLookup], Optional[str]]:
+            client = await self._get_client()
+            async with client.stream(
+                "GET",
+                path,
+                params={"no_inflight_updates": "false"},
+                timeout=httpx.Timeout(float(timeout_seconds) + 5.0, connect=20.0),
+            ) as response:
+                if response.status_code >= 400:
+                    text = (await response.aread()).decode("utf-8", errors="replace")[:500]
+                    if _not_initiated(text):
+                        return not_initiated, None
+                    return None, f"LND error ({response.status_code}): {text}"
+                async for line in response.aiter_lines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        payload: dict[str, Any] = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if payload.get("error"):
+                        err = payload["error"]
+                        message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                        if _not_initiated(message):
+                            return not_initiated, None
+                        return None, f"LND error: {message}"
+                    result = payload.get("result") or payload
+                    status = str(result.get("status") or "").upper()
+                    if not status:
+                        continue
+                    return {
+                        "status": status,
+                        "payment_hash": payment_hash_hex,
+                        "fee_sat": int(result.get("fee_sat") or 0),
+                        "payment_preimage": str(result.get("payment_preimage") or ""),
+                        "value_sat": int(result.get("value_sat") or 0),
+                    }, None
+            return None, "LND sent no payment update"
+
+        try:
+            return await asyncio.wait_for(_first_update(), timeout=float(timeout_seconds))
+        except asyncio.TimeoutError:
+            return None, f"No answer from LND within {timeout_seconds:g}s"
+        except Exception as e:  # noqa: BLE001
+            err_str = f"{type(e).__name__}: {e}"
+            if _classify_tor_failure(err_str):
+                _record_tor_failure_for_lnd_path(err_str)
+            return None, f"Request failed: {e}"
+
     async def cancel_invoice(self, r_hash_hex: str) -> tuple[bool, Optional[str]]:
         """Cancel an unsettled invoice via ``invoicesrpc`` ``CancelInvoice``.
 

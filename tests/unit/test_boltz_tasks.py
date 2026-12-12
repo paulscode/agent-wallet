@@ -232,7 +232,7 @@ class TestRunProcessSwap:
         mock_db = self._make_mock_db(swap=swap)
         mock_lnd = MagicMock()
         # No live payment for this invoice → safe to (re)send.
-        mock_lnd.lookup_payment = AsyncMock(return_value=({"status": "UNKNOWN", "payment_hash": "phX"}, None))
+        mock_lnd.track_payment = AsyncMock(return_value=({"status": "NOT_INITIATED", "payment_hash": "phX"}, None))
         mock_lnd.send_payment_v2 = AsyncMock(return_value=({"payment_hash": "phX"}, None))
         mock_boltz = MagicMock()
         mock_boltz.advance_swap = AsyncMock(return_value=(swap, None))
@@ -244,7 +244,7 @@ class TestRunProcessSwap:
         ):
             await _run_process_swap(str(uuid4()))
 
-        mock_lnd.lookup_payment.assert_called_once_with("phX")
+        mock_lnd.track_payment.assert_called_once_with("phX")
         mock_lnd.send_payment_v2.assert_called_once()
         assert swap.status == SwapStatus.INVOICE_PAID
 
@@ -265,7 +265,7 @@ class TestRunProcessSwap:
 
         mock_db = self._make_mock_db(swap=swap)
         mock_lnd = MagicMock()
-        mock_lnd.lookup_payment = AsyncMock(return_value=({"status": "IN_FLIGHT", "payment_hash": "phX"}, None))
+        mock_lnd.track_payment = AsyncMock(return_value=({"status": "IN_FLIGHT", "payment_hash": "phX"}, None))
         mock_lnd.send_payment_v2 = AsyncMock(return_value=({"payment_hash": "phX"}, None))
         mock_boltz = MagicMock()
         mock_boltz.advance_swap = AsyncMock(return_value=(swap, None))
@@ -1136,7 +1136,7 @@ class TestUnpaidSwapAtDisabledProvider:
         swap.error_message = None
         return swap
 
-    async def _run(self, swap, lookup_status="UNKNOWN"):
+    async def _run(self, swap, lookup_status="NOT_INITIATED", lookup_err=None):
         from app.tasks.boltz_tasks import _run_process_swap
 
         mock_db = AsyncMock()
@@ -1144,7 +1144,8 @@ class TestUnpaidSwapAtDisabledProvider:
         mock_result.scalar_one_or_none.return_value = swap
         mock_db.execute = AsyncMock(return_value=mock_result)
         mock_lnd = MagicMock()
-        mock_lnd.lookup_payment = AsyncMock(return_value=({"status": lookup_status}, None))
+        lookup = None if lookup_err else {"status": lookup_status}
+        mock_lnd.track_payment = AsyncMock(return_value=(lookup, lookup_err))
         mock_lnd.send_payment_v2 = AsyncMock(return_value=({"payment_hash": "phX"}, None))
         mock_boltz = MagicMock()
         mock_boltz.advance_swap = AsyncMock(return_value=(swap, None))
@@ -1202,3 +1203,54 @@ class TestUnpaidSwapAtDisabledProvider:
         lnd.send_payment_v2.assert_not_called()
         assert swap.status == SwapStatus.PAYING_INVOICE
         boltz.advance_swap.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    async def test_never_initiated_paying_invoice_at_disabled_provider_is_cancelled(self, providers):
+        swap = self._swap("boltz-canonical", SwapStatus.PAYING_INVOICE)
+        _result, lnd, _boltz = await self._run(swap, lookup_status="NOT_INITIATED")
+        lnd.track_payment.assert_awaited_once_with("phX")
+        lnd.send_payment_v2.assert_not_called()
+        assert swap.status == SwapStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    @pytest.mark.parametrize(
+        ("lookup_status", "lookup_err"),
+        [("UNKNOWN", None), ("INITIATED", None), (None, "No answer from LND within 15s"), (None, "LND error (500)")],
+    )
+    async def test_paying_invoice_lnd_cannot_rule_out_payment_is_left_alone(self, providers, lookup_status, lookup_err):
+        """An older in-flight payment (beyond LND's last 100) or a failed
+        lookup must not read as unpaid: no cancel, no re-pay."""
+        swap = self._swap("boltz-canonical", SwapStatus.PAYING_INVOICE)
+        _result, lnd, _boltz = await self._run(swap, lookup_status=lookup_status, lookup_err=lookup_err)
+        lnd.send_payment_v2.assert_not_called()
+        assert swap.status == SwapStatus.PAYING_INVOICE
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    @pytest.mark.parametrize("source", ["unverified", "invalid"])
+    async def test_unverified_registry_neither_pays_nor_cancels(self, source):
+        from app.services.anonymize.operators import RegistryState
+
+        swap = self._swap("a", SwapStatus.CREATED)
+        with patch(
+            "app.services.anonymize.operators.load_registry_state",
+            return_value=RegistryState(entries=(), source=source),
+        ):
+            result, lnd, boltz = await self._run(swap)
+        lnd.send_payment_v2.assert_not_called()
+        boltz.advance_swap.assert_not_called()
+        assert swap.status == SwapStatus.CREATED
+        # Not terminal: the Celery task retries and the next pass asks again.
+        assert result["status"] not in ("completed", "failed", "cancelled", "refunded", "error", "skipped")
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    async def test_registry_lookup_error_neither_pays_nor_cancels(self):
+        swap = self._swap("boltz-canonical", SwapStatus.CREATED)
+        with patch("app.services.anonymize.operators.load_registry_state", side_effect=RuntimeError("boom")):
+            result, lnd, _boltz = await self._run(swap)
+        lnd.send_payment_v2.assert_not_called()
+        assert swap.status == SwapStatus.CREATED
+        assert result["detail"] == "provider_registry_unverified"
