@@ -88,6 +88,12 @@ MANAGED_BY_EXTERNAL_PAYER = "external_payer"
 # be asked (as opposed to answering that the lockup is wrong or missing).
 _LOCKUP_UNCHECKED = "cannot check the lockup on chain yet"
 
+# ``_pair_infos``: how long one provider may take to give its pair info, and
+# how long a provider that did not answer is then left out before it is
+# asked again.
+_PAIR_INFO_TIMEOUT_S = 10.0
+_PAIR_INFO_FAILURE_TTL_S = 60.0
+
 # Prefix of a ``_reverse_lockup_problem`` result meaning the lockup is there
 # in full but not yet in a block: the cooperative claim waits for it, without
 # an error, since a provider holding our preimage could replace (RBF) an
@@ -454,6 +460,11 @@ class BoltzSwapService:
         # ``stale=true`` flag rather than failing every withdrawal.
         self._pair_info_fresh: dict[str, tuple[dict, datetime]] = {}
         self._pair_info_stale: dict[str, dict] = {}
+        # Per-provider failure in ``_pair_infos`` (why, when): a provider
+        # that did not answer is not asked again for
+        # ``_PAIR_INFO_FAILURE_TTL_S``, so a dead onion does not stall every
+        # quote, create and plan.
+        self._pair_info_failed: dict[str, tuple[str, datetime]] = {}
         # Per-provider Tor circuit-skip backoff. If Tor connection attempts
         # to a provider have been failing we exponentially extend the window
         # in which we skip the Tor attempt entirely and go straight to
@@ -774,21 +785,36 @@ class BoltzSwapService:
         endpoints = new_swap_endpoints("reverse")
         if not endpoints:
             return [], why_no_providers("reverse")
-        results = await asyncio.gather(
-            *(self.get_reverse_pair_info(ep) for ep in endpoints),
-            return_exceptions=True,
-        )
+
+        async def _one(ep: ProviderEndpoint) -> tuple[Optional[dict], Optional[str]]:
+            # Each provider gets ``_PAIR_INFO_TIMEOUT_S``: one dead onion
+            # (retried for up to a minute inside ``_request``) must not
+            # hold up the answer from the others. A failure is remembered
+            # for ``_PAIR_INFO_FAILURE_TTL_S``.
+            failed = self._pair_info_failed.get(ep.provider_id)
+            if failed is not None and (_utc_now() - failed[1]).total_seconds() < _PAIR_INFO_FAILURE_TTL_S:
+                return None, failed[0]
+            try:
+                info, err = await asyncio.wait_for(self.get_reverse_pair_info(ep), timeout=_PAIR_INFO_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                info, err = None, f"no answer within {_PAIR_INFO_TIMEOUT_S:g} s"
+            except Exception as exc:  # noqa: BLE001
+                info, err = None, str(exc)
+            if err or not info:
+                err = err or "no answer"
+            elif info.get("stale"):
+                info, err = None, "only a stale answer"
+            if err:
+                self._pair_info_failed[ep.provider_id] = (err, _utc_now())
+                return None, err
+            self._pair_info_failed.pop(ep.provider_id, None)
+            return info, None
+
+        results = await asyncio.gather(*(_one(ep) for ep in endpoints))
         out: list[tuple[ProviderEndpoint, Optional[dict], str]] = []
-        for ep, res in zip(endpoints, results):
-            if isinstance(res, BaseException):
-                out.append((ep, None, f"not answering ({res})"))
-                continue
-            info, err = res
+        for ep, (info, err) in zip(endpoints, results):
             if err or not info:
                 out.append((ep, None, f"not answering ({err})"))
-                continue
-            if info.get("stale"):
-                out.append((ep, None, "not answering"))
                 continue
             problem = _fee_ceiling_problem(info)
             if problem is not None:

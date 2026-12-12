@@ -380,6 +380,7 @@ async def test_failover_skips_dead_provider_and_limit_misfit(monkeypatch, two_pr
     router.down.clear()
     svc._pair_info_fresh.clear()
     svc._pair_info_stale.clear()
+    svc._pair_info_failed.clear()
     router.limits["a.test"] = (2_000, 2_000_000)
     router.limits["b.test"] = (100_000, 10_000_000)
     seen.clear()
@@ -399,6 +400,49 @@ async def test_failover_skips_dead_provider_and_limit_misfit(monkeypatch, two_pr
     with patch.object(svc, "_create_reverse_swap_at", side_effect=_at_fail_a):
         swap, err = await svc.create_reverse_swap(db_session, uuid4(), 1_000_000, "bcrt1qdest")
     assert err is None and seen == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_provider_is_cut_off_and_then_left_out_for_a_minute(monkeypatch, two_providers) -> None:
+    """One dead onion (retried for up to a minute inside ``_request``) must
+    not stall every quote: each provider gets a few seconds, and one that
+    did not answer is not asked again for a minute."""
+    import asyncio
+    from datetime import timedelta
+
+    from app.services import boltz_service as bs
+
+    monkeypatch.setattr(bs, "_PAIR_INFO_TIMEOUT_S", 0.05)
+    router = _Router()
+    svc = _service(router)
+    real = svc.get_reverse_pair_info
+    asked: list[str] = []
+
+    async def _pair(ep=None):
+        asked.append(ep.provider_id)
+        if ep.provider_id == "a":
+            await asyncio.sleep(30)
+        return await real(ep)
+
+    monkeypatch.setattr(svc, "get_reverse_pair_info", _pair)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    infos, err = await svc._pair_infos()
+    assert loop.time() - started < 5
+    assert err is None
+    assert [(ep.provider_id, info is not None) for ep, info, _why in infos] == [("a", False), ("b", True)]
+    assert "no answer within" in infos[0][2]
+
+    # Within the minute: a is not asked again.
+    infos, _err = await svc._pair_infos()
+    assert asked == ["a", "b", "b"] and infos[0][1] is None
+
+    # After it: a is asked again.
+    why, at = svc._pair_info_failed["a"]
+    svc._pair_info_failed["a"] = (why, at - timedelta(seconds=61))
+    svc._pair_info_fresh.clear()
+    await svc._pair_infos()
+    assert asked.count("a") == 2
 
 
 @pytest.mark.asyncio

@@ -513,6 +513,20 @@ def _restore_app_main_logger():
 
 
 @pytest.fixture(autouse=True)
+def _forget_swap_provider_failures():
+    """The shared swap service remembers a provider that did not answer for
+    a minute; one test's dead provider must not carry into the next."""
+    try:
+        from app.services.boltz_service import boltz_service
+    except Exception:  # noqa: BLE001
+        yield
+        return
+    boltz_service._pair_info_failed.clear()
+    yield
+    boltz_service._pair_info_failed.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_live_fee_estimate_for_boltz_scripts(monkeypatch, request):
     """Wallet claims and refunds ask the fee estimator for a rate, and swap
     creation reads the chain tip. In tests
