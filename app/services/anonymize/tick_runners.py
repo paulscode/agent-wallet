@@ -396,9 +396,8 @@ def make_reconciliation_probe_run_fn(
                     # would sit idle until the next restart and leak against
                     # the in-flight cap. Spawn the production loop unless one
                     # is somehow already tracked for this id.
-                    if (
-                        getattr(outcome, "kind", None) == "retried"
-                        and not service.is_session_task_running(str(sess.id))
+                    if getattr(outcome, "kind", None) == "retried" and not service.is_session_task_running(
+                        str(sess.id)
                     ):
                         _respawn_resumed_session(service, sess.id)
                 except Exception:  # noqa: BLE001

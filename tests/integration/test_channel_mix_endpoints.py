@@ -31,7 +31,6 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.dashboard.auth import COOKIE_NAME
 
-
 # ─── Fixtures ────────────────────────────────────────────────────────
 
 
@@ -152,10 +151,7 @@ class TestPlanEndpoint:
         b = plan["breakdown"]
         derived_min = b["channel_capacity_sats"] + b["open_fees_sats"]
         derived_rec = (
-            derived_min
-            + b["close_reserve_sats"]
-            + b["fee_spike_cushion_sats"]
-            + b["future_channel_slot_sats"]
+            derived_min + b["close_reserve_sats"] + b["fee_spike_cushion_sats"] + b["future_channel_slot_sats"]
         )
         assert derived_min == plan["minimum_sats"]
         assert derived_rec == plan["recommended_sats"]
@@ -256,12 +252,13 @@ class TestExecuteEndpoint:
     async def test_happy_path_persists_run_and_enqueues_task(self, dashboard_client):
         """Plan → execute with the same inputs persists a
         ``ChannelMixRun`` and schedules the executor task."""
-        with patch(
-            "app.dashboard.api.mempool_fee_service.get_recommended_fees",
-            side_effect=_stub_fee_oracle(medium=10, high=15),
-        ), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
+        with (
+            patch(
+                "app.dashboard.api.mempool_fee_service.get_recommended_fees",
+                side_effect=_stub_fee_oracle(medium=10, high=15),
+            ),
+            patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay,
+        ):
             plan_resp = await dashboard_client.post(
                 "/dashboard/api/channel-mix/plan",
                 json={
@@ -291,16 +288,19 @@ class TestExecuteEndpoint:
         """A larger target splits into multiple channels chosen by
         weighted-random selection; plan→execute must still verify the token
         (the per-wallet seed is stable across the two calls)."""
-        with patch(
-            "app.dashboard.api.mempool_fee_service.get_recommended_fees",
-            side_effect=_stub_fee_oracle(medium=10, high=15),
-        ), patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay"):
+        with (
+            patch(
+                "app.dashboard.api.mempool_fee_service.get_recommended_fees",
+                side_effect=_stub_fee_oracle(medium=10, high=15),
+            ),
+            patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay"),
+        ):
             plan_resp = await dashboard_client.post(
                 "/dashboard/api/channel-mix/plan",
                 json={"target_capacity_sats": 900_000, "outbound_option": "balanced"},
             )
             plan_body = plan_resp.json()
-            assert len(plan_body["plan"]["per_channel"]) > 1   # multi-channel
+            assert len(plan_body["plan"]["per_channel"]) > 1  # multi-channel
             exec_resp = await dashboard_client.post(
                 "/dashboard/api/channel-mix/execute",
                 json={
@@ -309,21 +309,23 @@ class TestExecuteEndpoint:
                     "plan_token": plan_body["plan_token"],
                 },
             )
-        assert exec_resp.status_code == 201, exec_resp.text   # not 409 plan_stale
+        assert exec_resp.status_code == 201, exec_resp.text  # not 409 plan_stale
 
     @pytest.mark.asyncio
     async def test_repeat_execute_with_same_token_is_idempotent(
-        self, dashboard_client,
+        self,
+        dashboard_client,
     ):
         """A retried execute call carrying the same plan_token must
         resolve to the same ``ChannelMixRun`` row — not a duplicate that
         would open every channel twice."""
-        with patch(
-            "app.dashboard.api.mempool_fee_service.get_recommended_fees",
-            side_effect=_stub_fee_oracle(medium=10, high=15),
-        ), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
+        with (
+            patch(
+                "app.dashboard.api.mempool_fee_service.get_recommended_fees",
+                side_effect=_stub_fee_oracle(medium=10, high=15),
+            ),
+            patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay,
+        ):
             plan_resp = await dashboard_client.post(
                 "/dashboard/api/channel-mix/plan",
                 json={
@@ -338,10 +340,12 @@ class TestExecuteEndpoint:
                 "plan_token": plan_body["plan_token"],
             }
             first = await dashboard_client.post(
-                "/dashboard/api/channel-mix/execute", json=execute_body,
+                "/dashboard/api/channel-mix/execute",
+                json=execute_body,
             )
             second = await dashboard_client.post(
-                "/dashboard/api/channel-mix/execute", json=execute_body,
+                "/dashboard/api/channel-mix/execute",
+                json=execute_body,
             )
         # First call creates the run → 201; replay matches an existing
         # row, so the response is a retrieval → 200.
@@ -361,12 +365,13 @@ class TestExecuteEndpoint:
         # Switch the network to non-mainnet so the catalog returns
         # nothing — the planner's primary "no catalog peers fit" path.
         monkeypatch.setattr(settings, "bitcoin_network", "regtest")
-        with patch(
-            "app.dashboard.api.mempool_fee_service.get_recommended_fees",
-            side_effect=_stub_fee_oracle(medium=10, high=15),
-        ), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
+        with (
+            patch(
+                "app.dashboard.api.mempool_fee_service.get_recommended_fees",
+                side_effect=_stub_fee_oracle(medium=10, high=15),
+            ),
+            patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay,
+        ):
             plan_resp = await dashboard_client.post(
                 "/dashboard/api/channel-mix/plan",
                 json={"target_capacity_sats": 800_000},
@@ -438,9 +443,7 @@ class TestBootstrapEndpoints:
         assert body["plan_token"]
 
     @pytest.mark.asyncio
-    async def test_bootstrap_execute_then_stop_and_status(
-        self, dashboard_client, db_engine
-    ):
+    async def test_bootstrap_execute_then_stop_and_status(self, dashboard_client, db_engine):
         import uuid as _uuid
 
         from sqlalchemy import select
@@ -452,12 +455,12 @@ class TestBootstrapEndpoints:
             "bootstrap_input_kind": "target",
             "bootstrap_target_inbound_sats": 1_500_000,
         }
-        with self._oracle(), self._boltz(True), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
-            plan_resp = await dashboard_client.post(
-                "/dashboard/api/channel-mix/plan", json=inputs
-            )
+        with (
+            self._oracle(),
+            self._boltz(True),
+            patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay,
+        ):
+            plan_resp = await dashboard_client.post("/dashboard/api/channel-mix/plan", json=inputs)
             plan_body = plan_resp.json()
             exec_resp = await dashboard_client.post(
                 "/dashboard/api/channel-mix/execute",
@@ -474,11 +477,7 @@ class TestBootstrapEndpoints:
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as s:
             run = (
-                await s.execute(
-                    select(ChannelMixRun).where(
-                        ChannelMixRun.id == _uuid.UUID(eb["mix_run_id"])
-                    )
-                )
+                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(eb["mix_run_id"])))
             ).scalar_one()
             assert run.mode == "bootstrap"
             assert run.target_inbound_sats == 1_500_000
@@ -486,16 +485,12 @@ class TestBootstrapEndpoints:
             assert run.bootstrap_params and run.bootstrap_params["network"]
 
         # Stop control flips stop_requested.
-        stop_resp = await dashboard_client.post(
-            f"/dashboard/api/channel-mix/runs/{eb['mix_run_id']}/stop"
-        )
+        stop_resp = await dashboard_client.post(f"/dashboard/api/channel-mix/runs/{eb['mix_run_id']}/stop")
         assert stop_resp.status_code == 200, stop_resp.text
         assert stop_resp.json()["stop_requested"] is True
 
         # Status exposes the bootstrap rollup shape.
-        status_resp = await dashboard_client.get(
-            f"/dashboard/api/channel-mix/runs/{eb['mix_run_id']}"
-        )
+        status_resp = await dashboard_client.get(f"/dashboard/api/channel-mix/runs/{eb['mix_run_id']}")
         sb = status_resp.json()
         assert sb["mode"] == "bootstrap"
         assert sb["summary"]["mode"] == "bootstrap"
@@ -506,9 +501,7 @@ class TestBootstrapEndpoints:
     async def test_one_active_run_guard_returns_existing(self, dashboard_client):
         """A second run can't start while one is non-terminal — the
         execute call returns the in-flight run (plan §6a)."""
-        with self._oracle(), self._boltz(True), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ):
+        with self._oracle(), self._boltz(True), patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay"):
             plan_a = (
                 await dashboard_client.post(
                     "/dashboard/api/channel-mix/plan",
@@ -545,21 +538,15 @@ class TestBootstrapEndpoints:
         """A retried bootstrap execute with the same plan_token resolves to
         the same run (digest idempotency), not a duplicate loop."""
         inputs = {"mode": "bootstrap", "bootstrap_target_inbound_sats": 1_500_000}
-        with self._oracle(), self._boltz(True), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
-            plan_body = (
-                await dashboard_client.post(
-                    "/dashboard/api/channel-mix/plan", json=inputs
-                )
-            ).json()
+        with (
+            self._oracle(),
+            self._boltz(True),
+            patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay,
+        ):
+            plan_body = (await dashboard_client.post("/dashboard/api/channel-mix/plan", json=inputs)).json()
             body = {**inputs, "plan_token": plan_body["plan_token"]}
-            first = await dashboard_client.post(
-                "/dashboard/api/channel-mix/execute", json=body
-            )
-            second = await dashboard_client.post(
-                "/dashboard/api/channel-mix/execute", json=body
-            )
+            first = await dashboard_client.post("/dashboard/api/channel-mix/execute", json=body)
+            second = await dashboard_client.post("/dashboard/api/channel-mix/execute", json=body)
         assert first.status_code == 201
         assert second.status_code == 200
         assert first.json()["mix_run_id"] == second.json()["mix_run_id"]
@@ -606,23 +593,19 @@ class TestOnboardingRecommend:
     @pytest.mark.asyncio
     async def test_spend_recommends_pure_outbound_parallel(self, dashboard_client):
         with self._oracle(), self._boltz(True):
-            resp = await self._post(
-                dashboard_client, {"use_case": "spend", "scale_sats": 500_000}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "spend", "scale_sats": 500_000})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         p = body["primary"]
         assert p["strategy"] == "parallel"
-        assert p["outbound_option"] == "custom"   # pure outbound (0% inbound)
+        assert p["outbound_option"] == "custom"  # pure outbound (0% inbound)
         assert p["deposit_sats"] >= 500_000
         assert body["alternative"] is None
 
     @pytest.mark.asyncio
     async def test_both_recommends_balanced_parallel(self, dashboard_client):
         with self._oracle(), self._boltz(True):
-            resp = await self._post(
-                dashboard_client, {"use_case": "both", "scale_sats": 800_000}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "both", "scale_sats": 800_000})
         p = resp.json()["primary"]
         assert p["strategy"] == "parallel"
         assert p["outbound_option"] == "balanced"
@@ -638,13 +621,9 @@ class TestOnboardingRecommend:
         assert p["target_capacity_sats"] == EXPLORE_STARTER_SATS
 
     @pytest.mark.asyncio
-    async def test_receive_large_defaults_to_efficient_with_fast_alternative(
-        self, dashboard_client
-    ):
+    async def test_receive_large_defaults_to_efficient_with_fast_alternative(self, dashboard_client):
         with self._oracle(), self._boltz(True):
-            resp = await self._post(
-                dashboard_client, {"use_case": "receive", "scale_sats": 2_000_000}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "receive", "scale_sats": 2_000_000})
         body = resp.json()
         assert body["primary"]["strategy"] == "bootstrap"
         assert body["primary"]["deposit_sats"] < 2_000_000  # the recycling win
@@ -654,11 +633,9 @@ class TestOnboardingRecommend:
     @pytest.mark.asyncio
     async def test_receive_falls_back_to_fast_when_boltz_down(self, dashboard_client):
         with self._oracle(), self._boltz(False):
-            resp = await self._post(
-                dashboard_client, {"use_case": "receive", "scale_sats": 2_000_000}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "receive", "scale_sats": 2_000_000})
         body = resp.json()
-        assert body["primary"]["strategy"] == "parallel"   # direct/fast
+        assert body["primary"]["strategy"] == "parallel"  # direct/fast
         assert body["alternative"] is None
         assert any("Boltz" in w for w in body["warnings"])
 
@@ -667,11 +644,9 @@ class TestOnboardingRecommend:
         """A small receive target (below the efficiency threshold) leads with
         the fast/direct path and offers efficient as the alternative."""
         with self._oracle(), self._boltz(True):
-            resp = await self._post(
-                dashboard_client, {"use_case": "receive", "scale_sats": 300_000}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "receive", "scale_sats": 300_000})
         body = resp.json()
-        assert body["primary"]["strategy"] == "parallel"      # fast/direct
+        assert body["primary"]["strategy"] == "parallel"  # fast/direct
         assert body["alternative"]["strategy"] == "bootstrap"  # efficient offered
 
     @pytest.mark.asyncio
@@ -680,9 +655,7 @@ class TestOnboardingRecommend:
         from app.services.onboarding_recommender import EXPLORE_STARTER_SATS
 
         with self._oracle(), self._boltz(True):
-            resp = await self._post(
-                dashboard_client, {"use_case": "explore", "scale_sats": 9_999_999}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "explore", "scale_sats": 9_999_999})
         assert resp.json()["primary"]["target_capacity_sats"] == EXPLORE_STARTER_SATS
 
     @pytest.mark.asyncio
@@ -720,9 +693,7 @@ class TestOnboardingRecommend:
 
         monkeypatch.setattr(settings, "bitcoin_network", "regtest")
         with self._oracle(), self._boltz(True):
-            resp = await self._post(
-                dashboard_client, {"use_case": "spend", "scale_sats": 500_000}
-            )
+            resp = await self._post(dashboard_client, {"use_case": "spend", "scale_sats": 500_000})
         assert resp.status_code == 200, resp.text
         assert resp.json()["primary"] is None
 
@@ -753,9 +724,7 @@ class TestDashboardInputValidation:
         # FastAPI's validation error mentions the offending field name.
         body = resp.json()
         offending_fields = {
-            "/".join(str(p) for p in err.get("loc", []))
-            for err in body.get("detail", [])
-            if isinstance(err, dict)
+            "/".join(str(p) for p in err.get("loc", [])) for err in body.get("detail", []) if isinstance(err, dict)
         }
         assert any("outbound_option" in f for f in offending_fields), body
 
@@ -775,9 +744,7 @@ class TestDashboardInputValidation:
         assert resp.status_code == 422, resp.text
         body = resp.json()
         offending_fields = {
-            "/".join(str(p) for p in err.get("loc", []))
-            for err in body.get("detail", [])
-            if isinstance(err, dict)
+            "/".join(str(p) for p in err.get("loc", [])) for err in body.get("detail", []) if isinstance(err, dict)
         }
         assert any("peer_mix_mode" in f for f in offending_fields), body
 
@@ -789,23 +756,23 @@ class TestRunStatusEndpoint:
     @pytest.mark.asyncio
     async def test_returns_404_for_unknown_run(self, dashboard_client):
         # An arbitrary UUID — never persisted, so the endpoint must 404.
-        resp = await dashboard_client.get(
-            "/dashboard/api/channel-mix/runs/00000000-0000-0000-0000-000000000000"
-        )
+        resp = await dashboard_client.get("/dashboard/api/channel-mix/runs/00000000-0000-0000-0000-000000000000")
         assert resp.status_code == 404
 
     @pytest.mark.asyncio
     async def test_partial_failure_state_surfaces_through_status(
-        self, dashboard_client, db_engine,
+        self,
+        dashboard_client,
+        db_engine,
     ):
         """A run with one open_active + one open_failed channel rolls up
         to ``partial_failure``; the GET endpoint must reflect that."""
+        from app.dashboard import DASHBOARD_KEY_ID
         from app.models.channel_mix_run import (
             ChannelMixRun,
             ChannelMixRunState,
             make_channel_entry,
         )
-        from app.dashboard import DASHBOARD_KEY_ID
 
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as session:
@@ -848,9 +815,7 @@ class TestRunStatusEndpoint:
             await session.refresh(run)
             run_id = str(run.id)
 
-        resp = await dashboard_client.get(
-            f"/dashboard/api/channel-mix/runs/{run_id}"
-        )
+        resp = await dashboard_client.get(f"/dashboard/api/channel-mix/runs/{run_id}")
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["state"] == "partial_failure"
@@ -891,7 +856,7 @@ class TestForceCancelAndGuard:
         import uuid as _uuid
 
         from app.dashboard import DASHBOARD_KEY_ID
-        from app.models.channel_mix_run import ChannelMixRun, ChannelMixRunState
+        from app.models.channel_mix_run import ChannelMixRun
 
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as s:
@@ -927,9 +892,7 @@ class TestForceCancelAndGuard:
         "state_name",
         ["QUEUED", "IN_PROGRESS", "AWAITING_FUNDS"],
     )
-    async def test_force_cancel_from_each_nonterminal_state(
-        self, dashboard_client, db_engine, state_name
-    ):
+    async def test_force_cancel_from_each_nonterminal_state(self, dashboard_client, db_engine, state_name):
         """``force=true`` finalizes a run terminal (cancelled) + stamps
         completed_at, regardless of which non-terminal state it sat in."""
         import uuid as _uuid
@@ -950,18 +913,12 @@ class TestForceCancelAndGuard:
 
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as s:
-            row = (
-                await s.execute(
-                    select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id))
-                )
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id)))).scalar_one()
         assert row.state == ChannelMixRunState.CANCELLED
         assert row.completed_at is not None
 
     @pytest.mark.asyncio
-    async def test_force_cancel_is_idempotent_on_terminal_run(
-        self, dashboard_client, db_engine
-    ):
+    async def test_force_cancel_is_idempotent_on_terminal_run(self, dashboard_client, db_engine):
         """Force-cancelling a run that's already terminal is a harmless
         no-op (doesn't overwrite the original terminal state)."""
         import uuid as _uuid
@@ -970,9 +927,7 @@ class TestForceCancelAndGuard:
 
         from app.models.channel_mix_run import ChannelMixRun, ChannelMixRunState
 
-        run_id = await self._insert_run(
-            db_engine, state=ChannelMixRunState.COMPLETE
-        )
+        run_id = await self._insert_run(db_engine, state=ChannelMixRunState.COMPLETE)
         resp = await dashboard_client.post(
             f"/dashboard/api/channel-mix/runs/{run_id}/stop",
             json={"force": True},
@@ -983,11 +938,7 @@ class TestForceCancelAndGuard:
 
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as s:
-            row = (
-                await s.execute(
-                    select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id))
-                )
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id)))).scalar_one()
         assert row.state == ChannelMixRunState.COMPLETE
 
     @pytest.mark.asyncio
@@ -997,13 +948,9 @@ class TestForceCancelAndGuard:
         from app.models.channel_mix_run import ChannelMixRunState
 
         # A wedged run is active → the guard would resume it.
-        await self._insert_run(
-            db_engine, state=ChannelMixRunState.IN_PROGRESS, mode="bootstrap"
-        )
+        await self._insert_run(db_engine, state=ChannelMixRunState.IN_PROGRESS, mode="bootstrap")
 
-        with self._oracle(), self._boltz(True), patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ):
+        with self._oracle(), self._boltz(True), patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay"):
             plan = (
                 await dashboard_client.post(
                     "/dashboard/api/channel-mix/plan",
@@ -1051,9 +998,7 @@ class TestForceCancelAndGuard:
         from app.models.channel_mix_run import ChannelMixRun, ChannelMixRunState
 
         client, _raw, _kid = authed_client
-        run_id = await self._insert_run(
-            db_engine, state=ChannelMixRunState.IN_PROGRESS
-        )
+        run_id = await self._insert_run(db_engine, state=ChannelMixRunState.IN_PROGRESS)
         resp = await client.post(
             f"/v1/wallet/channel-mix/runs/{run_id}/stop",
             json={"force": True},
@@ -1063,11 +1008,7 @@ class TestForceCancelAndGuard:
 
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as s:
-            row = (
-                await s.execute(
-                    select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id))
-                )
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id)))).scalar_one()
         assert row.state == ChannelMixRunState.CANCELLED
         assert row.completed_at is not None
         # Belt-and-suspenders: stop_requested also set (durable cancel).
@@ -1083,23 +1024,15 @@ class TestForceCancelAndGuard:
 
         from app.models.channel_mix_run import ChannelMixRun, ChannelMixRunState
 
-        run_id = await self._insert_run(
-            db_engine, state=ChannelMixRunState.IN_PROGRESS
-        )
-        resp = await dashboard_client.post(
-            f"/dashboard/api/channel-mix/runs/{run_id}/stop"
-        )
+        run_id = await self._insert_run(db_engine, state=ChannelMixRunState.IN_PROGRESS)
+        resp = await dashboard_client.post(f"/dashboard/api/channel-mix/runs/{run_id}/stop")
         assert resp.status_code == 200, resp.text
         assert resp.json()["stop_requested"] is True
         assert resp.json()["state"] == "in_progress"  # NOT cancelled
 
         session_factory = async_sessionmaker(db_engine, expire_on_commit=False)
         async with session_factory() as s:
-            row = (
-                await s.execute(
-                    select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id))
-                )
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == _uuid.UUID(run_id)))).scalar_one()
         assert row.state == ChannelMixRunState.IN_PROGRESS
         assert row.stop_requested is True
         assert row.completed_at is None

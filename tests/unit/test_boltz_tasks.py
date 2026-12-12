@@ -221,9 +221,7 @@ class TestRunProcessSwap:
         mock_db = self._make_mock_db(swap=swap)
         mock_lnd = MagicMock()
         # No live payment for this invoice → safe to (re)send.
-        mock_lnd.lookup_payment = AsyncMock(
-            return_value=({"status": "UNKNOWN", "payment_hash": "phX"}, None)
-        )
+        mock_lnd.lookup_payment = AsyncMock(return_value=({"status": "UNKNOWN", "payment_hash": "phX"}, None))
         mock_lnd.send_payment_v2 = AsyncMock(return_value=({"payment_hash": "phX"}, None))
         mock_boltz = MagicMock()
         mock_boltz.advance_swap = AsyncMock(return_value=(swap, None))
@@ -256,9 +254,7 @@ class TestRunProcessSwap:
 
         mock_db = self._make_mock_db(swap=swap)
         mock_lnd = MagicMock()
-        mock_lnd.lookup_payment = AsyncMock(
-            return_value=({"status": "IN_FLIGHT", "payment_hash": "phX"}, None)
-        )
+        mock_lnd.lookup_payment = AsyncMock(return_value=({"status": "IN_FLIGHT", "payment_hash": "phX"}, None))
         mock_lnd.send_payment_v2 = AsyncMock(return_value=({"payment_hash": "phX"}, None))
         mock_boltz = MagicMock()
         mock_boltz.advance_swap = AsyncMock(return_value=(swap, None))

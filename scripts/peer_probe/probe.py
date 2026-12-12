@@ -17,6 +17,7 @@ Behavior, per the design:
 
 Self-contained (Python stdlib only).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -66,9 +67,7 @@ def make_lnd_client() -> tuple[str, dict[str, str], ssl.SSLContext]:
     if not (rest_url and mac and tls_b64):
         sys.exit("LND_REST_URL / LND_MACAROON_HEX / LND_TLS_CERT not in api env")
     pem = base64.b64decode(tls_b64).decode("utf-8")
-    cert_file = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".pem", delete=False
-    )
+    cert_file = tempfile.NamedTemporaryFile(mode="w", suffix=".pem", delete=False)
     cert_file.write(pem)
     cert_file.close()
     ctx = ssl.create_default_context(cafile=cert_file.name)
@@ -79,15 +78,23 @@ def make_lnd_client() -> tuple[str, dict[str, str], ssl.SSLContext]:
 
 
 def lnd_request(
-    rest_url: str, headers: dict[str, str], ctx: ssl.SSLContext,
-    method: str, path: str, body: dict | None = None,
-    *, timeout: int = 60,
+    rest_url: str,
+    headers: dict[str, str],
+    ctx: ssl.SSLContext,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    *,
+    timeout: int = 60,
 ) -> tuple[int, dict | str]:
     """Issue an LND REST request. Returns ``(http_code, body)`` where body
     is a dict for valid JSON, else a string snippet."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
-        rest_url + path, data=data, headers=headers, method=method,
+        rest_url + path,
+        data=data,
+        headers=headers,
+        method=method,
     )
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
@@ -116,8 +123,8 @@ def is_already_connected_error(body: dict | str) -> bool:
 # record — we'd never re-probe them. Each pattern below has been
 # observed in production from LND's REST responses.
 _OUR_SIDE_FAILURE_PATTERNS = (
-    "reserved wallet balance invalidated",   # on-chain wallet headroom
-    "insufficient funds",                    # broader on-chain shortage
+    "reserved wallet balance invalidated",  # on-chain wallet headroom
+    "insufficient funds",  # broader on-chain shortage
     "not enough witness outputs to create funding transaction",
     "insufficient on-chain funds",
 )
@@ -155,32 +162,42 @@ def is_transient_failure(body: dict | str) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "--candidates", default="/data/probe/candidates.json",
+        "--candidates",
+        default="/data/probe/candidates.json",
         help="path to candidates.json (default: /data/probe/candidates.json)",
     )
     ap.add_argument(
-        "--state", default="/data/probe/probe_state.json",
+        "--state",
+        default="/data/probe/probe_state.json",
         help="path to probe state file (default: /data/probe/probe_state.json)",
     )
     ap.add_argument(
-        "--chan-sat", type=int, default=150_000,
+        "--chan-sat",
+        type=int,
+        default=150_000,
         help="channel size in sats (default: 150000)",
     )
     ap.add_argument(
-        "--sat-per-vbyte", type=int, default=1,
+        "--sat-per-vbyte",
+        type=int,
+        default=1,
         help="on-chain feerate for the open tx (default: 1 sat/vB)",
     )
     ap.add_argument(
-        "--limit", type=int, default=0,
+        "--limit",
+        type=int,
+        default=0,
         help="stop after probing this many candidates this run (0 = no "
-             "limit; default 0). Use to test slowly without burning the list.",
+        "limit; default 0). Use to test slowly without burning the list.",
     )
     ap.add_argument(
-        "--dry-run", action="store_true",
+        "--dry-run",
+        action="store_true",
         help="list what would be probed without contacting any peer",
     )
     ap.add_argument(
-        "--reset", action="store_true",
+        "--reset",
+        action="store_true",
         help="wipe the state file before starting (re-probes everything)",
     )
     args = ap.parse_args()
@@ -208,16 +225,13 @@ def main() -> int:
             json.dump(state, f, indent=2)
 
     pending = [c for c in candidates if c["pubkey"] not in state["attempts"]]
-    print(
-        f"  attempted previously: {len(state['attempts'])}, "
-        f"pending: {len(pending)}"
-    )
+    print(f"  attempted previously: {len(state['attempts'])}, pending: {len(pending)}")
     if args.dry_run:
         print("\n(--dry-run) would probe the following in order:")
         for i, c in enumerate(pending[: args.limit or 20], 1):
             print(
                 f"  {i:2}. {c['alias']!r:<28} {c['pubkey'][:24]}…  "
-                f"chans={c['chan_count']:>4} cap={c['capacity_sat']/1e8:>5.2f}BTC "
+                f"chans={c['chan_count']:>4} cap={c['capacity_sat'] / 1e8:>5.2f}BTC "
                 f"hub={c['top_hub_connections']:>2} addr={c['address']}"
             )
         return 0
@@ -241,13 +255,15 @@ def main() -> int:
         # 1) connect peer
         print("  connect …", end=" ", flush=True)
         code, body = lnd_request(
-            rest_url, headers, ctx, "POST", "/v1/peers",
+            rest_url,
+            headers,
+            ctx,
+            "POST",
+            "/v1/peers",
             body={"addr": {"pubkey": pk, "host": addr}, "perm": False},
             timeout=30,
         )
-        if code != 200 and not (
-            isinstance(body, dict) and is_already_connected_error(body)
-        ):
+        if code != 200 and not (isinstance(body, dict) and is_already_connected_error(body)):
             err = json.dumps(body)[:240] if isinstance(body, dict) else str(body)[:240]
             print(f"FAIL [{code}]")
             print(f"    {err}")
@@ -259,7 +275,9 @@ def main() -> int:
                 print("    (transient transport error — NOT recording; will re-probe)")
             else:
                 state["attempts"][pk] = {
-                    "alias": alias, "address": addr, "outcome": "connect_failed",
+                    "alias": alias,
+                    "address": addr,
+                    "outcome": "connect_failed",
                     "detail": err,
                 }
                 save_state()
@@ -277,16 +295,21 @@ def main() -> int:
             "spend_unconfirmed": False,
         }
         code, body = lnd_request(
-            rest_url, headers, ctx, "POST", "/v1/channels",
-            body=open_body, timeout=90,
+            rest_url,
+            headers,
+            ctx,
+            "POST",
+            "/v1/channels",
+            body=open_body,
+            timeout=90,
         )
-        if code == 200 and isinstance(body, dict) and (
-            body.get("funding_txid_str") or body.get("funding_txid_bytes")
-        ):
+        if code == 200 and isinstance(body, dict) and (body.get("funding_txid_str") or body.get("funding_txid_bytes")):
             txid = body.get("funding_txid_str") or body.get("funding_txid_bytes")
             print(f"SUCCESS  funding_txid={txid}")
             state["attempts"][pk] = {
-                "alias": alias, "address": addr, "outcome": "open_succeeded",
+                "alias": alias,
+                "address": addr,
+                "outcome": "open_succeeded",
                 "funding_txid": txid,
                 "chan_count": c["chan_count"],
                 "top_hub_connections": c["top_hub_connections"],
@@ -311,7 +334,11 @@ def main() -> int:
         if is_our_side_failure(body):
             # Try to be polite before exiting.
             lnd_request(
-                rest_url, headers, ctx, "DELETE", f"/v1/peers/{pk}",
+                rest_url,
+                headers,
+                ctx,
+                "DELETE",
+                f"/v1/peers/{pk}",
                 timeout=10,
             )
             print(
@@ -329,7 +356,11 @@ def main() -> int:
         if is_transient_failure(body):
             print("    (transient — NOT recording; will re-probe)")
             lnd_request(
-                rest_url, headers, ctx, "DELETE", f"/v1/peers/{pk}",
+                rest_url,
+                headers,
+                ctx,
+                "DELETE",
+                f"/v1/peers/{pk}",
                 timeout=10,
             )
             continue
@@ -337,21 +368,25 @@ def main() -> int:
         # Legitimate peer-side rejection (e.g. "below min chan size",
         # "channel size too small", policy guards). Record and move on.
         state["attempts"][pk] = {
-            "alias": alias, "address": addr, "outcome": "open_failed",
-            "http_code": code, "detail": err,
+            "alias": alias,
+            "address": addr,
+            "outcome": "open_failed",
+            "http_code": code,
+            "detail": err,
         }
         save_state()
 
         # 3) be polite — drop the peer connection on failure
         lnd_request(
-            rest_url, headers, ctx, "DELETE", f"/v1/peers/{pk}",
+            rest_url,
+            headers,
+            ctx,
+            "DELETE",
+            f"/v1/peers/{pk}",
             timeout=10,
         )
 
-    succ = sum(
-        1 for v in state["attempts"].values()
-        if v.get("outcome") == "open_succeeded"
-    )
+    succ = sum(1 for v in state["attempts"].values() if v.get("outcome") == "open_succeeded")
     print(
         f"\nrun complete. attempts total={len(state['attempts'])}, "
         f"successes={succ}, candidates remaining={len(pending) - probed_this_run}"

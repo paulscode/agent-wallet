@@ -145,11 +145,7 @@ async def test_multiple_unrecovered_rows_allowed(db_session: AsyncSession) -> No
     await db_session.commit()
 
     count = len(
-        (
-            await db_session.execute(
-                select(LiquidResidualOutput).where(LiquidResidualOutput.recovered_swap_id.is_(None))
-            )
-        )
+        (await db_session.execute(select(LiquidResidualOutput).where(LiquidResidualOutput.recovered_swap_id.is_(None))))
         .scalars()
         .all()
     )

@@ -56,9 +56,7 @@ logger = logging.getLogger(__name__)
 # only as internal separators (no leading, trailing, or consecutive dots),
 # so a ``.well-known`` path component can never collapse to ``.`` or ``..``.
 # The domain part follows standard host rules.
-_LN_ADDRESS_RE = re.compile(
-    r"^(?P<user>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)@(?P<host>[a-z0-9.-]{1,253}\.[a-z]{2,})$"
-)
+_LN_ADDRESS_RE = re.compile(r"^(?P<user>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)@(?P<host>[a-z0-9.-]{1,253}\.[a-z]{2,})$")
 
 # Cap on metadata bytes (LUD-06). 32 KB is well above any sane vendor
 # response and below the per-response cap.
@@ -805,8 +803,7 @@ def _validate_bolt11_network(hrp: str) -> None:
         if rest.startswith(prefix):
             if prefix not in _NETWORK_HRP_PREFIXES.get(settings.bitcoin_network, ()):
                 raise _Bolt11Error(
-                    f"BOLT11 network prefix '{prefix}' does not match configured network "
-                    f"'{settings.bitcoin_network}'"
+                    f"BOLT11 network prefix '{prefix}' does not match configured network '{settings.bitcoin_network}'"
                 )
             return
     raise _Bolt11Error("BOLT11 HRP missing a recognized network prefix")

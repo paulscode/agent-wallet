@@ -10,18 +10,17 @@ from __future__ import annotations
 
 from app.services.channel_mix_planner import (
     PER_CHANNEL_FLOOR_SATS,
-    Breakdown,
     BootstrapPlan,
     BootstrapRound,
+    Breakdown,
     ChannelOpen,
     Plan,
     PlanDiagnostics,
 )
 from app.services.onboarding_recommender import (
-    EXPLORE_STARTER_SATS,
     RECEIVE_EFFICIENT_MIN_TARGET_SATS,
-    both_rationale,
     bootstrap_card,
+    both_rationale,
     clamp_to_floor,
     explore_rationale,
     parallel_card,
@@ -82,7 +81,7 @@ class TestRationales:
     def test_spend_rationale_mentions_amount_and_both_hint(self):
         r = spend_rationale(500_000)
         assert "500,000" in r
-        assert "Both" in r            # nudge for users who also want to receive
+        assert "Both" in r  # nudge for users who also want to receive
 
     def test_both_rationale_mentions_amount(self):
         assert "800,000" in both_rationale(800_000)
@@ -103,10 +102,15 @@ class TestCardSerializers:
             per_channel=(),
             diagnostics=_diag(),
         )
-        assert parallel_card(
-            empty, target_capacity_sats=500_000, outbound_option="balanced",
-            rationale="x",
-        ) is None
+        assert (
+            parallel_card(
+                empty,
+                target_capacity_sats=500_000,
+                outbound_option="balanced",
+                rationale="x",
+            )
+            is None
+        )
 
     def test_parallel_card_shape(self):
         plan = Plan(
@@ -115,14 +119,19 @@ class TestCardSerializers:
             breakdown=Breakdown(500_000, 2_500, 25_000, 12_500, 0),
             per_channel=(
                 ChannelOpen(
-                    peer=_peer(), capacity=500_000, push_sat=0,
-                    expected_inbound_seed_sats=0, inbound_seed_strategy="boltz_reverse",
+                    peer=_peer(),
+                    capacity=500_000,
+                    push_sat=0,
+                    expected_inbound_seed_sats=0,
+                    inbound_seed_strategy="boltz_reverse",
                 ),
             ),
             diagnostics=_diag(),
         )
         card = parallel_card(
-            plan, target_capacity_sats=500_000, outbound_option="custom",
+            plan,
+            target_capacity_sats=500_000,
+            outbound_option="custom",
             rationale="spend rationale",
         )
         assert card["strategy"] == "parallel"
@@ -136,10 +145,15 @@ class TestCardSerializers:
 
     def test_bootstrap_card_empty_is_none(self):
         empty = BootstrapPlan(
-            initial_deposit_sats=0, target_inbound_sats=1_000_000,
-            expected_total_inbound_sats=0, expected_total_fees_sats=0,
-            expected_rounds=0, est_duration_minutes=0, residual_outbound_sats=0,
-            rounds=(), diagnostics=_diag(),
+            initial_deposit_sats=0,
+            target_inbound_sats=1_000_000,
+            expected_total_inbound_sats=0,
+            expected_total_fees_sats=0,
+            expected_rounds=0,
+            est_duration_minutes=0,
+            residual_outbound_sats=0,
+            rounds=(),
+            diagnostics=_diag(),
         )
         assert bootstrap_card(empty, rationale="x") is None
 
@@ -154,8 +168,11 @@ class TestCardSerializers:
             residual_outbound_sats=30_000,
             rounds=(
                 BootstrapRound(
-                    peer=_peer(), capacity_sats=345_000, drain_target_sats=330_000,
-                    expected_inbound_sats=330_000, est_open_fee_sats=2_500,
+                    peer=_peer(),
+                    capacity_sats=345_000,
+                    drain_target_sats=330_000,
+                    expected_inbound_sats=330_000,
+                    est_open_fee_sats=2_500,
                     est_swap_fee_sats=1_200,
                 ),
             ),

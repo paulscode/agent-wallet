@@ -84,7 +84,7 @@ class TestConfirmModalPlacement:
         html = self._dashboard_html()
         # Grab the modal block from its template guard to the next dialog.
         start = html.index('x-if="showTorHealth"')
-        block = html[start:start + 1200]
+        block = html[start : start + 1200]
         assert '@click="showTorHealth = false"' in block, "Tor Health modal lost its backdrop close handler"
         assert "x-cloak" not in block, "Tor Health modal must not use x-cloak (x-if element stays display:none)"
         assert "click.outside" not in block, "Tor Health modal must not use @click.outside"

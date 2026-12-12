@@ -1017,7 +1017,7 @@ class BraiinsDepositService:
         # so the lock is scoped per key (concurrent creates for DIFFERENT
         # keys don't serialize against each other).
         namespace = 0x42B4  # "BraiinsDeposit create" namespace
-        key32 = (api_key_id.int & 0x7FFFFFFF)
+        key32 = api_key_id.int & 0x7FFFFFFF
         try:
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(:ns, :k)"),
@@ -2313,8 +2313,7 @@ class BraiinsDepositService:
         dash_limit = settings.dashboard_max_payment_sats
         if dash_limit is not None and dash_limit >= 0 and capacity > dash_limit:
             raise BraiinsDepositError(
-                f"Channel capacity {capacity:,} sats exceeds the dashboard "
-                f"spend limit of {dash_limit:,} sats."
+                f"Channel capacity {capacity:,} sats exceeds the dashboard spend limit of {dash_limit:,} sats."
             )
 
         # Ordered channel-open candidates. The large band is the single

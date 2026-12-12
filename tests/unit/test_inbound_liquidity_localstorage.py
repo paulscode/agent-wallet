@@ -279,9 +279,7 @@ def test_onboarding_skip_is_server_side_not_local_storage():
         "it is a server-side, node-scoped preference since 0.4.6"
     )
     # Must be driven by the server: the summary flag + the skip/resume API.
-    assert "onboarding_dismissed" in text, (
-        "onboardingSkipped should be derived from summary.onboarding_dismissed"
-    )
+    assert "onboarding_dismissed" in text, "onboardingSkipped should be derived from summary.onboarding_dismissed"
     assert "/onboarding/skip" in text and "/onboarding/resume" in text, (
         "skip/resume must go through the server endpoints"
     )

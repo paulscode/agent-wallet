@@ -485,7 +485,7 @@ def test_verify_response_signature_fails_closed_when_registry_load_raises(
     """When a session is bound to a specific operator_id but the signed
     registry raises on load, verification must return an error (so the
     hop routes through reconciliation) rather than silently skipping it.
-   """
+    """
 
     def _boom(*_a, **_k):
         raise RuntimeError("operators.sig corrupted")

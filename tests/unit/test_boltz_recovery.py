@@ -62,8 +62,7 @@ def _make_swap(
     now = _now()
     created_at = now - timedelta(seconds=age_seconds)
     recovery_attempted_at = (
-        now - timedelta(seconds=recovery_attempted_seconds_ago)
-        if recovery_attempted_seconds_ago is not None else None
+        now - timedelta(seconds=recovery_attempted_seconds_ago) if recovery_attempted_seconds_ago is not None else None
     )
     return BoltzSwap(
         id=uuid4(),
@@ -178,6 +177,7 @@ class TestClaimingPhase:
             CLAIM_RETRY_GRACE_SECONDS,
             STATE_CLAIM_RETRY_IN_PROGRESS,
         )
+
         swap = _make_swap(
             status=SwapStatus.CLAIMING,
             recovery_count=1,

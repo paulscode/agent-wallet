@@ -320,9 +320,7 @@ class LNDService:
         # the client wasn't created through this method's tracking path (e.g. a
         # test-injected mock) — leave it alone.
         loop_changed = (
-            running_loop is not None
-            and self._client_loop is not None
-            and self._client_loop is not running_loop
+            running_loop is not None and self._client_loop is not None and self._client_loop is not running_loop
         )
         if loop_changed and self._client is not None:
             # Abandon the stale client (its loop is gone — we can't await
@@ -2048,7 +2046,8 @@ class LNDService:
         return data or {}, None
 
     async def disconnect_peer(
-        self, pubkey: str,
+        self,
+        pubkey: str,
     ) -> tuple[Optional[dict], Optional[str]]:
         """Drop the LN-layer TCP connection to a peer.
 
@@ -2071,7 +2070,8 @@ class LNDService:
         return data or {}, None
 
     async def get_node_info(
-        self, pubkey: str,
+        self,
+        pubkey: str,
     ) -> tuple[Optional[dict], Optional[str]]:
         """Fetch a peer's gossiped node record (addresses, alias,
         features). Used by ``/channels/{id}/reconnect-peer`` to find a

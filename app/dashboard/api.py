@@ -2453,11 +2453,12 @@ async def channel_mix_execute(
     # the same target), which must start fresh rather than return the old dead
     # run. The one-active-run guard + advisory lock below prevent two
     # concurrent runs regardless of digest.
-    from app.services.channel_mix_plan_token import plan_token_digest
     from sqlalchemy.exc import IntegrityError as _IntegrityError
 
+    from app.services.channel_mix_plan_token import plan_token_digest
+
     token_digest = plan_token_digest(body.plan_token)
-    _NON_TERMINAL = (
+    non_terminal_states = (
         ChannelMixRunState.QUEUED,
         ChannelMixRunState.IN_PROGRESS,
         ChannelMixRunState.AWAITING_FUNDS,
@@ -2467,7 +2468,7 @@ async def channel_mix_execute(
             select(ChannelMixRun)
             .where(
                 ChannelMixRun.plan_token_digest == token_digest,
-                ChannelMixRun.state.in_(_NON_TERMINAL),
+                ChannelMixRun.state.in_(non_terminal_states),
             )
             .order_by(ChannelMixRun.started_at.desc())
             .limit(1)

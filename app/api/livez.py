@@ -65,6 +65,7 @@ def _redact_sensitive(text_value: str) -> str:
     out = _HOSTPORT_RE.sub("[redacted-host]", out)
     return out
 
+
 # Maximum age of the keepalive's last successful probe before we
 # call the container unhealthy. Tuned to comfortably exceed the
 # default ``LND_KEEPALIVE_INTERVAL_S=60`` plus the

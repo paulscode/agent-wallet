@@ -901,7 +901,9 @@ class TestSendOnchain:
                 new_callable=AsyncMock,
                 return_value=9999,  # absurd estimate, above ceiling
             ),
-            patch("app.api.payments.check_payment_limits", new_callable=AsyncMock, return_value=(True, None, None)) as mock_rl,
+            patch(
+                "app.api.payments.check_payment_limits", new_callable=AsyncMock, return_value=(True, None, None)
+            ) as mock_rl,
         ):
             mock_send.return_value = ({"txid": "txc"}, None)
             resp = await client.post(
@@ -927,7 +929,9 @@ class TestSendOnchain:
 
         with (
             patch("app.services.lnd_service.lnd_service.send_coins", new_callable=AsyncMock) as mock_send,
-            patch("app.api.payments.check_payment_limits", new_callable=AsyncMock, return_value=(True, None, None)) as mock_rl,
+            patch(
+                "app.api.payments.check_payment_limits", new_callable=AsyncMock, return_value=(True, None, None)
+            ) as mock_rl,
         ):
             mock_send.return_value = ({"txid": "txd"}, None)
             resp = await client.post(

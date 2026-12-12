@@ -82,14 +82,14 @@ TERMINAL_RUN_STATES = (
 # the ``channels`` JSON list (one entry per round, appended as rounds
 # run). The sequential round driver walks them in order.
 BOOTSTRAP_ROUND_STATES = (
-    "opening",        # connect_peer + open_channel (idempotent on open_txid)
-    "open_pending",   # funding tx broadcast; waiting for the channel to go active
-    "open_active",    # channel usable; size + create the drain swap next
-    "swapping",       # reverse swap created; LN payment + claim in flight
-    "swap_pending",   # waiting for the Boltz claim tx to confirm (the recycle gate)
-    "settled",        # claim confirmed; recycled capital available — round done
-    "open_failed",    # terminal for the round (no funds moved)
-    "swap_failed",    # terminal for the round (channel opened but not drained)
+    "opening",  # connect_peer + open_channel (idempotent on open_txid)
+    "open_pending",  # funding tx broadcast; waiting for the channel to go active
+    "open_active",  # channel usable; size + create the drain swap next
+    "swapping",  # reverse swap created; LN payment + claim in flight
+    "swap_pending",  # waiting for the Boltz claim tx to confirm (the recycle gate)
+    "settled",  # claim confirmed; recycled capital available — round done
+    "open_failed",  # terminal for the round (no funds moved)
+    "swap_failed",  # terminal for the round (channel opened but not drained)
 )
 
 # Bootstrap round sub-states that mean the round is finished (one way or
@@ -109,7 +109,7 @@ CHANNEL_OPEN_STATES = (
 )
 
 CHANNEL_SEED_STATES = (
-    "skipped",       # the plan had no seed step for this channel
+    "skipped",  # the plan had no seed step for this channel
     "queued",
     "swapping",
     "seeded",
@@ -365,11 +365,7 @@ def make_channel_entry(
     needs the full :class:`SmallChannelPeer` (with ``summary``, ``tags``,
     ``caveats`` etc.) that the executor row doesn't carry.
     """
-    seed_state = (
-        "skipped"
-        if expected_inbound_seed_sats <= 0 or inbound_seed_strategy == "push_only"
-        else "queued"
-    )
+    seed_state = "skipped" if expected_inbound_seed_sats <= 0 or inbound_seed_strategy == "push_only" else "queued"
     return {
         "peer_alias": peer_alias,
         "peer_pubkey": peer_pubkey,

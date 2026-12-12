@@ -7,7 +7,6 @@ as miner fee. Feerates are clamped to a sane ceiling at the parse
 boundary; malformed values are rejected so the caller falls back.
 """
 
-
 import pytest
 
 from app.services.chain.backend import (

@@ -85,10 +85,7 @@ def both_rationale(target_capacity_sats: int) -> str:
 
 
 def explore_rationale(target_capacity_sats: int) -> str:
-    return (
-        f"A small starter channel (~{target_capacity_sats:,} sats) to learn the "
-        "ropes — you can add more anytime."
-    )
+    return f"A small starter channel (~{target_capacity_sats:,} sats) to learn the ropes — you can add more anytime."
 
 
 def receive_efficient_rationale(plan: BootstrapPlan) -> str:
@@ -146,9 +143,7 @@ def bootstrap_card(plan: BootstrapPlan, *, rationale: str) -> Optional[dict[str,
         "deposit_sats": int(plan.initial_deposit_sats),
         "minimum_deposit_sats": int(plan.initial_deposit_sats),
         "target_capacity_sats": None,
-        "target_inbound_sats": (
-            int(plan.target_inbound_sats) if plan.target_inbound_sats is not None else None
-        ),
+        "target_inbound_sats": (int(plan.target_inbound_sats) if plan.target_inbound_sats is not None else None),
         "outbound_option": None,
         "rationale": rationale,
         "estimate": {

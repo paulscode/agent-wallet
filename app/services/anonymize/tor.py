@@ -332,7 +332,7 @@ async def probe_tor_bootstrap_status(
     try:
         # AUTHENTICATE — password in quotes if present, else empty.
         if resolved_pw:
-            await _send(f'AUTHENTICATE {_quote_control_password(resolved_pw)}')
+            await _send(f"AUTHENTICATE {_quote_control_password(resolved_pw)}")
         else:
             await _send("AUTHENTICATE")
 
@@ -441,7 +441,7 @@ async def probe_tor_circuit_status(
 
     try:
         if resolved_pw:
-            await _send_and_read(f'AUTHENTICATE {_quote_control_password(resolved_pw)}')
+            await _send_and_read(f"AUTHENTICATE {_quote_control_password(resolved_pw)}")
         else:
             await _send_and_read("AUTHENTICATE")
         resp = await _send_and_read(
@@ -587,7 +587,7 @@ async def probe_entry_guards(
 
     try:
         if resolved_pw:
-            await _send_and_read(f'AUTHENTICATE {_quote_control_password(resolved_pw)}')
+            await _send_and_read(f"AUTHENTICATE {_quote_control_password(resolved_pw)}")
         else:
             await _send_and_read("AUTHENTICATE")
         resp = await _send_and_read("GETINFO entry-guards")
@@ -687,7 +687,7 @@ async def probe_network_liveness(
 
     try:
         if resolved_pw:
-            await _send_and_read(f'AUTHENTICATE {_quote_control_password(resolved_pw)}')
+            await _send_and_read(f"AUTHENTICATE {_quote_control_password(resolved_pw)}")
         else:
             await _send_and_read("AUTHENTICATE")
         resp = await _send_and_read("GETINFO network-liveness")
@@ -774,7 +774,7 @@ async def _send_tor_signal(
 
     try:
         if resolved_pw:
-            auth_resp = await _send_and_read(f'AUTHENTICATE {_quote_control_password(resolved_pw)}')
+            auth_resp = await _send_and_read(f"AUTHENTICATE {_quote_control_password(resolved_pw)}")
         else:
             auth_resp = await _send_and_read("AUTHENTICATE")
         if not auth_resp.startswith("250"):
@@ -1030,7 +1030,7 @@ async def get_tor_process_uptime_s(
 
     try:
         if resolved_pw:
-            await _send_and_read(f'AUTHENTICATE {_quote_control_password(resolved_pw)}')
+            await _send_and_read(f"AUTHENTICATE {_quote_control_password(resolved_pw)}")
         else:
             await _send_and_read("AUTHENTICATE")
         resp = await _send_and_read("GETINFO process/uptime")
@@ -1097,7 +1097,7 @@ async def is_tor_control_port_reachable(
         return False
 
     try:
-        auth_cmd = f'AUTHENTICATE {_quote_control_password(resolved_pw)}\r\n' if resolved_pw else "AUTHENTICATE\r\n"
+        auth_cmd = f"AUTHENTICATE {_quote_control_password(resolved_pw)}\r\n" if resolved_pw else "AUTHENTICATE\r\n"
         writer.write(auth_cmd.encode("ascii"))
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout=timeout_s)

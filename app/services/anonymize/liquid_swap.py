@@ -287,9 +287,7 @@ class LiquidSwapClient:
         from app.core.bolt11 import payment_hash_from_bolt11
 
         invoice_payment_hash = payment_hash_from_bolt11(str(data["invoice"]))
-        if invoice_payment_hash is None or not _hmac.compare_digest(
-            invoice_payment_hash, preimage_hash_hex.lower()
-        ):
+        if invoice_payment_hash is None or not _hmac.compare_digest(invoice_payment_hash, preimage_hash_hex.lower()):
             return None, "Boltz reverse invoice payment_hash does not commit to our preimage hash"
 
         try:

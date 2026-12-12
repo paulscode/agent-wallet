@@ -55,12 +55,8 @@ def upgrade() -> None:
     if is_pg:
         # New run-state values. IF NOT EXISTS keeps the migration
         # idempotent across crash recovery during deploys.
-        op.execute(
-            "ALTER TYPE channel_mix_run_state ADD VALUE IF NOT EXISTS 'awaiting_funds'"
-        )
-        op.execute(
-            "ALTER TYPE channel_mix_run_state ADD VALUE IF NOT EXISTS 'stopped_insufficient'"
-        )
+        op.execute("ALTER TYPE channel_mix_run_state ADD VALUE IF NOT EXISTS 'awaiting_funds'")
+        op.execute("ALTER TYPE channel_mix_run_state ADD VALUE IF NOT EXISTS 'stopped_insufficient'")
 
     with op.batch_alter_table("channel_mix_runs") as batch:
         batch.add_column(
@@ -71,9 +67,7 @@ def upgrade() -> None:
                 server_default="parallel",
             )
         )
-        batch.add_column(
-            sa.Column("target_inbound_sats", sa.BigInteger(), nullable=True)
-        )
+        batch.add_column(sa.Column("target_inbound_sats", sa.BigInteger(), nullable=True))
         batch.add_column(
             sa.Column(
                 "realized_inbound_sats",

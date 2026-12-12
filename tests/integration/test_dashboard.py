@@ -482,14 +482,16 @@ class TestDashboardReadEndpoints:
         assert resp.status_code == 200
         body = resp.json()
         assert {c["chan_id"]: c.get("peer_connected") for c in body} == {
-            "111": True,   # active channel with connected peer
-            "222": True,   # the waiting-for-channel_ready case
+            "111": True,  # active channel with connected peer
+            "222": True,  # the waiting-for-channel_ready case
             "333": False,  # peer truly offline
         }
 
     @pytest.mark.asyncio
     async def test_channels_omits_peer_connected_when_peers_lookup_fails(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         """If ``/v1/peers`` errors out, the enrichment is skipped
         entirely — channels render with binary green/grey using just
@@ -1423,7 +1425,9 @@ class TestDashboardChannelEndpoints:
 
     @pytest.mark.asyncio
     async def test_reconnect_channel_peer_happy_path(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         """The dashboard's "Reconnect peer" affordance for a channel
         stuck in the waiting-for-channel_ready state must:
@@ -1453,19 +1457,23 @@ class TestDashboardChannelEndpoints:
         with (
             patch(
                 "app.dashboard.api.lnd_service.get_channels",
-                new_callable=AsyncMock, return_value=([channel], None),
+                new_callable=AsyncMock,
+                return_value=([channel], None),
             ),
             patch(
                 "app.dashboard.api.lnd_service.get_node_info",
-                new_callable=AsyncMock, return_value=(node_info, None),
+                new_callable=AsyncMock,
+                return_value=(node_info, None),
             ),
             patch(
                 "app.dashboard.api.lnd_service.disconnect_peer",
-                new_callable=AsyncMock, return_value=({}, None),
+                new_callable=AsyncMock,
+                return_value=({}, None),
             ) as mock_disc,
             patch(
                 "app.dashboard.api.lnd_service.connect_peer",
-                new_callable=AsyncMock, return_value=({}, None),
+                new_callable=AsyncMock,
+                return_value=({}, None),
             ) as mock_conn,
         ):
             resp = await dashboard_client.post(
@@ -1480,11 +1488,14 @@ class TestDashboardChannelEndpoints:
 
     @pytest.mark.asyncio
     async def test_reconnect_channel_peer_channel_not_found(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         with patch(
             "app.dashboard.api.lnd_service.get_channels",
-            new_callable=AsyncMock, return_value=([], None),
+            new_callable=AsyncMock,
+            return_value=([], None),
         ):
             resp = await dashboard_client.post(
                 "/dashboard/api/channels/9999/reconnect-peer",
@@ -1493,7 +1504,9 @@ class TestDashboardChannelEndpoints:
 
     @pytest.mark.asyncio
     async def test_reconnect_channel_peer_no_published_address(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         """If the peer hasn't published a reachable address in gossip,
         we can't auto-reconnect — fail BEFORE disconnecting (so we don't
@@ -1507,15 +1520,18 @@ class TestDashboardChannelEndpoints:
         with (
             patch(
                 "app.dashboard.api.lnd_service.get_channels",
-                new_callable=AsyncMock, return_value=([channel], None),
+                new_callable=AsyncMock,
+                return_value=([channel], None),
             ),
             patch(
                 "app.dashboard.api.lnd_service.get_node_info",
-                new_callable=AsyncMock, return_value=(node_info, None),
+                new_callable=AsyncMock,
+                return_value=(node_info, None),
             ),
             patch(
                 "app.dashboard.api.lnd_service.disconnect_peer",
-                new_callable=AsyncMock, return_value=({}, None),
+                new_callable=AsyncMock,
+                return_value=({}, None),
             ) as mock_disc,
         ):
             resp = await dashboard_client.post(
@@ -1523,9 +1539,12 @@ class TestDashboardChannelEndpoints:
             )
         assert resp.status_code == 400
         assert "reachable address" in resp.json()["detail"]
-        mock_disc.assert_not_awaited(), (
-            "must short-circuit BEFORE disconnecting — otherwise the "
-            "peer is left dropped with no automatic reconnect path."
+        (
+            mock_disc.assert_not_awaited(),
+            (
+                "must short-circuit BEFORE disconnecting — otherwise the "
+                "peer is left dropped with no automatic reconnect path."
+            ),
         )
 
     @pytest.mark.asyncio
@@ -1687,7 +1706,9 @@ class TestDashboardColdStorageEndpoints:
 
     @pytest.mark.asyncio
     async def test_cold_storage_swap_detail_surfaces_lockup_txid(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         """2026-06-27: the swap-detail endpoint must include
         ``lockup_txid`` so the Open Inbound progress UI can render a
@@ -1703,8 +1724,8 @@ class TestDashboardColdStorageEndpoints:
         mock_swap.invoice_amount_sats = 100000
         mock_swap.onchain_amount_sats = 95000
         mock_swap.destination_address = "bcrt1q..."
-        mock_swap.claim_txid = None             # claim not yet broadcast
-        mock_swap.lockup_txid = "ab" * 32       # lockup observed in mempool
+        mock_swap.claim_txid = None  # claim not yet broadcast
+        mock_swap.lockup_txid = "ab" * 32  # lockup observed in mempool
         mock_swap.error_message = None
         mock_swap.status_history = []
         mock_swap.created_at.isoformat.return_value = "2026-06-27T00:00:00"
@@ -1712,7 +1733,8 @@ class TestDashboardColdStorageEndpoints:
 
         with patch(
             "app.dashboard.api.boltz_service.get_swap_by_id",
-            new_callable=AsyncMock, return_value=mock_swap,
+            new_callable=AsyncMock,
+            return_value=mock_swap,
         ):
             resp = await dashboard_client.get(
                 f"/dashboard/api/cold-storage/swaps/{mock_swap.id}",

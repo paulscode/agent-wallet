@@ -130,10 +130,10 @@ async def test_successful_verify_clears_lockout_counter(db_session, _keyset):
     await db_session.commit()
 
     locks = (
-        await db_session.execute(
-            select(AnonymizeStepupState).where(AnonymizeStepupState.kind == "lockout")
-        )
-    ).scalars().all()
+        (await db_session.execute(select(AnonymizeStepupState).where(AnonymizeStepupState.kind == "lockout")))
+        .scalars()
+        .all()
+    )
     assert locks == []
 
 

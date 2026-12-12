@@ -345,7 +345,9 @@ def _merge_override(existing: SmallChannelPeer, raw: Mapping[str, Any]) -> Small
             max_htlc_msat=int(t["max_htlc_msat"]),
         )
     if "caveats" in raw:
-        overrides["caveats"] = tuple(PeerCaveat(kind=c["kind"], detail=dict(c.get("detail") or {})) for c in raw["caveats"])
+        overrides["caveats"] = tuple(
+            PeerCaveat(kind=c["kind"], detail=dict(c.get("detail") or {})) for c in raw["caveats"]
+        )
     return replace(existing, **overrides) if overrides else existing
 
 

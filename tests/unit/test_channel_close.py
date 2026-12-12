@@ -95,7 +95,7 @@ def pending_dot_class(pc: dict) -> str:
 
 
 def pending_txid(pc: dict) -> str:
-    cp = (pc.get("channel_point") or "")
+    cp = pc.get("channel_point") or ""
     i = cp.find(":")
     return cp[:i] if i > 0 else cp
 

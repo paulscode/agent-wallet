@@ -212,8 +212,6 @@ def _is_terminal_ln_error(error: str | None) -> bool:
     return bool(error) and error.startswith(_LN_TERMINAL_ERROR_PREFIX)
 
 
-
-
 async def _reconcile_pending_lightning_payment(
     *, api_key_id: str, idem_key: str, request_body: Any
 ) -> Optional[dict[str, Any]]:

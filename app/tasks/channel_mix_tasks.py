@@ -353,10 +353,7 @@ async def _refresh_open_pending_states(db, run: ChannelMixRun) -> None:
     routine drives the seed step's gating."""
     from app.services.lnd_service import lnd_service
 
-    pending_indices = [
-        i for i, entry in enumerate(run.channels)
-        if entry["open_state"] == "open_pending"
-    ]
+    pending_indices = [i for i, entry in enumerate(run.channels) if entry["open_state"] == "open_pending"]
     if not pending_indices:
         return
 
@@ -381,9 +378,7 @@ async def _refresh_open_pending_states(db, run: ChannelMixRun) -> None:
         run.channels[idx] = entry
 
 
-async def _resolve_stuck_parallel_channels(
-    db, run: ChannelMixRun, *, skip_indices: "set[int] | None" = None
-) -> None:
+async def _resolve_stuck_parallel_channels(db, run: ChannelMixRun, *, skip_indices: "set[int] | None" = None) -> None:
     """Fail any parallel channel wedged in ``open_pending`` that's either
     confirmed-dead (§3.1) or past the per-wait hard backstop (§3.2).
 
@@ -429,10 +424,7 @@ async def _resolve_stuck_parallel_channels(
         if entry.get("seed_state") == "queued":
             entry["seed_state"] = "skipped"
         run.channels[idx] = entry
-        run.warnings.append(
-            f"Channel to {entry.get('peer_alias') or 'peer'}: stopped "
-            f"automatically — {reason}."
-        )
+        run.warnings.append(f"Channel to {entry.get('peer_alias') or 'peer'}: stopped automatically — {reason}.")
 
 
 def _rollup_state(run: ChannelMixRun) -> ChannelMixRunState:
@@ -440,16 +432,9 @@ def _rollup_state(run: ChannelMixRun) -> ChannelMixRunState:
     if not run.channels:
         return ChannelMixRunState.COMPLETE
     any_active = any(c["open_state"] == "open_active" for c in run.channels)
-    any_failed = any(
-        c["open_state"] == "open_failed" or c["seed_state"] == "seed_failed"
-        for c in run.channels
-    )
-    all_terminal_open = all(
-        c["open_state"] in ("open_active", "open_failed") for c in run.channels
-    )
-    all_terminal_seed = all(
-        c["seed_state"] in ("skipped", "seeded", "seed_failed") for c in run.channels
-    )
+    any_failed = any(c["open_state"] == "open_failed" or c["seed_state"] == "seed_failed" for c in run.channels)
+    all_terminal_open = all(c["open_state"] in ("open_active", "open_failed") for c in run.channels)
+    all_terminal_seed = all(c["seed_state"] in ("skipped", "seeded", "seed_failed") for c in run.channels)
     if all_terminal_open and all_terminal_seed:
         if any_failed and any_active:
             return ChannelMixRunState.PARTIAL_FAILURE
@@ -522,9 +507,7 @@ async def _audit_channel_open(
         # v1-initiated run — resolve the admin key's real name so the
         # audit row attributes the open to the operator, not the
         # dashboard sentinel.
-        api_key = (
-            await audit_db.execute(select(APIKey).where(APIKey.id == run.api_key_id))
-        ).scalar_one_or_none()
+        api_key = (await audit_db.execute(select(APIKey).where(APIKey.id == run.api_key_id))).scalar_one_or_none()
         if api_key is None:
             # Key was deleted between execute time and now — fall back
             # to the dashboard helper so the audit chain still gets a
@@ -578,9 +561,7 @@ def _set_bootstrap_param(run: ChannelMixRun, key: str, value: Any) -> None:
     run.bootstrap_params = params
 
 
-def _bootstrap_flag_stuck_if_waiting(
-    run: ChannelMixRun, entry: dict[str, Any], idx: int, what: str
-) -> None:
+def _bootstrap_flag_stuck_if_waiting(run: ChannelMixRun, entry: dict[str, Any], idx: int, what: str) -> None:
     """Surface a non-fatal "taking longer than expected" note when a round
     has waited on a single confirmation past ``BOOTSTRAP_STUCK_MINUTES``.
 
@@ -639,9 +620,7 @@ def _bootstrap_switch_to_next_peer(run: ChannelMixRun, entry: dict[str, Any], re
     return True
 
 
-async def _bootstrap_resolve_stuck_round(
-    db, run: ChannelMixRun, entry: dict[str, Any], idx: int
-) -> bool:
+async def _bootstrap_resolve_stuck_round(db, run: ChannelMixRun, entry: dict[str, Any], idx: int) -> bool:
     """Auto-resolve a wedged in-flight bootstrap round (recovery plan §3).
 
     Fails the round (terminal for the round) when its channel is
@@ -658,9 +637,7 @@ async def _bootstrap_resolve_stuck_round(
     now = _utc_now()
     channel_point = None
     if entry.get("open_txid"):
-        channel_point = (
-            f"{entry['open_txid']}:{int(entry.get('open_output_index') or 0)}"
-        )
+        channel_point = f"{entry['open_txid']}:{int(entry.get('open_output_index') or 0)}"
 
     reason = None
     if channel_point:
@@ -680,9 +657,7 @@ async def _bootstrap_resolve_stuck_round(
     else:
         entry["open_error"] = reason[:512]
     run.channels[idx] = entry
-    run.warnings.append(
-        f"Round {entry.get('round_index')}: stopped automatically — {reason}."
-    )
+    run.warnings.append(f"Round {entry.get('round_index')}: stopped automatically — {reason}.")
     return True
 
 
@@ -847,9 +822,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
 
         sat_per_vb = await _bootstrap_feerate_sat_vb()
 
-        _ok, conn_err = await lnd_service.connect_peer(
-            entry["peer_pubkey"], entry["peer_host"]
-        )
+        _ok, conn_err = await lnd_service.connect_peer(entry["peer_pubkey"], entry["peer_host"])
         if conn_err and "already connected" not in str(conn_err).lower():
             # Connect failure = transient (peer briefly offline) — retry a
             # bounded number of ticks, then escalate to the next peer so a
@@ -865,8 +838,12 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
                 entry["open_error"] = f"connect: {conn_err}"[:512]
                 run.channels[idx] = entry
                 await _audit_channel_open(
-                    db, run, _bootstrap_audit_entry(entry), idx,
-                    success=False, error_message=f"connect: {conn_err}",
+                    db,
+                    run,
+                    _bootstrap_audit_entry(entry),
+                    idx,
+                    success=False,
+                    error_message=f"connect: {conn_err}",
                 )
                 return
             run.channels[idx] = entry
@@ -882,20 +859,20 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
             attempts = int(entry.get("connect_attempts", 0)) + 1
             entry["connect_attempts"] = attempts
             if attempts < BOOTSTRAP_MAX_CONNECT_ATTEMPTS:
-                entry["open_error"] = (
-                    f"connect (retry {attempts}): peer did not come online"
-                )[:512]
+                entry["open_error"] = (f"connect (retry {attempts}): peer did not come online")[:512]
                 run.channels[idx] = entry
                 return
-            if not _bootstrap_switch_to_next_peer(
-                run, entry, "peer did not come online"
-            ):
+            if not _bootstrap_switch_to_next_peer(run, entry, "peer did not come online"):
                 entry["state"] = "open_failed"
                 entry["open_error"] = "connect: peer did not come online"[:512]
                 run.channels[idx] = entry
                 await _audit_channel_open(
-                    db, run, _bootstrap_audit_entry(entry), idx,
-                    success=False, error_message="connect: peer did not come online",
+                    db,
+                    run,
+                    _bootstrap_audit_entry(entry),
+                    idx,
+                    success=False,
+                    error_message="connect: peer did not come online",
                 )
                 return
             run.channels[idx] = entry
@@ -929,18 +906,11 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
 
                 shrinks = int(entry.get("reserve_shrink_attempts", 0)) + 1
                 entry["reserve_shrink_attempts"] = shrinks
-                new_cap = (
-                    int(entry.get("capacity_sats", 0))
-                    - BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN
-                )
-                max_shrinks = (
-                    BOOTSTRAP_MAX_ANCHOR_RESERVE // BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN
-                )
+                new_cap = int(entry.get("capacity_sats", 0)) - BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN
+                max_shrinks = BOOTSTRAP_MAX_ANCHOR_RESERVE // BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN
                 if new_cap >= PER_CHANNEL_FLOOR_SATS and shrinks <= max_shrinks:
                     entry["capacity_sats"] = new_cap
-                    entry["open_error"] = (
-                        f"resizing for LND anchor reserve (retry {shrinks})"
-                    )[:512]
+                    entry["open_error"] = (f"resizing for LND anchor reserve (retry {shrinks})")[:512]
                     run.channels[idx] = entry
                     return
                 # Can't fit even at the floor — fail the round cleanly rather
@@ -949,30 +919,34 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
                 entry["open_error"] = f"open: {open_err}"[:512]
                 run.channels[idx] = entry
                 await _audit_channel_open(
-                    db, run, _bootstrap_audit_entry(entry), idx,
-                    success=False, error_message=f"open: {open_err}",
+                    db,
+                    run,
+                    _bootstrap_audit_entry(entry),
+                    idx,
+                    success=False,
+                    error_message=f"open: {open_err}",
                 )
                 return
             if open_err and ("not online" in err_text or "not connected" in err_text):
                 attempts = int(entry.get("connect_attempts", 0)) + 1
                 entry["connect_attempts"] = attempts
                 if attempts < BOOTSTRAP_MAX_CONNECT_ATTEMPTS:
-                    entry["open_error"] = (
-                        f"open (retry {attempts}): peer not online yet"
-                    )[:512]
+                    entry["open_error"] = (f"open (retry {attempts}): peer not online yet")[:512]
                     run.channels[idx] = entry
                     return
             # Hard, pre-broadcast (no funds moved): try the next eligible
             # peer for this round (plan §7.5), else fail the round.
-            if not _bootstrap_switch_to_next_peer(
-                run, entry, f"open rejected ({open_err or 'no funding_txid'})"
-            ):
+            if not _bootstrap_switch_to_next_peer(run, entry, f"open rejected ({open_err or 'no funding_txid'})"):
                 entry["state"] = "open_failed"
                 entry["open_error"] = f"open: {open_err or 'no funding_txid'}"[:512]
                 run.channels[idx] = entry
                 await _audit_channel_open(
-                    db, run, _bootstrap_audit_entry(entry), idx,
-                    success=False, error_message=f"open: {open_err}",
+                    db,
+                    run,
+                    _bootstrap_audit_entry(entry),
+                    idx,
+                    success=False,
+                    error_message=f"open: {open_err}",
                 )
                 return
             run.channels[idx] = entry
@@ -991,9 +965,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
         # to commit mid-tick: sessions are ``expire_on_commit=False`` and a
         # concurrent tick that grabs the row now just sees ``open_pending``.
         await db.commit()
-        await _audit_channel_open(
-            db, run, _bootstrap_audit_entry(entry), idx, success=True
-        )
+        await _audit_channel_open(db, run, _bootstrap_audit_entry(entry), idx, success=True)
         return
 
     # ── open_pending: poll until the channel is active ──
@@ -1018,9 +990,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
             return  # transient
         match = None
         for ch in channels:
-            if (ch.get("remote_pubkey") or "").lower() == (
-                entry["peer_pubkey"] or ""
-            ).lower() and ch.get("active"):
+            if (ch.get("remote_pubkey") or "").lower() == (entry["peer_pubkey"] or "").lower() and ch.get("active"):
                 match = ch
                 break
         if match is None:
@@ -1055,9 +1025,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
                 f"Round {entry.get('round_index')}: channel opened but its drainable "
                 "amount fell below the Boltz minimum — kept as outbound."
             )
-            run.total_fees_sats = int(run.total_fees_sats or 0) + int(
-                entry.get("open_fee_sats") or 0
-            )
+            run.total_fees_sats = int(run.total_fees_sats or 0) + int(entry.get("open_fee_sats") or 0)
             return
 
         addr_result, addr_err = await lnd_service.new_address(address_type="p2wkh")
@@ -1104,8 +1072,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
             process_boltz_swap.delay(str(swap_row.id))
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "bootstrap: couldn't enqueue process_boltz_swap for %s: %s "
-                "(boltz recovery beat will pick it up)",
+                "bootstrap: couldn't enqueue process_boltz_swap for %s: %s (boltz recovery beat will pick it up)",
                 swap_row.id,
                 exc,
             )
@@ -1120,9 +1087,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
             entry["state"] = "open_active"  # lost the link — re-create swap
             run.channels[idx] = entry
             return
-        swap = (
-            await db.execute(select(BoltzSwap).where(BoltzSwap.id == UUID(swap_id)))
-        ).scalar_one_or_none()
+        swap = (await db.execute(select(BoltzSwap).where(BoltzSwap.id == UUID(swap_id)))).scalar_one_or_none()
         if swap is None:
             entry["state"] = "open_active"
             entry["swap_id"] = None
@@ -1160,11 +1125,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
             entry["state"] = "settled"
             run.channels[idx] = entry
             run.realized_inbound_sats = int(run.realized_inbound_sats or 0) + drain
-            run.total_fees_sats = (
-                int(run.total_fees_sats or 0)
-                + int(entry.get("open_fee_sats") or 0)
-                + swap_fee
-            )
+            run.total_fees_sats = int(run.total_fees_sats or 0) + int(entry.get("open_fee_sats") or 0) + swap_fee
             return
 
         if swap.status in (
@@ -1186,9 +1147,7 @@ async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
                 # Re-create a swap on the next tick.
                 entry["state"] = "open_active"
                 entry["swap_id"] = None
-                entry["swap_error"] = (
-                    f"drain attempt {attempts} failed ({swap.status.value}); retrying"
-                )[:512]
+                entry["swap_error"] = (f"drain attempt {attempts} failed ({swap.status.value}); retrying")[:512]
             run.channels[idx] = entry
             return
 
@@ -1222,10 +1181,10 @@ async def _bootstrap_maybe_start_round(db, run: ChannelMixRun) -> None:
         BOOTSTRAP_HEADROOM_SATS,
         BOOTSTRAP_MAX_ROUNDS,
         PER_CHANNEL_FLOOR_SATS,
+        _open_fee_sats,
         bootstrap_capacity_cap,
         bootstrap_drain_for_capacity,
     )
-    from app.services.channel_mix_planner import _open_fee_sats
     from app.services.lnd_service import lnd_service
 
     now = _utc_now()
@@ -1291,9 +1250,7 @@ async def _bootstrap_maybe_start_round(db, run: ChannelMixRun) -> None:
         # the user may top up. Enter / stay AWAITING_FUNDS until timeout.
         if _bootstrap_awaiting_timed_out(run, now):
             finalize_run(run, ChannelMixRunState.STOPPED_INSUFFICIENT)
-            run.warnings.append(
-                "Stopped — recyclable balance stayed below the next channel for too long."
-            )
+            run.warnings.append("Stopped — recyclable balance stayed below the next channel for too long.")
             return
         if run.state != ChannelMixRunState.AWAITING_FUNDS:
             _set_bootstrap_param(run, "awaiting_since", now.isoformat())
@@ -1304,18 +1261,13 @@ async def _bootstrap_maybe_start_round(db, run: ChannelMixRun) -> None:
     if (run.bootstrap_params or {}).get("awaiting_since"):
         _set_bootstrap_param(run, "awaiting_since", None)
 
-    drain_est = bootstrap_drain_for_capacity(
-        capacity, boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS
-    )
+    drain_est = bootstrap_drain_for_capacity(capacity, boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
     if drain_est < BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS:
         # The remaining balance is too small to drain by swap. Stop cleanly
         # and leave it on-chain (spendable) rather than opening a channel we
         # can't recycle.
         finalize_run(run, ChannelMixRunState.COMPLETE)
-        run.warnings.append(
-            "Reached the practical limit — the remaining balance can't be "
-            "drained by swap."
-        )
+        run.warnings.append("Reached the practical limit — the remaining balance can't be drained by swap.")
         return
 
     peer = _bootstrap_next_peer(run, settled)
@@ -1378,11 +1330,7 @@ async def _run_one_mix(run_id: UUID) -> dict[str, Any]:
     Workers that lose the race exit and re-queue via Celery's retry.
     """
     async with get_db_context() as db:
-        row_result = await db.execute(
-            select(ChannelMixRun)
-            .where(ChannelMixRun.id == run_id)
-            .with_for_update()
-        )
+        row_result = await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id).with_for_update())
         run = row_result.scalar_one_or_none()
         if run is None:
             return {"status": "missing"}
@@ -1424,16 +1372,11 @@ async def _run_one_mix(run_id: UUID) -> dict[str, Any]:
         #     is already promoted out of open_pending (and thus never
         #     hard-timeout-failed despite a successful open); and skips
         #     channels opened this very tick (see step 1).
-        await _resolve_stuck_parallel_channels(
-            db, run, skip_indices=opened_this_tick
-        )
+        await _resolve_stuck_parallel_channels(db, run, skip_indices=opened_this_tick)
 
         # 3) Issue seed swaps on channels now active.
         for idx in range(len(run.channels)):
-            if (
-                run.channels[idx]["seed_state"] == "queued"
-                and run.channels[idx]["open_state"] == "open_active"
-            ):
+            if run.channels[idx]["seed_state"] == "queued" and run.channels[idx]["open_state"] == "open_active":
                 await _seed_one_channel(db, run, idx)
 
         # 4) Roll up the run-wide state.

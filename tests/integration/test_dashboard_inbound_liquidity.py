@@ -791,13 +791,16 @@ class TestInitiateSuggestedRetry:
     def _bypass_csrf(self):
         with patch(
             "app.dashboard.api.check_csrf_token",
-            new_callable=AsyncMock, return_value="ok",
+            new_callable=AsyncMock,
+            return_value="ok",
         ):
             yield
 
     @pytest.mark.asyncio
     async def test_pinned_insufficient_returns_suggested_amount(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         # Channel spendable = local - reserve - unsettled - cap//100
         # = 200_000 - 1_000 - 0 - 2_000 = 197_000 sat. Submit an
@@ -813,7 +816,8 @@ class TestInitiateSuggestedRetry:
         }
         with patch(
             "app.dashboard.api.lnd_service.get_channels",
-            new_callable=AsyncMock, return_value=([chan], None),
+            new_callable=AsyncMock,
+            return_value=([chan], None),
         ):
             resp = await dashboard_client.post(
                 "/dashboard/api/cold-storage/initiate",
@@ -838,13 +842,14 @@ class TestInitiateSuggestedRetry:
         # And the suggestion must itself satisfy the buffer check when
         # re-checked — otherwise the retry would just re-reject.
         assert int(suggested * 1.03) <= 197_000, (
-            f"suggested {suggested} * 1.03 = {int(suggested * 1.03)} must "
-            f"fit inside available 197_000"
+            f"suggested {suggested} * 1.03 = {int(suggested * 1.03)} must fit inside available 197_000"
         )
 
     @pytest.mark.asyncio
     async def test_unpinned_insufficient_returns_suggested_amount(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         # Unpinned: backend reads the wallet's total local_balance_sat
         # (not a per-channel value). Same buffer math applies.

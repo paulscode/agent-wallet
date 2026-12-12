@@ -15,7 +15,6 @@ planner suite can't reach end-to-end:
 
 from __future__ import annotations
 
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -142,7 +141,9 @@ def _two_channel_run() -> ChannelMixRun:
 class TestExecutorRollup:
     @pytest.mark.asyncio
     async def test_failed_open_promotes_seed_to_skipped(
-        self, monkeypatch, session_factory,
+        self,
+        monkeypatch,
+        session_factory,
     ):
         """When an open fails, the executor must mark the seed slot
         ``skipped`` so the run can reach a terminal state."""
@@ -159,7 +160,9 @@ class TestExecutorRollup:
 
         fake_lnd = _FakeLnd({"aa" * 33: "open_fail", "bb" * 33: "open_fail"})
         monkeypatch.setattr(
-            "app.services.lnd_service.lnd_service", fake_lnd, raising=False,
+            "app.services.lnd_service.lnd_service",
+            fake_lnd,
+            raising=False,
         )
 
         # Patch ``get_db_context`` so the executor uses our session
@@ -172,17 +175,15 @@ class TestExecutorRollup:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as session:
-            row = (
-                await session.execute(
-                    select(ChannelMixRun).where(ChannelMixRun.id == run_id)
-                )
-            ).scalar_one()
+            row = (await session.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         # Both opens failed → run rolls up to partial_failure (zero
         # active + at least one failed).
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
@@ -194,7 +195,9 @@ class TestExecutorRollup:
 
     @pytest.mark.asyncio
     async def test_mixed_open_results_yield_partial_failure(
-        self, monkeypatch, session_factory,
+        self,
+        monkeypatch,
+        session_factory,
     ):
         """One open succeeds, one fails → partial_failure with the
         successful channel reaching open_active + seeded."""
@@ -224,7 +227,9 @@ class TestExecutorRollup:
 
         fake_lnd = _FakeLnd({"aa" * 33: "open_ok", "bb" * 33: "open_fail"})
         monkeypatch.setattr(
-            "app.services.lnd_service.lnd_service", fake_lnd, raising=False,
+            "app.services.lnd_service.lnd_service",
+            fake_lnd,
+            raising=False,
         )
 
         from contextlib import asynccontextmanager
@@ -235,17 +240,15 @@ class TestExecutorRollup:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as session:
-            row = (
-                await session.execute(
-                    select(ChannelMixRun).where(ChannelMixRun.id == run_id)
-                )
-            ).scalar_one()
+            row = (await session.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
         # First channel: open succeeded, became active, then seeded.
         assert row.channels[0]["open_state"] == "open_active"
@@ -296,8 +299,7 @@ class _StuckParallelLnd:
     async def list_peer_pubkeys(self):
         return set(self.connected), None
 
-    async def open_channel(self, node_pubkey_hex, local_funding_amount,
-                           sat_per_vbyte=None, push_sat=0, private=False):
+    async def open_channel(self, node_pubkey_hex, local_funding_amount, sat_per_vbyte=None, push_sat=0, private=False):
         self.active_pubkeys.append(node_pubkey_hex)
         return ({"funding_txid": "ab" * 32, "output_index": 0}, None)
 
@@ -307,12 +309,8 @@ class _StuckParallelLnd:
 
     async def get_pending_channels_detail(self):
         if self.dead:
-            return ([{"type": "force_closing",
-                      "channel_point": "ab" * 32 + ":0",
-                      "remote_node_pub": "aa" * 33}], None)
-        return ([{"type": "pending_open",
-                  "channel_point": "ab" * 32 + ":0",
-                  "remote_node_pub": "aa" * 33}], None)
+            return ([{"type": "force_closing", "channel_point": "ab" * 32 + ":0", "remote_node_pub": "aa" * 33}], None)
+        return ([{"type": "pending_open", "channel_point": "ab" * 32 + ":0", "remote_node_pub": "aa" * 33}], None)
 
     async def new_address(self, address_type: str = "p2wkh"):
         return {"address": "bc1qstub"}, None
@@ -323,9 +321,7 @@ class TestParallelAutoResolution:
     confirmed-dead or past the per-wait hard backstop (recovery plan §3)."""
 
     @pytest.mark.asyncio
-    async def test_confirmed_dead_parallel_channel_fails(
-        self, monkeypatch, session_factory
-    ):
+    async def test_confirmed_dead_parallel_channel_fails(self, monkeypatch, session_factory):
         from contextlib import asynccontextmanager
 
         from app.tasks import channel_mix_tasks as cmix
@@ -339,7 +335,8 @@ class TestParallelAutoResolution:
 
         monkeypatch.setattr(
             "app.services.lnd_service.lnd_service",
-            _StuckParallelLnd(dead=True), raising=False,
+            _StuckParallelLnd(dead=True),
+            raising=False,
         )
 
         @asynccontextmanager
@@ -348,7 +345,9 @@ class TestParallelAutoResolution:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
         # Tick 1 opens the channel (→ open_pending). The confirmed-dead
@@ -357,24 +356,18 @@ class TestParallelAutoResolution:
         # registered the funding tx yet). Tick 2 detects it force-closing.
         await cmix._run_one_mix(run_id)
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["open_state"] == "open_pending"
 
         await cmix._run_one_mix(run_id)
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["open_state"] == "open_failed"
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
         assert row.completed_at is not None
 
     @pytest.mark.asyncio
-    async def test_slow_parallel_channel_not_failed(
-        self, monkeypatch, session_factory
-    ):
+    async def test_slow_parallel_channel_not_failed(self, monkeypatch, session_factory):
         from contextlib import asynccontextmanager
 
         from app.tasks import channel_mix_tasks as cmix
@@ -388,7 +381,8 @@ class TestParallelAutoResolution:
 
         monkeypatch.setattr(
             "app.services.lnd_service.lnd_service",
-            _StuckParallelLnd(dead=False), raising=False,
+            _StuckParallelLnd(dead=False),
+            raising=False,
         )
 
         @asynccontextmanager
@@ -397,23 +391,21 @@ class TestParallelAutoResolution:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         # Still pending (alive-but-slow), fresh wait → not failed.
         assert row.channels[0]["open_state"] == "open_pending"
         assert row.state == ChannelMixRunState.IN_PROGRESS
 
     @pytest.mark.asyncio
-    async def test_hard_timeout_fails_parallel_channel(
-        self, monkeypatch, session_factory
-    ):
+    async def test_hard_timeout_fails_parallel_channel(self, monkeypatch, session_factory):
         """A parallel open_pending wait older than the per-wait backstop is
         failed even when the channel isn't confirmed-dead."""
         from contextlib import asynccontextmanager
@@ -433,8 +425,7 @@ class TestParallelAutoResolution:
             entry["open_txid"] = "ab" * 32
             entry["open_output_index"] = 0
             entry["open_pending_since"] = (
-                datetime.now(timezone.utc)
-                - timedelta(minutes=CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES + 60)
+                datetime.now(timezone.utc) - timedelta(minutes=CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES + 60)
             ).isoformat()
             run.channels[0] = entry
             s.add(run)
@@ -445,7 +436,8 @@ class TestParallelAutoResolution:
         # Channel is alive-but-slow (pending_open) → only the timeout fails it.
         monkeypatch.setattr(
             "app.services.lnd_service.lnd_service",
-            _StuckParallelLnd(dead=False), raising=False,
+            _StuckParallelLnd(dead=False),
+            raising=False,
         )
 
         @asynccontextmanager
@@ -454,15 +446,15 @@ class TestParallelAutoResolution:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["open_state"] == "open_failed"
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
 
@@ -476,7 +468,9 @@ class TestExecutorAuditLog:
 
     @pytest.mark.asyncio
     async def test_audit_rows_emitted_for_open_and_failure(
-        self, monkeypatch, session_factory,
+        self,
+        monkeypatch,
+        session_factory,
     ):
         from contextlib import asynccontextmanager
 
@@ -507,7 +501,9 @@ class TestExecutorAuditLog:
         # both the success and the failure audit paths.
         fake_lnd = _FakeLnd({"aa" * 33: "open_ok", "bb" * 33: "open_fail"})
         monkeypatch.setattr(
-            "app.services.lnd_service.lnd_service", fake_lnd, raising=False,
+            "app.services.lnd_service.lnd_service",
+            fake_lnd,
+            raising=False,
         )
 
         @asynccontextmanager
@@ -516,27 +512,21 @@ class TestExecutorAuditLog:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as session:
             audit_rows = list(
-                (
-                    await session.execute(
-                        select(AuditLog).where(AuditLog.action == "channel_mix_open")
-                    )
-                )
-                .scalars()
-                .all()
+                (await session.execute(select(AuditLog).where(AuditLog.action == "channel_mix_open"))).scalars().all()
             )
 
         # Exactly two audit rows — one per channel-open attempt.
         assert len(audit_rows) == 2
-        by_pubkey = {
-            row.details.get("peer_pubkey"): row for row in audit_rows
-        }
+        by_pubkey = {row.details.get("peer_pubkey"): row for row in audit_rows}
         # Success row — capacity reported, no error.
         ok_row = by_pubkey["aa" * 33]
         assert ok_row.success is True
@@ -559,7 +549,9 @@ class TestRecoverChannelMixRuns:
 
     @pytest.mark.asyncio
     async def test_re_enqueues_only_non_terminal_runs(
-        self, monkeypatch, session_factory,
+        self,
+        monkeypatch,
+        session_factory,
     ):
         from contextlib import asynccontextmanager
         from unittest.mock import patch
@@ -602,12 +594,12 @@ class TestRecoverChannelMixRuns:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
-        with patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
+        with patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay:
             result = await cmix._run_recover_mix_runs()
 
         assert result == {"recovered": 2}
@@ -617,7 +609,9 @@ class TestRecoverChannelMixRuns:
 
     @pytest.mark.asyncio
     async def test_no_runs_returns_zero_recovered(
-        self, monkeypatch, session_factory,
+        self,
+        monkeypatch,
+        session_factory,
     ):
         """Empty table → no enqueue work → the task returns cleanly."""
         from contextlib import asynccontextmanager
@@ -631,12 +625,12 @@ class TestRecoverChannelMixRuns:
                 yield s
 
         monkeypatch.setattr(
-            "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False,
+            "app.tasks.channel_mix_tasks.get_db_context",
+            fake_ctx,
+            raising=False,
         )
 
-        with patch(
-            "app.tasks.channel_mix_tasks.process_channel_mix_run.delay"
-        ) as mock_delay:
+        with patch("app.tasks.channel_mix_tasks.process_channel_mix_run.delay") as mock_delay:
             result = await cmix._run_recover_mix_runs()
 
         assert result == {"recovered": 0}

@@ -807,8 +807,10 @@ class TestAdvanceSwap:
                 return_value=None,
             ),
             patch.object(
-                svc, "get_lockup_transaction",
-                new_callable=AsyncMock, return_value=(None, "skip claim path"),
+                svc,
+                "get_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=(None, "skip claim path"),
             ),
         ):
             result_swap, _err = await svc.advance_swap(db_session, swap)
@@ -821,7 +823,8 @@ class TestAdvanceSwap:
 
     @pytest.mark.asyncio
     async def test_transaction_mempool_does_not_overwrite_existing_lockup_txid(
-        self, db_session,
+        self,
+        db_session,
     ):
         """Idempotence: if the swap row already has a lockup_txid (e.g.
         from a previous tick), a subsequent tick must NOT overwrite it.
@@ -849,8 +852,10 @@ class TestAdvanceSwap:
                 return_value=None,
             ),
             patch.object(
-                svc, "get_lockup_transaction",
-                new_callable=AsyncMock, return_value=(None, "skip claim path"),
+                svc,
+                "get_lockup_transaction",
+                new_callable=AsyncMock,
+                return_value=(None, "skip claim path"),
             ),
         ):
             result_swap, _err = await svc.advance_swap(db_session, swap)
@@ -2927,7 +2932,6 @@ class TestRetryUnilateralClaim:
         assert txid == "uni_txid"
 
 
-
 class TestUnilateralRefundSubmarine:
     """Post-timeout unilateral (script-path) submarine refund.
 
@@ -3106,9 +3110,7 @@ class TestUnilateralRefundSubmarine:
         svc = BoltzSwapService()
         swap = self._make_swap()
         with patch.object(svc, "get_submarine_lockup_transaction", new_callable=AsyncMock) as mock_lockup:
-            txid, err = await svc.unilateral_refund_submarine(
-                swap, refund_address="bcrt1qrefund", btc_tip_height=None
-            )
+            txid, err = await svc.unilateral_refund_submarine(swap, refund_address="bcrt1qrefund", btc_tip_height=None)
         assert txid is None
         assert "tip is unavailable" in err.lower()
         mock_lockup.assert_not_called()

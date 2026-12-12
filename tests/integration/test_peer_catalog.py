@@ -139,7 +139,9 @@ class TestV1Endpoint:
 
     @pytest.mark.asyncio
     async def test_peer_entries_carry_every_field_consumers_rely_on(
-        self, v1_app_client, monkeypatch,
+        self,
+        v1_app_client,
+        monkeypatch,
     ):
         monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
         resp = await v1_app_client.get("/v1/peer-catalog/small-channel")
@@ -162,7 +164,9 @@ class TestV1Endpoint:
 
     @pytest.mark.asyncio
     async def test_recommended_default_starred_peers_visible(
-        self, v1_app_client, monkeypatch,
+        self,
+        v1_app_client,
+        monkeypatch,
     ):
         monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
         resp = await v1_app_client.get("/v1/peer-catalog/small-channel")
@@ -172,7 +176,9 @@ class TestV1Endpoint:
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_feature_flag_off(
-        self, v1_app_client, monkeypatch,
+        self,
+        v1_app_client,
+        monkeypatch,
     ):
         monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
         monkeypatch.setattr(settings, "small_channel_peer_catalog_enabled", False)
@@ -187,7 +193,9 @@ class TestV1Endpoint:
 
     @pytest.mark.asyncio
     async def test_returns_empty_on_non_mainnet_network(
-        self, v1_app_client, monkeypatch,
+        self,
+        v1_app_client,
+        monkeypatch,
     ):
         monkeypatch.setattr(settings, "bitcoin_network", "regtest")
         resp = await v1_app_client.get("/v1/peer-catalog/small-channel")
@@ -208,7 +216,10 @@ class TestDashboardWrapper:
 
     @pytest.mark.asyncio
     async def test_returns_same_shape_as_v1_endpoint(
-        self, dashboard_app_client, auth_cookies, monkeypatch,
+        self,
+        dashboard_app_client,
+        auth_cookies,
+        monkeypatch,
     ):
         monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
         resp = await dashboard_app_client.get("/dashboard/api/peer-catalog/small-channel")
@@ -229,7 +240,10 @@ class TestDashboardWrapper:
 
     @pytest.mark.asyncio
     async def test_honors_feature_flag(
-        self, dashboard_app_client, auth_cookies, monkeypatch,
+        self,
+        dashboard_app_client,
+        auth_cookies,
+        monkeypatch,
     ):
         monkeypatch.setattr(settings, "small_channel_peer_catalog_enabled", False)
         resp = await dashboard_app_client.get("/dashboard/api/peer-catalog/small-channel")

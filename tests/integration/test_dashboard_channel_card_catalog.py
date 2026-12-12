@@ -94,7 +94,8 @@ class TestChannelCardJSHelpers:
         # The next ``_ensureSmallChannelPeerCatalog`` after ``fetchAll``'s
         # opening brace should land inside the function body.
         next_call_idx = dashboard_js_text.find(
-            "_ensureSmallChannelPeerCatalog", fetch_all_idx,
+            "_ensureSmallChannelPeerCatalog",
+            fetch_all_idx,
         )
         assert next_call_idx > 0, "catalog fetch not wired into fetchAll()"
         # And it should land within ~5,000 chars so we know it's in the
@@ -134,12 +135,12 @@ class TestChannelCardTemplate:
         # CSP-safe rendering: every user-facing string in the tooltip
         # body MUST flow through ``x-text`` (which sets ``textContent``).
         # Catch any accidental ``x-html`` reintroduction.
-        assert "x-html=\"channelPeerCatalogInfo" not in dashboard_html_text
-        assert "x-html=\"channelPeer" not in dashboard_html_text
+        assert 'x-html="channelPeerCatalogInfo' not in dashboard_html_text
+        assert 'x-html="channelPeer' not in dashboard_html_text
 
     def test_tooltip_closes_on_escape(self, dashboard_html_text: str) -> None:
         # The tooltip block binds Esc to ``closeChannelInfo()``.
-        assert "@keydown.escape.window=\"closeChannelInfo()\"" in dashboard_html_text
+        assert '@keydown.escape.window="closeChannelInfo()"' in dashboard_html_text
 
     def test_tooltip_closes_on_outside_click(self, dashboard_html_text: str) -> None:
         # Outside-click handler is bound; the close fires only when
@@ -270,7 +271,9 @@ class TestChannelCardRenderSnapshot:
 
     @pytest.mark.asyncio
     async def test_channels_endpoint_returns_remote_pubkey_for_catalog_lookup(
-        self, dashboard_client, auth_cookies,
+        self,
+        dashboard_client,
+        auth_cookies,
     ):
         # The JS picker reads ``ch.remote_pubkey`` (active) and
         # ``ch.remote_node_pub`` (pending) and runs the catalog lookup

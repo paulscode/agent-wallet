@@ -18,6 +18,7 @@ those hubs is highly likely routable from Ocean.
 Output: ``/data/probe/candidates.json``. Self-contained (Python stdlib
 only — no requests/httpx dependencies).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -30,7 +31,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-
 
 # Known pubkeys to skip even if they appear well-connected, beyond
 # what the disabled-outbound filter catches. Self-rejecting nodes,
@@ -82,21 +82,15 @@ def make_lnd_client() -> tuple[str, dict[str, str], ssl.SSLContext]:
     of ``(rest_url, headers, ssl_context)`` ready for urllib calls."""
     pid = find_uvicorn_pid()
     if pid is None:
-        sys.exit(
-            "uvicorn (api) process not found — is the wallet running?"
-        )
+        sys.exit("uvicorn (api) process not found — is the wallet running?")
     env = load_env_from_pid(pid)
     rest_url = env.get("LND_REST_URL")
     mac = env.get("LND_MACAROON_HEX")
     tls_b64 = env.get("LND_TLS_CERT")
     if not (rest_url and mac and tls_b64):
-        sys.exit(
-            "LND_REST_URL / LND_MACAROON_HEX / LND_TLS_CERT not in api env"
-        )
+        sys.exit("LND_REST_URL / LND_MACAROON_HEX / LND_TLS_CERT not in api env")
     pem = base64.b64decode(tls_b64).decode("utf-8")
-    cert_file = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".pem", delete=False
-    )
+    cert_file = tempfile.NamedTemporaryFile(mode="w", suffix=".pem", delete=False)
     cert_file.write(pem)
     cert_file.close()
     ctx = ssl.create_default_context(cafile=cert_file.name)
@@ -109,8 +103,12 @@ def make_lnd_client() -> tuple[str, dict[str, str], ssl.SSLContext]:
 
 
 def lnd_get(
-    rest_url: str, headers: dict[str, str], ctx: ssl.SSLContext, path: str,
-    *, timeout: int = 120,
+    rest_url: str,
+    headers: dict[str, str],
+    ctx: ssl.SSLContext,
+    path: str,
+    *,
+    timeout: int = 120,
 ) -> dict:
     req = urllib.request.Request(rest_url + path, headers=headers)
     with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
@@ -151,35 +149,44 @@ def pick_address(addresses: list[dict]) -> tuple[str | None, bool]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "--out", default="/data/probe/candidates.json",
+        "--out",
+        default="/data/probe/candidates.json",
         help="output path (default: /data/probe/candidates.json)",
     )
     ap.add_argument(
-        "--top-n", type=int, default=150,
+        "--top-n",
+        type=int,
+        default=150,
         help="how many candidates to keep (default: 150)",
     )
     ap.add_argument(
-        "--min-chan-count", type=int, default=30,
+        "--min-chan-count",
+        type=int,
+        default=30,
         help="exclude nodes with fewer than N channels (default: 30)",
     )
     ap.add_argument(
-        "--hub-count", type=int, default=20,
-        help="number of top-by-channel-count nodes to treat as 'hubs' for "
-             "the connectivity bonus (default: 20)",
+        "--hub-count",
+        type=int,
+        default=20,
+        help="number of top-by-channel-count nodes to treat as 'hubs' for the connectivity bonus (default: 20)",
     )
     ap.add_argument(
-        "--include-tor-only", action="store_true",
+        "--include-tor-only",
+        action="store_true",
         help="keep nodes whose only address is .onion. Default skips "
-             "them since Ocean-side routability through Tor is unreliable.",
+        "them since Ocean-side routability through Tor is unreliable.",
     )
     ap.add_argument(
-        "--max-disabled-outbound-ratio", type=float, default=0.50,
+        "--max-disabled-outbound-ratio",
+        type=float,
+        default=0.50,
         help="exclude nodes whose own OUTBOUND policy is disabled on "
-             "more than this fraction of their channels (default: 0.50). "
-             "Catches 'accepts opens, won't route' nodes like 1ML.com "
-             "node ALPHA (82%% disabled outbound on 2026-06-27) that "
-             "pass every well-connected heuristic but refuse to forward "
-             "HTLCs outward. Set to 1.0 to disable the filter entirely.",
+        "more than this fraction of their channels (default: 0.50). "
+        "Catches 'accepts opens, won't route' nodes like 1ML.com "
+        "node ALPHA (82%% disabled outbound on 2026-06-27) that "
+        "pass every well-connected heuristic but refuse to forward "
+        "HTLCs outward. Set to 1.0 to disable the filter entirely.",
     )
     args = ap.parse_args()
 
@@ -190,7 +197,7 @@ def main() -> int:
     info = lnd_get(rest_url, headers, ctx, "/v1/getinfo", timeout=30)
     our_pubkey = info.get("identity_pubkey", "")
     print(
-        f"      our_pubkey = {our_pubkey[:16]}… alias = {info.get('alias','')!r}",
+        f"      our_pubkey = {our_pubkey[:16]}… alias = {info.get('alias', '')!r}",
         file=sys.stderr,
     )
 
@@ -261,10 +268,7 @@ def main() -> int:
     top_hub_set = {n["pubkey"] for n in all_nodes[: args.hub_count]}
     print(
         f"      top-{args.hub_count} hubs identified — top 3: "
-        + ", ".join(
-            f"{n['alias']!r}({n['chan_count']} chans)"
-            for n in all_nodes[:3]
-        ),
+        + ", ".join(f"{n['alias']!r}({n['chan_count']} chans)" for n in all_nodes[:3]),
         file=sys.stderr,
     )
 
@@ -303,31 +307,28 @@ def main() -> int:
         # of their POLICY-PUBLISHED edges is treated as non-routing
         # and dropped.
         pol_total = n["out_enabled"] + n["out_disabled"]
-        out_disabled_ratio = (
-            n["out_disabled"] / pol_total if pol_total > 0 else 0.0
-        )
-        if (
-            pol_total > 0
-            and out_disabled_ratio > args.max_disabled_outbound_ratio
-        ):
+        out_disabled_ratio = n["out_disabled"] / pol_total if pol_total > 0 else 0.0
+        if pol_total > 0 and out_disabled_ratio > args.max_disabled_outbound_ratio:
             skipped_non_routing += 1
             continue
         hub = hub_conn.get(pk, 0)
         capacity_btc = n["capacity_sat"] / 100_000_000
         score = hub * 100 + n["chan_count"] + capacity_btc
-        candidates.append({
-            "pubkey": pk,
-            "alias": n["alias"],
-            "address": addr,
-            "is_clearnet": is_clearnet,
-            "chan_count": n["chan_count"],
-            "capacity_sat": n["capacity_sat"],
-            "top_hub_connections": hub,
-            "out_enabled": n["out_enabled"],
-            "out_disabled": n["out_disabled"],
-            "out_disabled_ratio": round(out_disabled_ratio, 3),
-            "score": round(score, 1),
-        })
+        candidates.append(
+            {
+                "pubkey": pk,
+                "alias": n["alias"],
+                "address": addr,
+                "is_clearnet": is_clearnet,
+                "chan_count": n["chan_count"],
+                "capacity_sat": n["capacity_sat"],
+                "top_hub_connections": hub,
+                "out_enabled": n["out_enabled"],
+                "out_disabled": n["out_disabled"],
+                "out_disabled_ratio": round(out_disabled_ratio, 3),
+                "score": round(score, 1),
+            }
+        )
     if skipped_non_routing:
         print(
             f"      skipped {skipped_non_routing} non-routing nodes "
@@ -357,12 +358,12 @@ def main() -> int:
         f"\nwrote {len(candidates)} candidates → {args.out}",
         file=sys.stderr,
     )
-    print(f"\ntop 10 by composite score:", file=sys.stderr)
+    print("\ntop 10 by composite score:", file=sys.stderr)
     for i, c in enumerate(candidates[:10], 1):
         print(
             f"  {i:2}. {c['alias']!r:<28}  "
             f"chans={c['chan_count']:>4}  "
-            f"cap={c['capacity_sat']/1e8:>6.2f}BTC  "
+            f"cap={c['capacity_sat'] / 1e8:>6.2f}BTC  "
             f"hub_conn={c['top_hub_connections']:>3}  "
             f"out_disabled={c['out_disabled_ratio']:>4.0%}  "
             f"score={c['score']:>7.1f}",

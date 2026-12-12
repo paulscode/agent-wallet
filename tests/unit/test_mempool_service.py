@@ -71,7 +71,9 @@ class TestMempoolFeeService:
 
         svc = MempoolFeeService()
 
-        with patch("app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_response):
+        with patch(
+            "app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_response
+        ):
             result, error = await svc.get_recommended_fees()
 
         assert result is not None
@@ -210,7 +212,9 @@ class TestMempoolFeeService:
         )
 
         svc = MempoolFeeService()
-        with patch("app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_response):
+        with patch(
+            "app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_response
+        ):
             result, error = await svc.get_recommended_fees()
 
         assert result["fastestFee"] == 75
@@ -503,7 +507,9 @@ class TestBlockHeight:
         )
 
         svc = MempoolFeeService()
-        with patch("app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_response):
+        with patch(
+            "app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_response
+        ):
             result, error = await svc.get_block_tip_height()
 
         assert result == 800123
@@ -514,7 +520,11 @@ class TestBlockHeight:
         from app.services.mempool_fee_service import MempoolFeeService
 
         svc = MempoolFeeService()
-        with patch("app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, side_effect=httpx.ConnectError("offline")):
+        with patch(
+            "app.services.chain.mempool_http.request_capped",
+            new_callable=AsyncMock,
+            side_effect=httpx.ConnectError("offline"),
+        ):
             result, error = await svc.get_block_tip_height()
 
         assert result is None
@@ -542,7 +552,9 @@ class TestBlockHeight:
         }
 
         svc = MempoolFeeService()
-        with patch("app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_hash_response):
+        with patch(
+            "app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, return_value=mock_hash_response
+        ):
             with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(mock_block, None)):
                 result, error = await svc.get_block_by_height(800000)
 
@@ -711,7 +723,11 @@ class TestFeeEdgeCases:
         from app.services.mempool_fee_service import MempoolFeeService
 
         svc = MempoolFeeService()
-        with patch("app.services.chain.mempool_http.request_capped", new_callable=AsyncMock, side_effect=httpx.ConnectError("offline")):
+        with patch(
+            "app.services.chain.mempool_http.request_capped",
+            new_callable=AsyncMock,
+            side_effect=httpx.ConnectError("offline"),
+        ):
             result, error = await svc.get_block_by_height(800000)
         assert result is None
         assert "Block-height lookup failed" in error

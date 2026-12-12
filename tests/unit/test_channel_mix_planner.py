@@ -21,8 +21,6 @@ out the resulting :class:`Plan` shape. Coverage:
 
 from __future__ import annotations
 
-from typing import Optional
-
 import pytest
 
 from app.services.channel_mix_planner import (
@@ -32,11 +30,7 @@ from app.services.channel_mix_planner import (
     FEE_SPIKE_CUSHION_FLOOR_SATS,
     FUTURE_CHANNEL_SLOT_SATS,
     MAX_CHANNELS_PER_PLAN,
-    MULTI_CHANNEL_MIN_SATS,
     PER_CHANNEL_FLOOR_SATS,
-    VBYTES_PER_CHANNEL_OPEN,
-    Breakdown,
-    Plan,
     _peer_weight,
     allocate_capacity,
     close_reserve_sats,
@@ -76,7 +70,7 @@ class TestDeriveChannelCount:
     def test_one_channel_per_floor_slice(self):
         # Robustness-first: spread across providers, one per 150k slice.
         assert derive_channel_count(300_000) == 2
-        assert derive_channel_count(500_000) == 3   # was 1 under the old rule
+        assert derive_channel_count(500_000) == 3  # was 1 under the old rule
         assert derive_channel_count(600_000) == 4
         assert derive_channel_count(900_000) == 6
 
@@ -153,10 +147,7 @@ class TestPlanBufferMath:
         assert len(plan.per_channel) == MAX_CHANNELS_PER_PLAN
 
         # ``minimum_sats = capacity + medium-priority open fees``.
-        expected_min = (
-            plan.breakdown.channel_capacity_sats
-            + plan.breakdown.open_fees_sats
-        )
+        expected_min = plan.breakdown.channel_capacity_sats + plan.breakdown.open_fees_sats
         assert plan.minimum_sats == expected_min
 
         # ``recommended_sats = minimum + close-reserve + fee-spike + future-slot``.
@@ -196,8 +187,7 @@ class TestPlanBufferMath:
         assert small.breakdown.close_reserve_sats == CLOSE_RESERVE_FIRST_CHANNEL_SATS
         assert big.breakdown.close_reserve_sats == close_reserve_sats(n_big)
         assert big.breakdown.close_reserve_sats == (
-            CLOSE_RESERVE_FIRST_CHANNEL_SATS
-            + (n_big - 1) * CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS
+            CLOSE_RESERVE_FIRST_CHANNEL_SATS + (n_big - 1) * CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS
         )
         # Sub-linear: strictly less than naive per-channel × count.
         assert big.breakdown.close_reserve_sats < n_big * CLOSE_RESERVE_FIRST_CHANNEL_SATS
@@ -273,10 +263,7 @@ class TestPlanPeerSelection:
             fee_oracle=_stub_oracle(medium=10.0, high=15.0),
             boltz_available=True,
         )
-        starred = [
-            ch for ch in plan.per_channel
-            if "recommended_default" in ch.peer.tags
-        ]
+        starred = [ch for ch in plan.per_channel if "recommended_default" in ch.peer.tags]
         assert starred, "recommended_diverse must include at least one ⭐ peer"
 
     @pytest.mark.asyncio
@@ -466,12 +453,8 @@ class TestCloseReserveSubLinear:
     def test_values(self):
         assert close_reserve_sats(0) == 0
         assert close_reserve_sats(1) == CLOSE_RESERVE_FIRST_CHANNEL_SATS
-        assert close_reserve_sats(2) == (
-            CLOSE_RESERVE_FIRST_CHANNEL_SATS + CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS
-        )
-        assert close_reserve_sats(6) == (
-            CLOSE_RESERVE_FIRST_CHANNEL_SATS + 5 * CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS
-        )
+        assert close_reserve_sats(2) == (CLOSE_RESERVE_FIRST_CHANNEL_SATS + CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS)
+        assert close_reserve_sats(6) == (CLOSE_RESERVE_FIRST_CHANNEL_SATS + 5 * CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS)
 
     def test_sub_linear(self):
         # 6 channels reserves strictly less than 6× the per-channel amount.
@@ -484,12 +467,8 @@ class TestWeightedRandomSelection:
 
     def test_seeded_selection_is_deterministic(self):
         seed = b"\x11" * 32
-        a, _ = select_peers(
-            network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed
-        )
-        b, _ = select_peers(
-            network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed
-        )
+        a, _ = select_peers(network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed)
+        b, _ = select_peers(network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed)
         assert self._pubkeys(a) == self._pubkeys(b)
         assert len(a) == 6
 
@@ -508,9 +487,7 @@ class TestWeightedRandomSelection:
                 network="bitcoin",
                 peer_mix_mode="cheapest_only",
             )
-            chosen, _ = select_peers(
-                network="bitcoin", channel_count=6, mode="cheapest_only", rng_seed=seed
-            )
+            chosen, _ = select_peers(network="bitcoin", channel_count=6, mode="cheapest_only", rng_seed=seed)
             sets.add(frozenset(self._pubkeys(chosen)))
         # Many distinct selections across installs (decentralisation).
         assert len(sets) >= 5
@@ -554,12 +531,8 @@ class TestWeightedRandomSelectionDefault:
     def test_default_mode_diverges_across_wallets(self):
         sets = set()
         for i in range(40):
-            seed = peer_selection_seed(
-                secret=f"wallet-{i}", network="bitcoin", peer_mix_mode="recommended_diverse"
-            )
-            chosen, _ = select_peers(
-                network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed
-            )
+            seed = peer_selection_seed(secret=f"wallet-{i}", network="bitcoin", peer_mix_mode="recommended_diverse")
+            chosen, _ = select_peers(network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed)
             sets.add(self._pubkeys(chosen))
         # Strong spread for the default mode (empirically ~28 over 40).
         assert len(sets) >= 10
@@ -570,12 +543,8 @@ class TestWeightedRandomSelectionDefault:
         starred = {p.node_id_hex for p in recommended_defaults(network="bitcoin")}
         assert starred  # sanity
         for i in range(8):
-            seed = peer_selection_seed(
-                secret=f"w{i}", network="bitcoin", peer_mix_mode="recommended_diverse"
-            )
-            chosen, _ = select_peers(
-                network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed
-            )
+            seed = peer_selection_seed(secret=f"w{i}", network="bitcoin", peer_mix_mode="recommended_diverse")
+            chosen, _ = select_peers(network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed)
             assert any(p.node_id_hex in starred for p in chosen), (
                 "every selection must still include at least one vetted ⭐ peer"
             )
@@ -583,15 +552,9 @@ class TestWeightedRandomSelectionDefault:
     def test_funding_more_does_not_reshuffle_earlier_channels(self):
         # Same wallet (seed), a 2-channel pick must be a subset of the
         # 6-channel pick — funding more only *adds* channels.
-        seed = peer_selection_seed(
-            secret="stable-wallet", network="bitcoin", peer_mix_mode="recommended_diverse"
-        )
-        two, _ = select_peers(
-            network="bitcoin", channel_count=2, mode="recommended_diverse", rng_seed=seed
-        )
-        six, _ = select_peers(
-            network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed
-        )
+        seed = peer_selection_seed(secret="stable-wallet", network="bitcoin", peer_mix_mode="recommended_diverse")
+        two, _ = select_peers(network="bitcoin", channel_count=2, mode="recommended_diverse", rng_seed=seed)
+        six, _ = select_peers(network="bitcoin", channel_count=6, mode="recommended_diverse", rng_seed=seed)
         assert self._pubkeys(two).issubset(self._pubkeys(six))
 
 

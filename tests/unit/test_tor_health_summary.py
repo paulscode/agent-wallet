@@ -82,7 +82,10 @@ class TestTorHealthVerdict:
     def test_unknown_values_do_not_penalise(self):
         # null bootstrap / "unknown" liveness / null circuit with a closed
         # breaker should read as OK, not a false alarm.
-        assert tor_health_tone(_healthy(bootstrap_progress=None, network_liveness="unknown", circuit_established=None)) == "ok"
+        assert (
+            tor_health_tone(_healthy(bootstrap_progress=None, network_liveness="unknown", circuit_established=None))
+            == "ok"
+        )
 
     def test_split_mode_uses_worst_pool(self):
         d = _healthy(tor_split_mode_enabled=True, tor_breaker_state="closed", tor_lnd_breaker_state="open")

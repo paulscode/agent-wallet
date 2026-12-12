@@ -42,6 +42,7 @@ def test_quote_cache_signing_key_gate_accepts_configured_key(monkeypatch) -> Non
     monkeypatch.setattr(settings, "anonymize_quote_cache_signing_key_fernet", "a" * 44)
     assert_quote_cache_signing_key_loadable()  # must not raise
 
+
 _ONION_OPERATOR_A = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion/api/v2"
 _ONION_OPERATOR_B = "http://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbad.onion/api/v2"
 _ONION_DOH = "https://ccccccccccccccccccccccccccccccccccccccccccccccccccccccad.onion/dns-query"

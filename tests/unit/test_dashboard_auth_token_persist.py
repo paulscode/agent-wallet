@@ -83,9 +83,7 @@ class TestTokenStrengthFloor:
 
     def test_minimum_length_accepted(self, restore_token):
         # Meets the length floor and carries enough distinct characters.
-        token = ("abcdefgh" * ((auth._MIN_DASHBOARD_TOKEN_LENGTH // 8) + 1))[
-            : auth._MIN_DASHBOARD_TOKEN_LENGTH
-        ]
+        token = ("abcdefgh" * ((auth._MIN_DASHBOARD_TOKEN_LENGTH // 8) + 1))[: auth._MIN_DASHBOARD_TOKEN_LENGTH]
         settings.dashboard_token = token
         assert auth.ensure_token_ready() == token
 

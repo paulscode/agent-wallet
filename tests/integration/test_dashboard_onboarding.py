@@ -541,10 +541,7 @@ class TestRecommendedSelectionExcludesMarginalRouting:
 
         accepting = for_amount(150_000, network="bitcoin")
         # Apply the marginal-routing filter.
-        filtered = tuple(
-            p for p in accepting
-            if not any(c.kind == "marginal_routing" for c in p.caveats)
-        )
+        filtered = tuple(p for p in accepting if not any(c.kind == "marginal_routing" for c in p.caveats))
         assert filtered, "filter shouldn't drop every peer"
         # CoinGate is the only marginal_routing peer in the bundled
         # catalog; the filter must drop exactly that one.
@@ -566,19 +563,17 @@ class TestPickerJSCustomOnlyExplanation:
         # The getter is what the template binds to.
         from pathlib import Path
 
-        text = (
-            Path(__file__).resolve().parents[2]
-            / "app" / "dashboard" / "static" / "dashboard.js"
-        ).read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[2] / "app" / "dashboard" / "static" / "dashboard.js").read_text(
+            encoding="utf-8"
+        )
         assert "onboardingCustomOnlyExplanation" in text
 
     def test_explanation_distinguishes_non_mainnet_from_killswitch(self) -> None:
         from pathlib import Path
 
-        text = (
-            Path(__file__).resolve().parents[2]
-            / "app" / "dashboard" / "static" / "dashboard.js"
-        ).read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[2] / "app" / "dashboard" / "static" / "dashboard.js").read_text(
+            encoding="utf-8"
+        )
         # Non-mainnet branch surfaces a "mainnet-only" message.
         assert "mainnet-only" in text
         # Kill-switch branch surfaces a "turned off" message.
@@ -590,10 +585,9 @@ class TestPickerJSCustomOnlyExplanation:
         # two surfaces don't compete.
         from pathlib import Path
 
-        text = (
-            Path(__file__).resolve().parents[2]
-            / "app" / "dashboard" / "static" / "dashboard.js"
-        ).read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[2] / "app" / "dashboard" / "static" / "dashboard.js").read_text(
+            encoding="utf-8"
+        )
         assert "onboardingRetryCatalog" in text
         # The failed-state branch returns '' so the template's
         # ``x-if="onboardingCustomOnlyExplanation"`` skips rendering
@@ -611,10 +605,9 @@ class TestCatalogFetchRetryBudget:
     def test_retry_backoffs_use_planned_schedule(self) -> None:
         from pathlib import Path
 
-        text = (
-            Path(__file__).resolve().parents[2]
-            / "app" / "dashboard" / "static" / "dashboard.js"
-        ).read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[2] / "app" / "dashboard" / "static" / "dashboard.js").read_text(
+            encoding="utf-8"
+        )
         # Constant declares the three planned backoffs in ms.
         # Together with the immediate first attempt the total wall-
         # clock window before final failure is ~10 s.
@@ -626,10 +619,9 @@ class TestCatalogFetchRetryBudget:
         # failed fetch can't strand the user. Pin the JS branch.
         from pathlib import Path
 
-        text = (
-            Path(__file__).resolve().parents[2]
-            / "app" / "dashboard" / "static" / "dashboard.js"
-        ).read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[2] / "app" / "dashboard" / "static" / "dashboard.js").read_text(
+            encoding="utf-8"
+        )
         # Custom mode's open-readiness checks the parsed pubkey/URI,
         # not the catalog load state.
         assert "_parsePubkeyOrUri(this.onboardingCustomUri)" in text

@@ -22,8 +22,9 @@ def _with_mempool_url(url: str):
 
 def test_clearnet_host_is_pinned_to_resolved_ip():
     backend = MempoolHttpBackend()
-    with _with_mempool_url("https://mempool.example.com/api/"), patch(
-        "app.core.net_guard.resolve_pinned_ip", return_value="203.0.113.7"
+    with (
+        _with_mempool_url("https://mempool.example.com/api/"),
+        patch("app.core.net_guard.resolve_pinned_ip", return_value="203.0.113.7"),
     ):
         base_url, headers, sni = backend._resolve_pinned_target(needs_proxy=False)
     assert base_url == "https://203.0.113.7:443/api"
@@ -37,9 +38,12 @@ def test_resolution_refusal_propagates():
     from app.core.net_guard import BlockedHostError
 
     backend = MempoolHttpBackend()
-    with _with_mempool_url("https://rebind.example.com/"), patch(
-        "app.core.net_guard.resolve_pinned_ip",
-        side_effect=BlockedHostError("host resolves to a non-routable address"),
+    with (
+        _with_mempool_url("https://rebind.example.com/"),
+        patch(
+            "app.core.net_guard.resolve_pinned_ip",
+            side_effect=BlockedHostError("host resolves to a non-routable address"),
+        ),
     ):
         try:
             backend._resolve_pinned_target(needs_proxy=False)

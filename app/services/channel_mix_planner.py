@@ -33,7 +33,7 @@ import hashlib
 import hmac
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal, Optional, Sequence
 
 from app.services.small_channel_peers import (
@@ -294,8 +294,8 @@ FeeOracle = Callable[[], Awaitable[tuple[Optional[dict], Optional[str]]]]
 PeerMixMode = Literal["recommended_diverse", "cheapest_only", "manual_picks"]
 OutboundOption = Literal[
     "receive_heavy",  # 75 % inbound
-    "balanced",       # 50 / 50
-    "send_heavy",     # 25 % inbound
+    "balanced",  # 50 / 50
+    "send_heavy",  # 25 % inbound
     "custom",
 ]
 
@@ -338,10 +338,7 @@ def close_reserve_sats(channel_count: int) -> int:
     spreads across many small channels."""
     if channel_count <= 0:
         return 0
-    return (
-        CLOSE_RESERVE_FIRST_CHANNEL_SATS
-        + (channel_count - 1) * CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS
-    )
+    return CLOSE_RESERVE_FIRST_CHANNEL_SATS + (channel_count - 1) * CLOSE_RESERVE_ADDITIONAL_CHANNEL_SATS
 
 
 # ─── Peer selection ───────────────────────────────────────────────
@@ -427,9 +424,7 @@ def peer_selection_seed(
             "1" if include_marginal_routing else "0",
         ]
     )
-    return hmac.new(
-        key, b"agent-wallet/peer-selection/v1|" + canon.encode("utf-8"), hashlib.sha256
-    ).digest()
+    return hmac.new(key, b"agent-wallet/peer-selection/v1|" + canon.encode("utf-8"), hashlib.sha256).digest()
 
 
 def _location_bucket(peer: SmallChannelPeer) -> str:
@@ -641,8 +636,7 @@ def _extract_fee_rates(payload: Optional[dict]) -> tuple[Optional[float], Option
     medium = payload.get("halfHourFee") or payload.get("hourFee")
     high = payload.get("fastestFee") or medium
     try:
-        return (float(medium) if medium is not None else None,
-                float(high) if high is not None else None)
+        return (float(medium) if medium is not None else None, float(high) if high is not None else None)
     except (TypeError, ValueError):
         return None, None
 
@@ -658,8 +652,7 @@ async def _resolve_fee_rates(
         return (
             float(FALLBACK_SAT_PER_VB),
             float(FALLBACK_SAT_PER_VB),
-            ("Mempool fee oracle unavailable — using conservative estimate of "
-             f"{FALLBACK_SAT_PER_VB} sat/vB.",),
+            (f"Mempool fee oracle unavailable — using conservative estimate of {FALLBACK_SAT_PER_VB} sat/vB.",),
         )
     try:
         data, error = await fee_oracle()
@@ -667,23 +660,29 @@ async def _resolve_fee_rates(
         return (
             float(FALLBACK_SAT_PER_VB),
             float(FALLBACK_SAT_PER_VB),
-            (f"Couldn't read mempool fees ({type(exc).__name__}) — using conservative estimate of "
-             f"{FALLBACK_SAT_PER_VB} sat/vB.",),
+            (
+                f"Couldn't read mempool fees ({type(exc).__name__}) — using conservative estimate of "
+                f"{FALLBACK_SAT_PER_VB} sat/vB.",
+            ),
         )
     if error or data is None:
         return (
             float(FALLBACK_SAT_PER_VB),
             float(FALLBACK_SAT_PER_VB),
-            (f"Couldn't read mempool fees ({error or 'no data'}) — using conservative estimate of "
-             f"{FALLBACK_SAT_PER_VB} sat/vB.",),
+            (
+                f"Couldn't read mempool fees ({error or 'no data'}) — using conservative estimate of "
+                f"{FALLBACK_SAT_PER_VB} sat/vB.",
+            ),
         )
     medium, high = _extract_fee_rates(data)
     if medium is None or high is None:
         return (
             float(FALLBACK_SAT_PER_VB),
             float(FALLBACK_SAT_PER_VB),
-            (f"Mempool fee payload missing expected keys — using conservative estimate of "
-             f"{FALLBACK_SAT_PER_VB} sat/vB.",),
+            (
+                f"Mempool fee payload missing expected keys — using conservative estimate of "
+                f"{FALLBACK_SAT_PER_VB} sat/vB.",
+            ),
         )
     return medium, high, ()
 
@@ -757,16 +756,12 @@ async def plan_channel_mix(
     # commit each channel.
     if peers and len(peers) < channel_count:
         warnings.append(
-            f"Catalog had {len(peers)} matching peer(s) for {channel_count} "
-            "requested channels — plan reduced to fit."
+            f"Catalog had {len(peers)} matching peer(s) for {channel_count} requested channels — plan reduced to fit."
         )
         channel_count = len(peers)
 
     if not peers:
-        warnings.append(
-            "No catalog peers match the selection — paste a pubkey in the "
-            "wizard's custom mode to proceed."
-        )
+        warnings.append("No catalog peers match the selection — paste a pubkey in the wizard's custom mode to proceed.")
 
     capacities = allocate_capacity(target_capacity_sats, channel_count) if peers else ()
     if peers and not capacities:
@@ -790,9 +785,7 @@ async def plan_channel_mix(
         # Auto-pick path skipped marginal-routing peers. Inform users
         # who might have wondered why a high-channel peer like CoinGate
         # isn't in the selection.
-        skipped = sum(
-            1 for p in all_peers(network=network) if _peer_has_marginal_routing(p)
-        )
+        skipped = sum(1 for p in all_peers(network=network) if _peer_has_marginal_routing(p))
         if skipped:
             warnings.append(
                 f"{skipped} catalog peer(s) skipped from auto-pick (marginal "
@@ -839,8 +832,7 @@ async def plan_channel_mix(
         for ch in per_channel:
             if _peer_has_marginal_routing(ch.peer):
                 warnings.append(
-                    f"{ch.peer.alias} carries a marginal-routing flag — "
-                    "inbound HTLCs through this peer may fail."
+                    f"{ch.peer.alias} carries a marginal-routing flag — inbound HTLCs through this peer may fail."
                 )
 
     return Plan(
@@ -1072,13 +1064,9 @@ def derive_bootstrap_schedule(
         # ``target``. Without this, ``hi`` would be too low and the search
         # would wrongly fall through to the best-effort branch and
         # under-recommend.
-        single_round_drainable = int(
-            math.ceil(int(target_inbound_sats) * (1.0 + BOOTSTRAP_ROUTING_FEE_PCT))
-        )
+        single_round_drainable = int(math.ceil(int(target_inbound_sats) * (1.0 + BOOTSTRAP_ROUTING_FEE_PCT)))
         single_round_deposit = (
-            single_round_drainable
-            + bootstrap_reserve_for_capacity(single_round_drainable)
-            + open_fee_one
+            single_round_drainable + bootstrap_reserve_for_capacity(single_round_drainable) + open_fee_one
         )
         hi = max(int(target_inbound_sats), min_deposit, single_round_deposit)
         rounds_hi, inbound_hi, _f, _r = _sim(hi)
@@ -1116,9 +1104,7 @@ def derive_bootstrap_schedule(
             "Increase the amount to use bootstrap."
         )
 
-    assigned, over_cap = _assign_bootstrap_peers(
-        len(rounds_sim), peers, max_per_peer=max_channels_per_peer
-    )
+    assigned, over_cap = _assign_bootstrap_peers(len(rounds_sim), peers, max_per_peer=max_channels_per_peer)
     if over_cap:
         warnings.append(
             f"Only {len(peers)} eligible peer(s) for {len(rounds_sim)} rounds — some "
@@ -1138,9 +1124,7 @@ def derive_bootstrap_schedule(
         for i, (cap, drain, open_fee, swap_fee) in enumerate(rounds_sim)
     )
 
-    est_duration_minutes = (
-        len(rounds) * BOOTSTRAP_CONFIRMATIONS_PER_ROUND * BOOTSTRAP_BLOCK_MINUTES
-    )
+    est_duration_minutes = len(rounds) * BOOTSTRAP_CONFIRMATIONS_PER_ROUND * BOOTSTRAP_BLOCK_MINUTES
     if est_duration_minutes >= 120:
         warnings.append(
             f"This will take ~{est_duration_minutes // 60} hour(s) across "

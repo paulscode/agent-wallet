@@ -266,16 +266,59 @@ class TestLNDServiceRequests:
         svc = LNDService()
         payload = {
             "pending_open_channels": [
-                {"channel": {"remote_node_pub": "p1", "channel_point": "aa:0", "capacity": 100, "local_balance": 60, "remote_balance": 40}, "commit_fee": 1, "confirmation_height": 800000},
+                {
+                    "channel": {
+                        "remote_node_pub": "p1",
+                        "channel_point": "aa:0",
+                        "capacity": 100,
+                        "local_balance": 60,
+                        "remote_balance": 40,
+                    },
+                    "commit_fee": 1,
+                    "confirmation_height": 800000,
+                },
             ],
             "waiting_close_channels": [
-                {"channel": {"remote_node_pub": "p2", "channel_point": "bb:1", "capacity": 200, "local_balance": 120, "remote_balance": 80}, "closing_txid": "beadcafe", "limbo_balance": 120},
+                {
+                    "channel": {
+                        "remote_node_pub": "p2",
+                        "channel_point": "bb:1",
+                        "capacity": 200,
+                        "local_balance": 120,
+                        "remote_balance": 80,
+                    },
+                    "closing_txid": "beadcafe",
+                    "limbo_balance": 120,
+                },
             ],
             "pending_closing_channels": [
-                {"channel": {"remote_node_pub": "p3", "channel_point": "cc:0", "capacity": 300, "local_balance": 150, "remote_balance": 150}, "closing_txid": "deadbeef", "limbo_balance": 0},
+                {
+                    "channel": {
+                        "remote_node_pub": "p3",
+                        "channel_point": "cc:0",
+                        "capacity": 300,
+                        "local_balance": 150,
+                        "remote_balance": 150,
+                    },
+                    "closing_txid": "deadbeef",
+                    "limbo_balance": 0,
+                },
             ],
             "pending_force_closing_channels": [
-                {"channel": {"remote_node_pub": "p4", "channel_point": "dd:2", "capacity": 400, "local_balance": 250, "remote_balance": 150}, "closing_txid": "feedface", "blocks_til_maturity": 144, "maturity_height": 800144, "limbo_balance": 250, "recovered_balance": 10},
+                {
+                    "channel": {
+                        "remote_node_pub": "p4",
+                        "channel_point": "dd:2",
+                        "capacity": 400,
+                        "local_balance": 250,
+                        "remote_balance": 150,
+                    },
+                    "closing_txid": "feedface",
+                    "blocks_til_maturity": 144,
+                    "maturity_height": 800144,
+                    "limbo_balance": 250,
+                    "recovered_balance": 10,
+                },
             ],
         }
         with patch.object(svc, "_request", new_callable=AsyncMock, return_value=(payload, None)):
@@ -1174,9 +1217,7 @@ class TestCloseChannelStreaming:
     @pytest.mark.asyncio
     async def test_returns_on_close_pending(self):
         svc = LNDService()
-        resp = _FakeStreamResponse(
-            200, ['{"result": {"close_pending": {"txid": "abcd", "output_index": 1}}}']
-        )
+        resp = _FakeStreamResponse(200, ['{"result": {"close_pending": {"txid": "abcd", "output_index": 1}}}'])
         with (
             patch.object(svc, "_get_client", new_callable=AsyncMock, return_value=_FakeStreamClient(resp)),
             patch("app.services.lnd_service._LND_BREAKER.before_call", new_callable=AsyncMock),

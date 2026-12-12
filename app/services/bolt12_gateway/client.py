@@ -458,9 +458,7 @@ async def _wrap_inbound(call: object) -> AsyncIterator[InboundMessage]:
                 return
             except asyncio.TimeoutError as e:
                 call.cancel()  # type: ignore[attr-defined]
-                raise GatewayUnavailableError(
-                    f"inbound stream idle for {_INBOUND_IDLE_TIMEOUT_S:.0f}s"
-                ) from e
+                raise GatewayUnavailableError(f"inbound stream idle for {_INBOUND_IDLE_TIMEOUT_S:.0f}s") from e
             # Heartbeats exist only to reset the idle deadline above;
             # swallow them so the dispatcher never sees a payload-less
             # pseudo-message.

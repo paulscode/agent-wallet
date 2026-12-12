@@ -32,19 +32,25 @@ from app.services.channel_mix_planner import (
     BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS,
     BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
     PER_CHANNEL_FLOOR_SATS,
+    _simulate_bootstrap,
     bootstrap_drain_for_capacity,
     derive_bootstrap_schedule,
     select_peers,
-    _simulate_bootstrap,
 )
-
 
 # ─── Pure economic model ──────────────────────────────────────────
 
 
-def _sim(deposit, *, medium=10.0, high=20.0, max_rounds=40, target=None,
-         boltz_min=BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
-         boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS):
+def _sim(
+    deposit,
+    *,
+    medium=10.0,
+    high=20.0,
+    max_rounds=40,
+    target=None,
+    boltz_min=BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS,
+    boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS,
+):
     return _simulate_bootstrap(
         deposit,
         sat_per_vb_medium=medium,
@@ -113,17 +119,13 @@ class TestBootstrapSimulation:
 
     def test_drain_clamped_to_boltz_max(self):
         # A capacity whose drainable exceeds the Boltz max clamps down.
-        drain = bootstrap_drain_for_capacity(
-            50_000_000, boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS
-        )
+        drain = bootstrap_drain_for_capacity(50_000_000, boltz_max=BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
         assert drain == BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS
 
 
 class TestDeriveBootstrapSchedule:
     def _peers(self):
-        peers, _axes = select_peers(
-            network="bitcoin", channel_count=64, mode="recommended_diverse"
-        )
+        peers, _axes = select_peers(network="bitcoin", channel_count=64, mode="recommended_diverse")
         return peers
 
     def test_no_peers_yields_warning_and_no_rounds(self):
@@ -201,13 +203,14 @@ class TestDeriveBootstrapSchedule:
                 catalog_snapshot_date="2026-01-01",
             )
             assert plan.expected_total_inbound_sats >= target, (target, plan)
-            assert not any(
-                "short of" in w for w in plan.diagnostics.warnings
-            ), (target, plan.diagnostics.warnings)
+            assert not any("short of" in w for w in plan.diagnostics.warnings), (target, plan.diagnostics.warnings)
         # The smallest target needs a deposit above it (no recycling room).
         small = derive_bootstrap_schedule(
-            target_inbound_sats=150_000, fee_rate_sat_vb_medium=10.0,
-            fee_rate_sat_vb_high=20.0, peers=peers, catalog_snapshot_date="x",
+            target_inbound_sats=150_000,
+            fee_rate_sat_vb_medium=10.0,
+            fee_rate_sat_vb_high=20.0,
+            peers=peers,
+            catalog_snapshot_date="x",
         )
         assert small.initial_deposit_sats > 150_000
 
@@ -231,8 +234,16 @@ class TestDeriveBootstrapSchedule:
 class _BootLnd:
     """Stub LND for the bootstrap round driver."""
 
-    def __init__(self, *, confirmed=600_000, active=True, open_ok=True,
-                 local_balance=400_000, reserved_anchor=0, open_error_msg=None):
+    def __init__(
+        self,
+        *,
+        confirmed=600_000,
+        active=True,
+        open_ok=True,
+        local_balance=400_000,
+        reserved_anchor=0,
+        open_error_msg=None,
+    ):
         self.confirmed = confirmed
         self.active = active
         self.open_ok = open_ok
@@ -264,8 +275,7 @@ class _BootLnd:
         # confirm the connection landed before opening.
         return set(self.connected), None
 
-    async def open_channel(self, node_pubkey_hex, local_funding_amount,
-                           sat_per_vbyte=None, push_sat=0, private=False):
+    async def open_channel(self, node_pubkey_hex, local_funding_amount, sat_per_vbyte=None, push_sat=0, private=False):
         self.open_attempts.append(int(local_funding_amount))
         if self.open_error_msg is not None:
             return None, self.open_error_msg
@@ -326,11 +336,11 @@ async def session_factory(db_engine):
 
 def _digest(seed: str) -> str:
     import hashlib
+
     return hashlib.sha256(f"{seed}-{uuid4()}".encode()).hexdigest()
 
 
-def _bootstrap_run(*, channels=None, target=None, stop=False,
-                   realized=0) -> ChannelMixRun:
+def _bootstrap_run(*, channels=None, target=None, stop=False, realized=0) -> ChannelMixRun:
     return ChannelMixRun(
         api_key_id=UUID("00000000-0000-0000-0000-da5b0a4d0000"),
         plan_token_digest=_digest("bootstrap-run"),
@@ -358,12 +368,8 @@ def _patch_ctx_and_lnd(monkeypatch, session_factory, lnd):
         async with session_factory() as s:
             yield s
 
-    monkeypatch.setattr(
-        "app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False
-    )
-    monkeypatch.setattr(
-        "app.services.lnd_service.lnd_service", lnd, raising=False
-    )
+    monkeypatch.setattr("app.tasks.channel_mix_tasks.get_db_context", fake_ctx, raising=False)
+    monkeypatch.setattr("app.services.lnd_service.lnd_service", lnd, raising=False)
 
     async def _fake_feerate():
         return 10.0
@@ -375,9 +381,7 @@ def _patch_ctx_and_lnd(monkeypatch, session_factory, lnd):
     )
 
 
-def _make_boltz_swap(
-    swap_id, *, status, claim_txid=None, lockup_txid=None, onchain=None, invoice=300_000
-):
+def _make_boltz_swap(swap_id, *, status, claim_txid=None, lockup_txid=None, onchain=None, invoice=300_000):
     """Persist-ready BoltzSwap row in a given terminal/in-flight status."""
     from app.models.boltz_swap import BoltzSwap
 
@@ -403,7 +407,12 @@ class _CapturingBoltz:
         self.last = {}
 
     async def create_reverse_swap(
-        self, db, *, api_key_id, invoice_amount_sats, destination_address,
+        self,
+        db,
+        *,
+        api_key_id,
+        invoice_amount_sats,
+        destination_address,
         outgoing_chan_id=None,
     ):
         self.calls += 1
@@ -461,9 +470,7 @@ class TestBootstrapExecutor:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.IN_PROGRESS
         assert len(row.channels) == 1
         assert row.channels[0]["state"] == "open_pending"
@@ -471,9 +478,7 @@ class TestBootstrapExecutor:
         assert lnd.opened, "expected a channel-open call"
 
     @pytest.mark.asyncio
-    async def test_reserves_for_existing_anchor_channels(
-        self, monkeypatch, session_factory
-    ):
+    async def test_reserves_for_existing_anchor_channels(self, monkeypatch, session_factory):
         """A round opened while earlier anchor channels are still open must
         leave room for LND's growing anchor reserve (10k per channel) — the
         capacity is smaller by exactly one reserve unit vs. the first channel,
@@ -492,20 +497,14 @@ class TestBootstrapExecutor:
             _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
             await cmix._run_one_mix(run_id)
             async with session_factory() as s:
-                row = (
-                    await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-                ).scalar_one()
+                row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
             caps[reserved] = row.channels[0]["capacity_sats"]
 
         # One existing anchor channel → 10k less capacity than none.
-        assert caps[0] - caps[cmix.BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN] == (
-            cmix.BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN
-        )
+        assert caps[0] - caps[cmix.BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN] == (cmix.BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN)
 
     @pytest.mark.asyncio
-    async def test_reserve_error_shrinks_capacity_same_peer(
-        self, monkeypatch, session_factory
-    ):
+    async def test_reserve_error_shrinks_capacity_same_peer(self, monkeypatch, session_factory):
         """An in-flight round whose open hits LND's anchor-reserve check must
         shrink its capacity and retry the SAME peer (the error is wallet-level,
         not peer-specific — cycling peers would be futile)."""
@@ -540,16 +539,12 @@ class TestBootstrapExecutor:
 
             assert run.channels[0]["peer_pubkey"] == original  # same peer
             assert run.channels[0]["state"] == "opening"
-            assert run.channels[0]["capacity_sats"] == (
-                400_000 - cmix.BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN
-            )
+            assert run.channels[0]["capacity_sats"] == (400_000 - cmix.BOOTSTRAP_ANCHOR_RESERVE_PER_CHAN)
             assert run.channels[0]["reserve_shrink_attempts"] == 1
             assert lnd.opened == []  # never broadcast a funding tx
 
     @pytest.mark.asyncio
-    async def test_large_balance_caps_round_capacity(
-        self, monkeypatch, session_factory
-    ):
+    async def test_large_balance_caps_round_capacity(self, monkeypatch, session_factory):
         """A balance far larger than one channel's worth opens a capped
         channel (drainable ≤ Boltz max), not a giant one — the excess
         stays on-chain to fund later rounds (plan §2)."""
@@ -572,17 +567,13 @@ class TestBootstrapExecutor:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         cap = row.channels[0]["capacity_sats"]
         assert cap == bootstrap_capacity_cap(BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
         assert cap < 100_000_000  # not the whole balance
 
     @pytest.mark.asyncio
-    async def test_insufficient_balance_stops_immediately(
-        self, monkeypatch, session_factory
-    ):
+    async def test_insufficient_balance_stops_immediately(self, monkeypatch, session_factory):
         from app.tasks import channel_mix_tasks as cmix
 
         async with session_factory() as s:
@@ -598,16 +589,12 @@ class TestBootstrapExecutor:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.STOPPED_INSUFFICIENT
         assert row.channels == []
 
     @pytest.mark.asyncio
-    async def test_unreachable_peer_escalates_not_wedges(
-        self, monkeypatch, session_factory
-    ):
+    async def test_unreachable_peer_escalates_not_wedges(self, monkeypatch, session_factory):
         """A peer whose connect keeps failing must escalate to the next
         eligible peer rather than wedge the round forever (plan §7.5)."""
         from app.tasks import channel_mix_tasks as cmix
@@ -645,10 +632,8 @@ class TestBootstrapExecutor:
             assert run.channels[0]["state"] == "opening"
 
     @pytest.mark.asyncio
-    async def test_open_peer_not_online_retries_same_peer(
-        self, monkeypatch, session_factory
-    ):
-        """"peer not online" from open (right after a successful connect) is a
+    async def test_open_peer_not_online_retries_same_peer(self, monkeypatch, session_factory):
+        """ "peer not online" from open (right after a successful connect) is a
         transient LND race — retry the SAME peer a bounded number of ticks
         before escalating, rather than burning through the peer catalog."""
         from app.tasks import channel_mix_tasks as cmix
@@ -659,8 +644,9 @@ class TestBootstrapExecutor:
                 self._fail_first = fail_first
                 self.open_calls = 0
 
-            async def open_channel(self, node_pubkey_hex, local_funding_amount,
-                                   sat_per_vbyte=None, push_sat=0, private=False):
+            async def open_channel(
+                self, node_pubkey_hex, local_funding_amount, sat_per_vbyte=None, push_sat=0, private=False
+            ):
                 self.open_calls += 1
                 if self.open_calls <= self._fail_first:
                     return None, "LND error (500): peer 00 is not online"
@@ -701,9 +687,7 @@ class TestBootstrapExecutor:
             assert run.channels[0]["state"] == "open_pending"
 
     @pytest.mark.asyncio
-    async def test_peer_never_comes_online_escalates(
-        self, monkeypatch, session_factory
-    ):
+    async def test_peer_never_comes_online_escalates(self, monkeypatch, session_factory):
         """connect_peer succeeds but the peer never shows in ListPeers (the
         connection never lands): the in-tick wait must escalate to the next
         peer after the bounded retries rather than open into a dead peer."""
@@ -748,9 +732,7 @@ class TestBootstrapExecutor:
             assert run.channels[0]["state"] == "opening"
 
     @pytest.mark.asyncio
-    async def test_open_active_creates_and_pins_swap(
-        self, monkeypatch, session_factory
-    ):
+    async def test_open_active_creates_and_pins_swap(self, monkeypatch, session_factory):
         from app.tasks import channel_mix_tasks as cmix
 
         # A round already active, awaiting its drain.
@@ -783,10 +765,9 @@ class TestBootstrapExecutor:
         captured = {}
 
         class _FakeBoltz:
-            async def create_reverse_swap(self, db, *, api_key_id,
-                                          invoice_amount_sats,
-                                          destination_address,
-                                          outgoing_chan_id=None):
+            async def create_reverse_swap(
+                self, db, *, api_key_id, invoice_amount_sats, destination_address, outgoing_chan_id=None
+            ):
                 captured["outgoing_chan_id"] = outgoing_chan_id
                 captured["amount"] = invoice_amount_sats
 
@@ -795,16 +776,12 @@ class TestBootstrapExecutor:
 
                 return _Swap(), None
 
-        monkeypatch.setattr(
-            "app.services.boltz_service.boltz_service", _FakeBoltz(), raising=False
-        )
+        monkeypatch.setattr("app.services.boltz_service.boltz_service", _FakeBoltz(), raising=False)
 
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         rnd = row.channels[0]
         assert rnd["state"] == "swap_pending"
         assert rnd["swap_id"] == "11111111-1111-1111-1111-111111111111"
@@ -862,18 +839,14 @@ class TestBootstrapExecutor:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         rnd = row.channels[0]
         assert rnd["state"] == "settled"
         assert rnd["recycled_sats"] == 297_000
         assert rnd["swap_claim_txid"] == "ef" * 32
 
     @pytest.mark.asyncio
-    async def test_swap_completed_without_claim_txid_still_settles(
-        self, monkeypatch, session_factory
-    ):
+    async def test_swap_completed_without_claim_txid_still_settles(self, monkeypatch, session_factory):
         """A drain swap can reach COMPLETED with no persisted claim_txid (the
         claim-broadcast-but-not-committed race). The recycle still succeeded, so
         the round must settle and credit inbound rather than wedge the run —
@@ -899,16 +872,18 @@ class TestBootstrapExecutor:
         entry["open_fee_sats"] = 2_500
 
         async with session_factory() as s:
-            s.add(BoltzSwap(
-                id=swap_id,
-                boltz_swap_id="boltz-nocl",
-                api_key_id=UUID("00000000-0000-0000-0000-da5b0a4d0000"),
-                invoice_amount_sats=300_000,
-                destination_address="bc1qclaim",
-                status=SwapStatus.COMPLETED,
-                claim_txid=None,  # never persisted
-                onchain_amount_sats=297_000,
-            ))
+            s.add(
+                BoltzSwap(
+                    id=swap_id,
+                    boltz_swap_id="boltz-nocl",
+                    api_key_id=UUID("00000000-0000-0000-0000-da5b0a4d0000"),
+                    invoice_amount_sats=300_000,
+                    destination_address="bc1qclaim",
+                    status=SwapStatus.COMPLETED,
+                    claim_txid=None,  # never persisted
+                    onchain_amount_sats=297_000,
+                )
+            )
             run = _bootstrap_run(channels=[entry], target=10_000_000)
             run.state = ChannelMixRunState.IN_PROGRESS
             s.add(run)
@@ -922,9 +897,7 @@ class TestBootstrapExecutor:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         rnd = row.channels[0]
         assert rnd["state"] == "settled", "COMPLETED swap must settle even without claim_txid"
         assert rnd["recycled_sats"] == 297_000
@@ -936,9 +909,7 @@ class TestBootstrapExecutor:
         assert row.state == ChannelMixRunState.AWAITING_FUNDS
 
     @pytest.mark.asyncio
-    async def test_stop_requested_finalizes_cancelled(
-        self, monkeypatch, session_factory
-    ):
+    async def test_stop_requested_finalizes_cancelled(self, monkeypatch, session_factory):
         from app.tasks import channel_mix_tasks as cmix
 
         settled = make_bootstrap_round_entry(
@@ -965,9 +936,7 @@ class TestBootstrapExecutor:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.CANCELLED
         # No new round started despite ample balance.
         assert len(row.channels) == 1
@@ -978,9 +947,7 @@ class TestBootstrapExecutor:
 
 class TestBootstrapResume:
     @pytest.mark.asyncio
-    async def test_opening_with_txid_does_not_rebroadcast(
-        self, monkeypatch, session_factory
-    ):
+    async def test_opening_with_txid_does_not_rebroadcast(self, monkeypatch, session_factory):
         """A round resumed in 'opening' with an open_txid already set must
         transition to open_pending WITHOUT broadcasting a second funding
         tx (open-idempotency guard, plan §7.9/§8)."""
@@ -1000,9 +967,7 @@ class TestBootstrapResume:
         assert lnd.opened == [], "must not open a second channel on resume"
 
     @pytest.mark.asyncio
-    async def test_swap_pending_resume_does_not_recreate_swap(
-        self, monkeypatch, session_factory
-    ):
+    async def test_swap_pending_resume_does_not_recreate_swap(self, monkeypatch, session_factory):
         """A round resumed in 'swap_pending' with a swap_id re-reads the
         existing swap and never creates a second one (swap-idempotency,
         plan §8)."""
@@ -1010,13 +975,10 @@ class TestBootstrapResume:
         from app.tasks import channel_mix_tasks as cmix
 
         swap_id = uuid4()
-        entry = _seed_round("swap_pending", swap_id=str(swap_id),
-                            expected_inbound_sats=300_000)
+        entry = _seed_round("swap_pending", swap_id=str(swap_id), expected_inbound_sats=300_000)
         lnd = _BootLnd()
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
-        monkeypatch.setattr(
-            "app.services.boltz_service.boltz_service", _NoCreateBoltz(), raising=False
-        )
+        monkeypatch.setattr("app.services.boltz_service.boltz_service", _NoCreateBoltz(), raising=False)
         async with session_factory() as s:
             s.add(_make_boltz_swap(swap_id, status=SwapStatus.PAYING_INVOICE))
             run = _bootstrap_run(channels=[entry])
@@ -1034,9 +996,7 @@ class TestBootstrapResume:
 
 class TestBootstrapDrainFailures:
     @pytest.mark.asyncio
-    async def test_swap_create_error_retries_then_fails(
-        self, monkeypatch, session_factory
-    ):
+    async def test_swap_create_error_retries_then_fails(self, monkeypatch, session_factory):
         """Repeated swap-create failures exhaust the retry budget → the
         round is swap_failed and the run rolls up to PARTIAL_FAILURE
         (channel kept; plan §7.1)."""
@@ -1063,16 +1023,12 @@ class TestBootstrapDrainFailures:
             await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["state"] == "swap_failed"
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
 
     @pytest.mark.asyncio
-    async def test_swap_pending_stamps_lockup_and_claim_txids(
-        self, monkeypatch, session_factory
-    ):
+    async def test_swap_pending_stamps_lockup_and_claim_txids(self, monkeypatch, session_factory):
         """While the drain swap is still confirming (not COMPLETED), the round
         entry surfaces the swap's lockup + claim txids so the progress card can
         link them in the mempool explorer during their confirmation wait."""
@@ -1080,17 +1036,19 @@ class TestBootstrapDrainFailures:
         from app.tasks import channel_mix_tasks as cmix
 
         swap_id = uuid4()
-        entry = _seed_round(
-            "swap_pending", swap_id=str(swap_id), expected_inbound_sats=300_000
-        )
+        entry = _seed_round("swap_pending", swap_id=str(swap_id), expected_inbound_sats=300_000)
         lnd = _BootLnd()
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
         async with session_factory() as s:
             # In-flight (claiming), claim broadcast but not yet confirmed.
-            s.add(_make_boltz_swap(
-                swap_id, status=SwapStatus.CLAIMING,
-                lockup_txid="aa" * 32, claim_txid="bb" * 32,
-            ))
+            s.add(
+                _make_boltz_swap(
+                    swap_id,
+                    status=SwapStatus.CLAIMING,
+                    lockup_txid="aa" * 32,
+                    claim_txid="bb" * 32,
+                )
+            )
             run = _bootstrap_run(channels=[entry])
             run.state = ChannelMixRunState.IN_PROGRESS
             s.add(run)
@@ -1101,9 +1059,7 @@ class TestBootstrapDrainFailures:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         rnd = row.channels[0]
         # Still confirming, and both on-chain txids are now surfaced for linking.
         assert rnd["state"] == "swap_pending"
@@ -1111,9 +1067,7 @@ class TestBootstrapDrainFailures:
         assert rnd["swap_claim_txid"] == "bb" * 32
 
     @pytest.mark.asyncio
-    async def test_swap_status_failed_exhausts_to_swap_failed(
-        self, monkeypatch, session_factory
-    ):
+    async def test_swap_status_failed_exhausts_to_swap_failed(self, monkeypatch, session_factory):
         """A drain whose LN payment can't route (swap goes FAILED) retries
         a bounded number of times, then the round is swap_failed (§7.1)."""
         from app.models.boltz_swap import SwapStatus
@@ -1140,9 +1094,7 @@ class TestBootstrapDrainFailures:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["state"] == "swap_failed"
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
 
@@ -1154,8 +1106,7 @@ class TestBootstrapDrainFailures:
         from app.tasks import channel_mix_tasks as cmix
 
         swap_id = uuid4()
-        entry = _seed_round("swap_pending", swap_id=str(swap_id),
-                            expected_inbound_sats=300_000)
+        entry = _seed_round("swap_pending", swap_id=str(swap_id), expected_inbound_sats=300_000)
         lnd = _BootLnd()
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
         async with session_factory() as s:
@@ -1170,16 +1121,12 @@ class TestBootstrapDrainFailures:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["state"] == "swap_pending"
         assert row.state == ChannelMixRunState.IN_PROGRESS
 
     @pytest.mark.asyncio
-    async def test_long_swap_wait_flags_stuck_note(
-        self, monkeypatch, session_factory
-    ):
+    async def test_long_swap_wait_flags_stuck_note(self, monkeypatch, session_factory):
         """A confirmation that takes too long surfaces a non-fatal stuck
         note (plan §7.2) without failing the round."""
         from datetime import datetime, timedelta, timezone
@@ -1189,8 +1136,7 @@ class TestBootstrapDrainFailures:
 
         swap_id = uuid4()
         old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
-        entry = _seed_round("swap_pending", swap_id=str(swap_id),
-                            expected_inbound_sats=300_000, waiting_since=old)
+        entry = _seed_round("swap_pending", swap_id=str(swap_id), expected_inbound_sats=300_000, waiting_since=old)
         lnd = _BootLnd()
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
         async with session_factory() as s:
@@ -1220,9 +1166,7 @@ class TestBootstrapSizingAndStops:
         lnd.opened.append("aa" * 33)
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
         boltz = _CapturingBoltz()
-        monkeypatch.setattr(
-            "app.services.boltz_service.boltz_service", boltz, raising=False
-        )
+        monkeypatch.setattr("app.services.boltz_service.boltz_service", boltz, raising=False)
         async with session_factory() as s:
             run = _bootstrap_run(channels=[entry], target=10_000_000)
             run.state = ChannelMixRunState.IN_PROGRESS
@@ -1234,9 +1178,7 @@ class TestBootstrapSizingAndStops:
         assert boltz.last["amount"] == int(395_000 / 1.03)
 
     @pytest.mark.asyncio
-    async def test_awaiting_funds_times_out_to_stopped(
-        self, monkeypatch, session_factory
-    ):
+    async def test_awaiting_funds_times_out_to_stopped(self, monkeypatch, session_factory):
         """After a settled round, a balance that stays below the next open
         past the tolerance window finalizes STOPPED_INSUFFICIENT (§6)."""
         from app.tasks import channel_mix_tasks as cmix
@@ -1259,15 +1201,11 @@ class TestBootstrapSizingAndStops:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.STOPPED_INSUFFICIENT
 
     @pytest.mark.asyncio
-    async def test_max_duration_finalizes_complete(
-        self, monkeypatch, session_factory
-    ):
+    async def test_max_duration_finalizes_complete(self, monkeypatch, session_factory):
         """A run that exceeds the wall-clock cap finalizes COMPLETE with a
         note, even with ample balance (plan §11.4)."""
         from datetime import datetime, timezone
@@ -1288,17 +1226,13 @@ class TestBootstrapSizingAndStops:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.COMPLETE
         assert row.channels == []  # never opened a round
         assert any("maximum run duration" in w for w in row.warnings)
 
     @pytest.mark.asyncio
-    async def test_stop_lets_inflight_round_continue(
-        self, monkeypatch, session_factory
-    ):
+    async def test_stop_lets_inflight_round_continue(self, monkeypatch, session_factory):
         """Stop-after-this-round must NOT abandon an in-flight round — it
         keeps advancing until the round settles, then cancels (§7.10)."""
         from app.tasks import channel_mix_tasks as cmix
@@ -1318,9 +1252,7 @@ class TestBootstrapSizingAndStops:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         # Still in progress on the in-flight round — not cancelled yet.
         assert row.state == ChannelMixRunState.IN_PROGRESS
         assert row.channels[0]["state"] == "open_pending"
@@ -1331,9 +1263,7 @@ class TestBootstrapSizingAndStops:
 
 class TestBootstrapBoltzMinStop:
     @pytest.mark.asyncio
-    async def test_undrainable_capacity_completes(
-        self, monkeypatch, session_factory
-    ):
+    async def test_undrainable_capacity_completes(self, monkeypatch, session_factory):
         """When the next round's drain would fall below the Boltz minimum,
         the loop stops COMPLETE with a note and leaves the residual on-chain
         (spendable) rather than opening a channel it can't recycle (§7.8)."""
@@ -1358,9 +1288,7 @@ class TestBootstrapBoltzMinStop:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.state == ChannelMixRunState.COMPLETE
         assert row.channels == []
         assert any("practical limit" in w for w in row.warnings)
@@ -1371,9 +1299,7 @@ class TestBootstrapBoltzMinStop:
 
 class TestBootstrapRecover:
     @pytest.mark.asyncio
-    async def test_recover_reenqueues_awaiting_funds_run(
-        self, monkeypatch, session_factory
-    ):
+    async def test_recover_reenqueues_awaiting_funds_run(self, monkeypatch, session_factory):
         """The recovery scan must re-enqueue AWAITING_FUNDS runs (so a
         bootstrap loop waiting on a recycling claim self-heals)."""
         from unittest.mock import MagicMock
@@ -1387,9 +1313,7 @@ class TestBootstrapRecover:
 
         monkeypatch.setattr(cmix, "get_db_context", fake_ctx, raising=False)
         mock_delay = MagicMock()
-        monkeypatch.setattr(
-            cmix.process_channel_mix_run, "delay", mock_delay, raising=False
-        )
+        monkeypatch.setattr(cmix.process_channel_mix_run, "delay", mock_delay, raising=False)
         async with session_factory() as s:
             run = _bootstrap_run(channels=[_seed_round("settled")])
             run.state = ChannelMixRunState.AWAITING_FUNDS
@@ -1407,9 +1331,7 @@ class TestBootstrapRecover:
 
 class TestBootstrapScheduleEdges:
     def _peers(self):
-        peers, _axes = select_peers(
-            network="bitcoin", channel_count=64, mode="recommended_diverse"
-        )
+        peers, _axes = select_peers(network="bitcoin", channel_count=64, mode="recommended_diverse")
         return peers
 
     def test_min_stop_branch_exercised_with_high_boltz_min(self):
@@ -1470,8 +1392,13 @@ class TestBootstrapModelHelper:
         assert entry["state"] == "opening"
         assert entry["capacity_sats"] == 400_000
         for k in (
-            "open_txid", "open_output_index", "swap_id", "swap_claim_txid",
-            "recycled_sats", "open_error", "swap_error",
+            "open_txid",
+            "open_output_index",
+            "swap_id",
+            "swap_claim_txid",
+            "recycled_sats",
+            "open_error",
+            "swap_error",
         ):
             assert entry[k] is None
         assert entry["expected_inbound_sats"] == 0
@@ -1518,19 +1445,25 @@ class _AliveChannelLnd(_BootLnd):
 
     async def get_channels(self):
         return (
-            [{"remote_pubkey": "aa" * 33, "channel_point": "cd" * 32 + ":0",
-              "active": True, "chan_id": "1", "local_balance": 400_000,
-              "local_chan_reserve_sat": 4_000, "commit_fee": 1_000,
-              "unsettled_balance": 0}],
+            [
+                {
+                    "remote_pubkey": "aa" * 33,
+                    "channel_point": "cd" * 32 + ":0",
+                    "active": True,
+                    "chan_id": "1",
+                    "local_balance": 400_000,
+                    "local_chan_reserve_sat": 4_000,
+                    "commit_fee": 1_000,
+                    "unsettled_balance": 0,
+                }
+            ],
             None,
         )
 
 
 class TestBootstrapAutoResolution:
     @pytest.mark.asyncio
-    async def test_confirmed_dead_channel_fails_round(
-        self, monkeypatch, session_factory
-    ):
+    async def test_confirmed_dead_channel_fails_round(self, monkeypatch, session_factory):
         """An open_pending round whose channel LND reports force-closing is
         auto-failed → run PARTIAL_FAILURE (also closes §7.11)."""
         from app.tasks import channel_mix_tasks as cmix
@@ -1549,18 +1482,14 @@ class TestBootstrapAutoResolution:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["state"] == "open_failed"
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
         assert row.completed_at is not None
         assert "force-closed or abandoned" in (row.channels[0].get("open_error") or "")
 
     @pytest.mark.asyncio
-    async def test_slow_pending_channel_is_not_failed(
-        self, monkeypatch, session_factory
-    ):
+    async def test_slow_pending_channel_is_not_failed(self, monkeypatch, session_factory):
         """A merely-slow channel (still pending_open, within the backstop)
         is left waiting — no false fail."""
         from app.tasks import channel_mix_tasks as cmix
@@ -1579,16 +1508,12 @@ class TestBootstrapAutoResolution:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["state"] == "open_pending"  # still waiting
         assert row.state == ChannelMixRunState.IN_PROGRESS
 
     @pytest.mark.asyncio
-    async def test_hard_timeout_fails_a_stuck_wait(
-        self, monkeypatch, session_factory
-    ):
+    async def test_hard_timeout_fails_a_stuck_wait(self, monkeypatch, session_factory):
         """A single wait older than the per-wait hard backstop is failed
         even when the channel itself isn't confirmed-dead (§3.2)."""
         from datetime import datetime, timedelta, timezone
@@ -1598,12 +1523,11 @@ class TestBootstrapAutoResolution:
         )
         from app.tasks import channel_mix_tasks as cmix
 
-        old = (
-            datetime.now(timezone.utc)
-            - timedelta(minutes=CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES + 60)
-        ).isoformat()
+        old = (datetime.now(timezone.utc) - timedelta(minutes=CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES + 60)).isoformat()
         entry = _seed_round(
-            "open_pending", open_txid="cd" * 32, open_output_index=0,
+            "open_pending",
+            open_txid="cd" * 32,
+            open_output_index=0,
             waiting_since=old,
         )
         lnd = _AliveChannelLnd()  # channel alive → only the timeout can fail it
@@ -1619,24 +1543,17 @@ class TestBootstrapAutoResolution:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[0]["state"] == "open_failed"
         assert row.state == ChannelMixRunState.PARTIAL_FAILURE
 
     @pytest.mark.asyncio
-    async def test_per_wait_not_per_run_timeout(
-        self, monkeypatch, session_factory
-    ):
+    async def test_per_wait_not_per_run_timeout(self, monkeypatch, session_factory):
         """A healthy long-running bootstrap whose *total* age exceeds the
         cap but whose *current* wait is fresh is NOT failed — proving the
         per-wait (not per-run) semantics."""
         from datetime import datetime, timedelta, timezone
 
-        from app.services.channel_mix_planner import (
-            CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES,
-        )
         from app.tasks import channel_mix_tasks as cmix
 
         settled = _seed_round("settled", round_index=0)
@@ -1644,8 +1561,11 @@ class TestBootstrapAutoResolution:
         # whole is very old.
         fresh = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         inflight = _seed_round(
-            "open_pending", round_index=1, open_txid="cd" * 32,
-            open_output_index=0, waiting_since=fresh,
+            "open_pending",
+            round_index=1,
+            open_txid="cd" * 32,
+            open_output_index=0,
+            waiting_since=fresh,
         )
         lnd = _BootLnd(active=False)  # pending_open, alive-but-slow
         _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
@@ -1661,8 +1581,6 @@ class TestBootstrapAutoResolution:
         await cmix._run_one_mix(run_id)
 
         async with session_factory() as s:
-            row = (
-                await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))
-            ).scalar_one()
+            row = (await s.execute(select(ChannelMixRun).where(ChannelMixRun.id == run_id))).scalar_one()
         assert row.channels[1]["state"] == "open_pending"  # current wait fresh
         assert row.state == ChannelMixRunState.IN_PROGRESS

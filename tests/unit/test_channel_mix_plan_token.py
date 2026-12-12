@@ -13,8 +13,6 @@ Required properties:
 
 from __future__ import annotations
 
-import pytest
-
 from app.services.channel_mix_plan_token import sign_plan, verify_plan_token
 from app.services.channel_mix_planner import (
     Breakdown,

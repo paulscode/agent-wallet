@@ -552,10 +552,7 @@ class TestColdStorageInitiate:
         ):
             mock_settings.dashboard_max_payment_sats = -1
             await cold_storage_initiate(request, body, db_session)
-        success_calls = [
-            c for c in mock_log.await_args_list
-            if (c.kwargs.get("details") or {}).get("swap_id")
-        ]
+        success_calls = [c for c in mock_log.await_args_list if (c.kwargs.get("details") or {}).get("swap_id")]
         assert success_calls, "expected a success audit row with a swap_id"
         details = success_calls[-1].kwargs["details"]
         assert details["outgoing_chan_id"] == "123"
@@ -1035,11 +1032,16 @@ class TestOnboardingSkipState:
         )
 
         summary = {"node_info": {"identity_pubkey": self._PK_A}, "totals": {}}
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock, return_value=(summary, None)), \
-             patch("app.dashboard.api.lnd_service.get_info",
-                   new_callable=AsyncMock,
-                   return_value=({"identity_pubkey": self._PK_A}, None)):
+        with (
+            patch(
+                "app.dashboard.api.lnd_service.get_wallet_summary", new_callable=AsyncMock, return_value=(summary, None)
+            ),
+            patch(
+                "app.dashboard.api.lnd_service.get_info",
+                new_callable=AsyncMock,
+                return_value=({"identity_pubkey": self._PK_A}, None),
+            ),
+        ):
             # Fresh install → not dismissed → wizard shows.
             assert (await get_summary(db_session))["onboarding_dismissed"] is False
             # Skip → persisted for this node.
@@ -1055,21 +1057,27 @@ class TestOnboardingSkipState:
         the key guarantee for a new node after an LND reinstall."""
         from app.dashboard.api import get_summary, onboarding_skip
 
-        with patch("app.dashboard.api.lnd_service.get_info",
-                   new_callable=AsyncMock,
-                   return_value=({"identity_pubkey": self._PK_A}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_info",
+            new_callable=AsyncMock,
+            return_value=({"identity_pubkey": self._PK_A}, None),
+        ):
             await onboarding_skip(db_session)
 
         # Node A: dismissed.
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock,
-                   return_value=({"node_info": {"identity_pubkey": self._PK_A}, "totals": {}}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_wallet_summary",
+            new_callable=AsyncMock,
+            return_value=({"node_info": {"identity_pubkey": self._PK_A}, "totals": {}}, None),
+        ):
             assert (await get_summary(db_session))["onboarding_dismissed"] is True
 
         # Node B (fresh node): NOT dismissed → wizard shows.
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock,
-                   return_value=({"node_info": {"identity_pubkey": self._PK_B}, "totals": {}}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_wallet_summary",
+            new_callable=AsyncMock,
+            return_value=({"node_info": {"identity_pubkey": self._PK_B}, "totals": {}}, None),
+        ):
             assert (await get_summary(db_session))["onboarding_dismissed"] is False
 
     @pytest.mark.asyncio
@@ -1078,9 +1086,11 @@ class TestOnboardingSkipState:
         wrongly suppressed."""
         from app.dashboard.api import get_summary
 
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock,
-                   return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_wallet_summary",
+            new_callable=AsyncMock,
+            return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None),
+        ):
             assert (await get_summary(db_session))["onboarding_dismissed"] is False
 
 
@@ -1091,7 +1101,7 @@ class TestSummaryActiveChannelMixRun:
     def _make_run(self, state):
         import hashlib
 
-        from app.models.channel_mix_run import ChannelMixRun, ChannelMixRunState
+        from app.models.channel_mix_run import ChannelMixRun
 
         return ChannelMixRun(
             api_key_id=uuid4(),
@@ -1113,9 +1123,11 @@ class TestSummaryActiveChannelMixRun:
         db_session.add(run)
         await db_session.commit()
 
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock,
-                   return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_wallet_summary",
+            new_callable=AsyncMock,
+            return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None),
+        ):
             data = await get_summary(db_session)
         assert data["active_channel_mix_run_id"] == str(run.id)
         assert data["active_channel_mix_run_mode"] == "bootstrap"
@@ -1129,9 +1141,11 @@ class TestSummaryActiveChannelMixRun:
         db_session.add(run)
         await db_session.commit()
 
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock,
-                   return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_wallet_summary",
+            new_callable=AsyncMock,
+            return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None),
+        ):
             data = await get_summary(db_session)
         assert data["active_channel_mix_run_id"] is None
         assert data["active_channel_mix_run_mode"] is None
@@ -1183,7 +1197,7 @@ class TestSummaryLastFailedRun:
     def _make_run(self, state, *, target=2_000_000):
         import hashlib
 
-        from app.models.channel_mix_run import ChannelMixRun, ChannelMixRunState
+        from app.models.channel_mix_run import ChannelMixRun
 
         return ChannelMixRun(
             api_key_id=uuid4(),
@@ -1200,9 +1214,11 @@ class TestSummaryLastFailedRun:
     async def _summary(self, db_session):
         from app.dashboard.api import get_summary
 
-        with patch("app.dashboard.api.lnd_service.get_wallet_summary",
-                   new_callable=AsyncMock,
-                   return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None)):
+        with patch(
+            "app.dashboard.api.lnd_service.get_wallet_summary",
+            new_callable=AsyncMock,
+            return_value=({"node_info": {"identity_pubkey": ""}, "totals": {}}, None),
+        ):
             return await get_summary(db_session)
 
     @pytest.mark.asyncio
@@ -1223,9 +1239,7 @@ class TestSummaryLastFailedRun:
         assert data["last_failed_channel_mix_run"]["target_inbound_sats"] == 2_000_000
 
         # Dismiss → no longer surfaced.
-        await channel_mix_last_failed_dismiss(
-            _DashChannelMixDismissRequest(run_id=run.id), db_session
-        )
+        await channel_mix_last_failed_dismiss(_DashChannelMixDismissRequest(run_id=run.id), db_session)
         data = await self._summary(db_session)
         assert data["last_failed_channel_mix_run"] is None
 

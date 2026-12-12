@@ -80,8 +80,6 @@ class TestCapacitySizing:
         assert cap5 > cap0
 
 
-
-
 class TestChannelOpenCandidates:
     """Ordered channel-open candidates: large band → proper node only;
     small band → cheapest catalog peers first, then the small preset."""
@@ -102,11 +100,7 @@ class TestChannelOpenCandidates:
 
         all_cat = catalog.all_peers(network="bitcoin")
         # Marginal-routing peers are excluded from the auto-fallback list.
-        marginal = {
-            p.node_id_hex.lower()
-            for p in all_cat
-            if any(cav.kind == "marginal_routing" for cav in p.caveats)
-        }
+        marginal = {p.node_id_hex.lower() for p in all_cat if any(cav.kind == "marginal_routing" for cav in p.caveats)}
         assert marginal.isdisjoint({c.pubkey.lower() for c in cands})
 
         # Catalog candidates are ordered by (ppm, base fee) ascending.
