@@ -292,8 +292,9 @@ class MempoolHttpBackend:
             await self._client.aclose()
             self._client = None
 
-    async def _request(self, path: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-        """GET ``path``; returns ``(data, error)``.
+    async def _request(self, path: str, *, as_text: bool = False) -> tuple[Optional[Any], Optional[str]]:
+        """GET ``path``; returns ``(data, error)``. ``as_text`` returns the
+        body as a stripped string instead of parsing JSON.
 
         Retried via :func:`with_retry` against the module-level circuit
         breaker so transient blips don't fail fee-dependent endpoints.
@@ -311,7 +312,7 @@ class MempoolHttpBackend:
             if 500 <= response.status_code < 600:
                 raise _MempoolRetryable5xxError(response.status_code, response.text)
             response.raise_for_status()
-            return response.json()
+            return response.text.strip() if as_text else response.json()
 
         try:
             data = await with_retry(
@@ -476,6 +477,14 @@ class MempoolHttpBackend:
             "funded_txo_count": chain_stats.get("funded_txo_count", 0),
             "spent_txo_count": chain_stats.get("spent_txo_count", 0),
         }, None
+
+    async def get_transaction_hex(self, txid: str) -> tuple[Optional[str], Optional[str]]:
+        data, error = await self._request(f"/api/tx/{quote(txid, safe='')}/hex", as_text=True)
+        if error:
+            return None, error
+        if not isinstance(data, str) or not data:
+            return None, "mempool: empty transaction hex"
+        return data, None
 
     async def get_address_utxos(self, address: str) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
         data, error = await self._request(f"/api/address/{quote(address, safe='')}/utxo")

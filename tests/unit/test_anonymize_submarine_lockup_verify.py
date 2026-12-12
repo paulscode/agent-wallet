@@ -54,6 +54,11 @@ def _mock_client(monkeypatch, response_json: dict):
     monkeypatch.setattr(boltz_egress, "get_anonymize_client", _factory)
     monkeypatch.setattr(boltz_egress, "_generate_keypair", lambda: ("11" * 32, "02" + "22" * 32))
 
+    async def _tip():
+        return 800000 - 144
+
+    monkeypatch.setattr(boltz_egress, "_anonymize_tip_for_check", _tip)
+
 
 _SUBMARINE_RESPONSE = {
     "id": "sub-1",
@@ -74,9 +79,7 @@ async def test_create_submarine_refuses_when_verifier_rejects(db_session, monkey
         lambda **_: (False, "address_mismatch"),
     )
     client = AnonymizeBoltzClient(base_url="https://boltz.invalid/api", socks_host="127.0.0.1", socks_port=9051)
-    swap, err = await client.create_submarine_swap(
-        db_session, api_key_id=uuid4(), invoice=BIND_INVOICE
-    )
+    swap, err = await client.create_submarine_swap(db_session, api_key_id=uuid4(), invoice=BIND_INVOICE)
     assert swap is None
     assert err is not None and "verification failed" in err
 
@@ -90,9 +93,7 @@ async def test_create_submarine_persists_when_verifier_accepts(db_session, monke
         lambda **_: (True, "ok"),
     )
     client = AnonymizeBoltzClient(base_url="https://boltz.invalid/api", socks_host="127.0.0.1", socks_port=9051)
-    swap, err = await client.create_submarine_swap(
-        db_session, api_key_id=uuid4(), invoice=BIND_INVOICE
-    )
+    swap, err = await client.create_submarine_swap(db_session, api_key_id=uuid4(), invoice=BIND_INVOICE)
     assert err is None
     assert swap is not None and swap.boltz_swap_id == "sub-1"
 
@@ -103,9 +104,7 @@ async def test_create_submarine_refuses_when_response_missing_tree(db_session, m
     resp.pop("swapTree")
     _mock_client(monkeypatch, resp)
     client = AnonymizeBoltzClient(base_url="https://boltz.invalid/api", socks_host="127.0.0.1", socks_port=9051)
-    swap, err = await client.create_submarine_swap(
-        db_session, api_key_id=uuid4(), invoice=BIND_INVOICE
-    )
+    swap, err = await client.create_submarine_swap(db_session, api_key_id=uuid4(), invoice=BIND_INVOICE)
     assert swap is None
     assert err is not None and "missing address/swapTree" in err
 
@@ -149,6 +148,7 @@ def test_verifier_accepts_genuine_and_rejects_substituted_address():
         network="bitcoin",
         preimage_hash_hex=d["hash"],
         timeout_block_height=d["timeout"],
+        current_block_height=d["timeout"] - 100,
     )
     assert ok is True, reason
 
@@ -159,6 +159,7 @@ def test_verifier_accepts_genuine_and_rejects_substituted_address():
         network="bitcoin",
         preimage_hash_hex=d["hash"],
         timeout_block_height=d["timeout"],
+        current_block_height=d["timeout"] - 100,
     )
     assert ok2 is False
     assert reason2 == "address_mismatch"
@@ -176,6 +177,7 @@ def test_verifier_rejects_tree_without_our_refund_key():
         network="bitcoin",
         preimage_hash_hex=d["hash"],
         timeout_block_height=d["timeout"],
+        current_block_height=d["timeout"] - 100,
     )
     assert ok is False
     assert reason == "refund_leaf_mismatch"
@@ -197,6 +199,7 @@ def test_verifier_rejects_operator_chosen_hash_or_timeout(variant):
         network="bitcoin",
         preimage_hash_hex=d["hash"],
         timeout_block_height=d["timeout"],
+        current_block_height=d["timeout"] - 100,
     )
     assert ok is False
     assert reason == "swap_tree_mismatch"
@@ -216,6 +219,7 @@ def test_verifier_rejects_an_extra_leaf():
         network="bitcoin",
         preimage_hash_hex=d["hash"],
         timeout_block_height=d["timeout"],
+        current_block_height=d["timeout"] - 100,
     )
     assert ok is False
 
@@ -230,6 +234,7 @@ def test_verifier_refuses_without_hash_or_timeout():
         network="bitcoin",
         preimage_hash_hex="",
         timeout_block_height=d["timeout"],
+        current_block_height=d["timeout"] - 100,
     )
     assert ok is False
     assert reason == "missing_hash_or_timeout"

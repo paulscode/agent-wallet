@@ -55,6 +55,9 @@ class ChainBackend(Protocol):
     async def get_transaction(self, txid: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         """Look up a TX by id; mempool.space-shaped dict or ``(None, error)``."""
 
+    async def get_transaction_hex(self, txid: str) -> tuple[Optional[str], Optional[str]]:
+        """The raw transaction as hex, or ``(None, error)``."""
+
     async def get_transaction_confirmations(self, txid: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         """``{"txid", "confirmed", "confirmations", "block_height", ...}``."""
 

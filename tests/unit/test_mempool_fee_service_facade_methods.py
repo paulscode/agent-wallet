@@ -249,3 +249,41 @@ async def test_auto_mode_startup_does_not_raise_when_unreachable(monkeypatch):
         await svc.start()
     finally:
         await svc.close()
+
+
+# ─── Raw transaction hex (the swap fallback's lockup lookup) ──────────
+
+
+@pytest.mark.asyncio
+async def test_electrum_get_transaction_hex_asks_for_raw_tx():
+    backend = ElectrumChainBackend.__new__(ElectrumChainBackend)
+    backend._request_or_error = AsyncMock(return_value=("0200raw", None))
+    assert await backend.get_transaction_hex("ab" * 32) == ("0200raw", None)
+    backend._request_or_error.assert_awaited_once_with("blockchain.transaction.get", ["ab" * 32, False])
+
+
+@pytest.mark.asyncio
+async def test_electrum_get_transaction_hex_rejects_non_string():
+    backend = ElectrumChainBackend.__new__(ElectrumChainBackend)
+    backend._request_or_error = AsyncMock(return_value=({"hex": "x"}, None))
+    hex_, err = await backend.get_transaction_hex("ab" * 32)
+    assert hex_ is None and "malformed" in err
+
+
+@pytest.mark.asyncio
+async def test_mempool_http_get_transaction_hex_reads_text_body(monkeypatch):
+    from unittest.mock import MagicMock
+
+    backend = MempoolHttpBackend()
+    response = MagicMock(status_code=200, text=" 0200raw\n")
+    response.raise_for_status = MagicMock()
+    paths = []
+
+    async def _get(client, path):
+        paths.append(path)
+        return response
+
+    monkeypatch.setattr(backend, "_get_client", AsyncMock(return_value=object()))
+    monkeypatch.setattr(backend, "_client_get", _get)
+    assert await backend.get_transaction_hex("ab" * 32) == ("0200raw", None)
+    assert paths == [f"/api/tx/{'ab' * 32}/hex"]

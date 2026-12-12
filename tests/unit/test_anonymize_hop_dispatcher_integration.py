@@ -1458,10 +1458,25 @@ async def test_reverse_run_claim_subprocess_returns_tx_hex_on_success(
 
     import app.services.boltz_service as boltz_mod
 
-    async def _fake_coop_claim(*, swap, lockup_tx_hex, publish_via_lnd=True):
+    async def _fake_coop_claim(
+        *,
+        swap,
+        lockup_tx_hex,
+        publish_via_lnd=True,
+        broadcast=True,
+        boltz_url=None,
+        socks_proxy=None,
+        fee_rate_sat_vb=None,
+    ):
         assert lockup_tx_hex == "0200lock"
-        # An anonymized claim must never be relayed from the user's LND.
+        # An anonymized claim must never be relayed from the user's LND,
+        # nor broadcast by the script: the hop broadcasts after its checks.
         assert publish_via_lnd is False
+        assert broadcast is False
+        # It goes to Anonymize's operator over its own isolated circuit,
+        # not to the wallet's Boltz over the wallet's proxy.
+        assert boltz_url
+        assert socks_proxy and "@" in socks_proxy
         return "claim_txid_zzz", "02000000claimhex", None
 
     monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
@@ -1503,7 +1518,7 @@ async def test_reverse_run_claim_subprocess_errors_without_tx_hex(
 
     import app.services.boltz_service as boltz_mod
 
-    async def _fake_coop_claim(*, swap, lockup_tx_hex, publish_via_lnd=True):
+    async def _fake_coop_claim(*, swap, lockup_tx_hex, **_kwargs):
         return "claim_txid_zzz", None, None
 
     monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
@@ -1546,7 +1561,7 @@ async def test_reverse_run_claim_subprocess_forwards_claim_error(
 
     import app.services.boltz_service as boltz_mod
 
-    async def _fake_coop_claim(*, swap, lockup_tx_hex, publish_via_lnd=True):
+    async def _fake_coop_claim(*, swap, lockup_tx_hex, **_kwargs):
         return None, None, "boltz cosign refused"
 
     monkeypatch.setattr(boltz_mod.boltz_service, "cooperative_claim_with_hex", _fake_coop_claim)
@@ -1686,59 +1701,10 @@ async def test_submarine_run_refund_subprocess_errors_when_swap_row_missing(
     assert "ghost-submarine" in err
 
 
-@pytest.mark.asyncio
-async def test_submarine_run_refund_subprocess_errors_when_change_address_unavailable(
-    monkeypatch,
-    db_session,
-    db_engine,
-) -> None:
-    """The refund output needs a wallet-controlled p2tr address; when LND
-    can't derive one the adapter fails closed before spawning the refund
-    script (otherwise the locked funds would be sent nowhere)."""
-    from uuid import uuid4 as _uuid4
-
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    import app.services.lnd_service as lnd_mod
-    from app.core.encryption import encrypt_field
-    from app.models.boltz_swap import BoltzSwap, SwapStatus
-    from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
-
-    factory = async_sessionmaker(db_engine, expire_on_commit=False)
-    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
-
-    swap = BoltzSwap(
-        id=_uuid4(),
-        api_key_id=_uuid4(),
-        boltz_swap_id="refund-no-addr",
-        status=SwapStatus.CREATED,
-        invoice_amount_sats=250_000,
-        destination_address="bcrt1qdest",
-        status_history=[],
-        claim_private_key_hex=encrypt_field("ab" * 32),
-        claim_public_key_hex="02" + "cd" * 32,
-        boltz_swap_tree_json={"claimLeaf": {}},
-        timeout_block_height=800_000,
-    )
-    db_session.add(swap)
-    await db_session.commit()
-
-    class _StubLnd:
-        async def new_address(self, **_kwargs):
-            return None, "wallet locked"
-
-    monkeypatch.setattr(lnd_mod, "lnd_service", _StubLnd())
-
-    deps = build_default_submarine_hop_deps()
-    hex_value, err = await deps.run_refund_subprocess(
-        swap_id="refund-no-addr",
-        session=_session(
-            status=AnonymizeStatus.FUNDING.value,
-            source_kind="onchain-self",
-        ),
-    )
-    assert hex_value is None
-    assert "could not derive change address" in err
+def _refund_session():
+    sess = _session(status=AnonymizeStatus.FUNDING.value, source_kind="onchain-self")
+    sess.pipeline_json = {"submarine_funding_tx_hex": "0200lockuphex"}
+    return sess
 
 
 def _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, *, boltz_swap_id: str):
@@ -1759,6 +1725,7 @@ def _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, *, boltz
         api_key_id=_uuid4(),
         boltz_swap_id=boltz_swap_id,
         status=SwapStatus.CREATED,
+        managed_by="anonymize",
         invoice_amount_sats=250_000,
         destination_address="bcrt1qdest",
         status_history=[],
@@ -1771,110 +1738,142 @@ def _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, *, boltz
     return swap
 
 
-class _FakeClaimTxHex:
-    def __init__(self, value):
-        self.value = value
-
-
-class _FakeSubprocessResult:
-    def __init__(self, *, returncode, hex_value):
-        self.returncode = returncode
-        self.claim_tx_hex = _FakeClaimTxHex(hex_value)
-
-
-def _refund_lnd_with_address(monkeypatch):
+def _refund_lnd_with_address(monkeypatch, *, address="bcrt1p" + "f" * 58, err=None):
     import app.services.lnd_service as lnd_mod
 
     class _StubLnd:
         async def new_address(self, **_kwargs):
-            return {"address": "bcrt1p" + "f" * 58}, None
+            return ({"address": address} if address else None), err
 
     monkeypatch.setattr(lnd_mod, "lnd_service", _StubLnd())
 
 
+def _stub_anonymize_chain(monkeypatch, *, tip=800_100, tip_err=None, feerate=3.0):
+    from app.services.anonymize import chain_egress
+
+    async def _tip(**_kw):
+        return tip, tip_err
+
+    async def _fee(**_kw):
+        return feerate, None
+
+    monkeypatch.setattr(chain_egress, "get_anonymize_tip_height", _tip)
+    monkeypatch.setattr(chain_egress, "get_anonymize_economy_feerate", _fee)
+
+
 @pytest.mark.asyncio
-async def test_submarine_run_refund_subprocess_returns_fd_hex_on_success(
+async def test_submarine_run_refund_subprocess_errors_when_change_address_unavailable(
     monkeypatch,
     db_session,
     db_engine,
 ) -> None:
-    """A clean refund run returns the out-of-band tx hex the script
-    wrote, which the hop body then broadcasts to reclaim the lockup."""
-    from app.services.anonymize import subprocess as sub_mod
+    """The refund output needs a wallet-controlled p2tr address; when LND
+    can't derive one the adapter fails closed before building anything."""
+    from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
+
+    _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-no-addr")
+    await db_session.commit()
+    _refund_lnd_with_address(monkeypatch, address=None, err="wallet locked")
+
+    deps = build_default_submarine_hop_deps()
+    hex_value, err = await deps.run_refund_subprocess(swap_id="refund-no-addr", session=_refund_session())
+    assert hex_value is None
+    assert "could not derive change address" in err
+
+
+@pytest.mark.asyncio
+async def test_submarine_refund_requires_the_recorded_lockup_tx(monkeypatch, db_session, db_engine) -> None:
+    """The lockup is the funding tx the hop broadcast; without it there is
+    nothing to refund and the wallet's Boltz is never asked for it."""
+    from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
+
+    _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-nolock")
+    await db_session.commit()
+    deps = build_default_submarine_hop_deps()
+    sess = _refund_session()
+    sess.pipeline_json = {}
+    hex_value, err = await deps.run_refund_subprocess(swap_id="refund-nolock", session=sess)
+    assert hex_value is None
+    assert "funding (lockup) tx was not recorded" in err
+
+
+@pytest.mark.asyncio
+async def test_submarine_refund_cooperative_on_anonymize_channel(monkeypatch, db_session, db_engine) -> None:
+    """The cooperative refund goes to the session's operator over an
+    isolated circuit, with the recorded lockup, and is not broadcast by the
+    script: the hop broadcasts it."""
+    import app.services.boltz_service as boltz_mod
     from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
 
     _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-ok")
     await db_session.commit()
     _refund_lnd_with_address(monkeypatch)
+    _stub_anonymize_chain(monkeypatch)
+    calls = []
 
-    async def _fake_run(**_kwargs):
-        return _FakeSubprocessResult(returncode=0, hex_value="0200refundhex")
+    async def _fake_refund(swap, **kw):
+        calls.append(kw)
+        return "txid", "0200refundhex", None
 
-    monkeypatch.setattr(sub_mod, "run_boltz_claim_js", _fake_run)
-
+    monkeypatch.setattr(boltz_mod.boltz_service, "refund_submarine_with_hex", _fake_refund)
     deps = build_default_submarine_hop_deps()
-    hex_value, err = await deps.run_refund_subprocess(
-        swap_id="refund-ok",
-        session=_session(status=AnonymizeStatus.FUNDING.value, source_kind="onchain-self"),
-    )
-    assert err is None
-    assert hex_value == "0200refundhex"
+    hex_value, err = await deps.run_refund_subprocess(swap_id="refund-ok", session=_refund_session())
+    assert (hex_value, err) == ("0200refundhex", None)
+    (kw,) = calls
+    assert kw["mode"] == "cooperative"
+    assert kw["broadcast"] is False
+    assert kw["lockup_tx_hex"] == "0200lockuphex"
+    assert kw["boltz_url"]
+    assert "@" in kw["socks_proxy"]
+    assert kw["fee_rate_sat_vb"] == 3.0
 
 
 @pytest.mark.asyncio
-async def test_submarine_run_refund_subprocess_errors_on_empty_fd_hex(
-    monkeypatch,
-    db_session,
-    db_engine,
-) -> None:
-    """A run that produces no fd hex is a failure — the refund tx must be
-    captured out-of-band or the funds can't be reclaimed."""
-    from app.services.anonymize import subprocess as sub_mod
+async def test_submarine_refund_falls_back_to_unilateral_after_timeout(monkeypatch, db_session, db_engine) -> None:
+    """An operator that will not co-sign (or is gone) cannot block the
+    refund: after the timeout the script-path refund needs nobody."""
+    import app.services.boltz_service as boltz_mod
     from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
 
-    _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-nohex")
+    _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-uni")
     await db_session.commit()
     _refund_lnd_with_address(monkeypatch)
+    _stub_anonymize_chain(monkeypatch, tip=800_050)
+    modes = []
 
-    async def _fake_run(**_kwargs):
-        return _FakeSubprocessResult(returncode=0, hex_value=None)
+    async def _fake_refund(swap, **kw):
+        modes.append((kw["mode"], kw.get("current_block_height")))
+        if kw["mode"] == "cooperative":
+            return None, None, "operator unreachable"
+        return "txid", "0200unilateral", None
 
-    monkeypatch.setattr(sub_mod, "run_boltz_claim_js", _fake_run)
-
+    monkeypatch.setattr(boltz_mod.boltz_service, "refund_submarine_with_hex", _fake_refund)
     deps = build_default_submarine_hop_deps()
-    hex_value, err = await deps.run_refund_subprocess(
-        swap_id="refund-nohex",
-        session=_session(status=AnonymizeStatus.FUNDING.value, source_kind="onchain-self"),
-    )
-    assert hex_value is None
-    assert "no fd-3 hex" in err
+    hex_value, err = await deps.run_refund_subprocess(swap_id="refund-uni", session=_refund_session())
+    assert (hex_value, err) == ("0200unilateral", None)
+    assert modes == [("cooperative", None), ("unilateral", 800_050)]
 
 
 @pytest.mark.asyncio
-async def test_submarine_run_refund_subprocess_translates_timeout(
-    monkeypatch,
-    db_session,
-    db_engine,
-) -> None:
-    from app.services.anonymize import subprocess as sub_mod
+async def test_submarine_refund_reports_both_failures(monkeypatch, db_session, db_engine) -> None:
+    import app.services.boltz_service as boltz_mod
     from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
 
-    _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-timeout")
+    _seed_submarine_swap_for_refund(db_session, db_engine, monkeypatch, boltz_swap_id="refund-bad")
     await db_session.commit()
     _refund_lnd_with_address(monkeypatch)
+    _stub_anonymize_chain(monkeypatch, tip=799_000)
 
-    async def _fake_run(**_kwargs):
-        raise sub_mod.SubprocessTimeoutError("budget exceeded")
+    async def _fake_refund(swap, **kw):
+        if kw["mode"] == "cooperative":
+            return None, None, "operator unreachable"
+        return None, None, "Lockup timeout has not passed yet (1000 blocks remaining)"
 
-    monkeypatch.setattr(sub_mod, "run_boltz_claim_js", _fake_run)
-
+    monkeypatch.setattr(boltz_mod.boltz_service, "refund_submarine_with_hex", _fake_refund)
     deps = build_default_submarine_hop_deps()
-    hex_value, err = await deps.run_refund_subprocess(
-        swap_id="refund-timeout",
-        session=_session(status=AnonymizeStatus.FUNDING.value, source_kind="onchain-self"),
-    )
+    hex_value, err = await deps.run_refund_subprocess(swap_id="refund-bad", session=_refund_session())
     assert hex_value is None
-    assert "timeout" in err
+    assert "operator unreachable" in err and "1000 blocks remaining" in err
 
 
 @pytest.mark.asyncio

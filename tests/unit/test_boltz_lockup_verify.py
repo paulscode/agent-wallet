@@ -50,6 +50,7 @@ def _call_submarine():
         network="regtest",
         preimage_hash_hex="ab" * 32,
         timeout_block_height=900_100,
+        current_block_height=900_000,
     )
 
 
@@ -62,6 +63,7 @@ def _call_reverse():
         network="regtest",
         preimage_hash_hex="ab" * 32,
         timeout_block_height=900_100,
+        current_block_height=900_000,
     )
 
 
@@ -230,3 +232,50 @@ def test_scripts_dir_points_at_repo_scripts():
     d = blv.scripts_dir()
     assert d.endswith("scripts")
     assert os.path.isdir(d)
+
+
+class TestTimeoutRange:
+    """The swap timeout must leave us time to claim (reverse) and must not
+    lock our funds too long (submarine). Checked before any subprocess."""
+
+    def test_reverse_too_soon_refused(self):
+        ok, reason = blv.check_swap_timeout("reverse", 900_010, 900_000)
+        assert not ok and reason.startswith("timeout_too_soon")
+
+    def test_reverse_enough_blocks_ok(self):
+        assert blv.check_swap_timeout("reverse", 900_144, 900_000) == (True, "ok")
+
+    def test_submarine_too_far_refused(self):
+        ok, reason = blv.check_swap_timeout("submarine", 905_000, 900_000)
+        assert not ok and reason.startswith("timeout_too_far")
+
+    def test_submarine_in_past_refused(self):
+        ok, reason = blv.check_swap_timeout("submarine", 899_999, 900_000)
+        assert not ok and reason.startswith("timeout_in_past")
+
+    def test_submarine_normal_ok(self):
+        assert blv.check_swap_timeout("submarine", 900_288, 900_000) == (True, "ok")
+
+    def test_unknown_tip_fails_closed(self):
+        ok, reason = blv.check_swap_timeout("reverse", 900_144, None)
+        assert not ok and reason == "timeout_unchecked_tip_unknown"
+
+    def test_garbage_timeout_fails_closed(self):
+        ok, reason = blv.check_swap_timeout("submarine", "soon", 900_000)
+        assert not ok and reason == "timeout_missing"
+
+    def test_wrapper_refuses_before_running_node(self, monkeypatch):
+        def _boom(*a, **k):
+            raise AssertionError("verifier subprocess must not run")
+
+        monkeypatch.setattr(blv.subprocess, "run", _boom)
+        ok, reason = blv.verify_submarine_lockup_address(
+            swap_tree_json={"claimLeaf": {}, "refundLeaf": {}},
+            refund_public_key_hex="aa" * 32,
+            lockup_address="bc1ptest",
+            network="regtest",
+            preimage_hash_hex="ab" * 32,
+            timeout_block_height=990_000,
+            current_block_height=900_000,
+        )
+        assert not ok and reason.startswith("timeout_too_far")

@@ -323,6 +323,24 @@ def _classify_status(
         )
 
     if status == SwapStatus.FAILED:
+        if error_message == "Max retries exceeded":
+            # Before 0.4.20 a swap whose Boltz stopped answering was marked
+            # failed after ~14 h of polling, even when we had paid and Boltz
+            # had locked funds. The fallback claim endpoint checks that our
+            # payment is held or settled before it claims.
+            return RecoveryHint(
+                state=STATE_FAILED,
+                severity=SEVERITY_WARNING,
+                headline="Boltz stopped answering",
+                detail=(
+                    "This swap was marked failed because Boltz stopped answering. If your "
+                    "Lightning payment went through and Boltz locked the funds on chain, the "
+                    "fallback claim can take them without Boltz. It checks your payment first "
+                    "and does nothing if Boltz was never paid."
+                ),
+                actions=(ACTION_UNILATERAL_CLAIM,),
+                metadata={"error_message": error_message},
+            )
         return RecoveryHint(
             state=STATE_FAILED,
             severity=SEVERITY_WARNING,
@@ -468,12 +486,10 @@ def _classify_status(
             # the same retry button available — just downgrade the copy
             # and severity so the user doesn't think the swap is stuck.
             recent_failure_age = _seconds_since(
-                swap.recovery_attempted_at, now,
+                swap.recovery_attempted_at,
+                now,
             )
-            if (
-                recent_failure_age is not None
-                and recent_failure_age < CLAIM_RETRY_GRACE_SECONDS
-            ):
+            if recent_failure_age is not None and recent_failure_age < CLAIM_RETRY_GRACE_SECONDS:
                 return RecoveryHint(
                     state=STATE_CLAIM_RETRY_IN_PROGRESS,
                     severity=SEVERITY_INFO,
@@ -499,10 +515,7 @@ def _classify_status(
                 metadata={
                     "recovery_count": swap.recovery_count or 0,
                     "error_message": error_message,
-                    "seconds_since_last_attempt": (
-                        int(recent_failure_age)
-                        if recent_failure_age is not None else None
-                    ),
+                    "seconds_since_last_attempt": (int(recent_failure_age) if recent_failure_age is not None else None),
                 },
             )
         return RecoveryHint(
@@ -520,9 +533,11 @@ def _classify_status(
                 severity=SEVERITY_WARNING,
                 headline="Lockup not yet seen",
                 detail=(
-                    "Lightning paid Boltz but the on-chain lockup has not been detected "
-                    "yet. This is usually transient; if it persists, contact Boltz."
+                    "Lightning paid Boltz but Boltz has not reported its on-chain lockup "
+                    "yet. This is usually transient. If Boltz has stopped answering, the "
+                    "fallback claim looks for the lockup on chain and claims it without Boltz."
                 ),
+                actions=(ACTION_UNILATERAL_CLAIM,),
                 metadata={"seconds_since_update": int(age)},
             )
         return RecoveryHint(

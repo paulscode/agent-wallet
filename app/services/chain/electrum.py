@@ -911,6 +911,14 @@ class ElectrumChainBackend:
             return None
         return max(1, int(rate))
 
+    async def get_transaction_hex(self, txid: str) -> tuple[Optional[str], Optional[str]]:
+        data, err = await self._request_or_error("blockchain.transaction.get", [txid, False])
+        if err is not None:
+            return None, err
+        if not isinstance(data, str) or not data:
+            return None, "electrum: malformed transaction hex"
+        return data, None
+
     async def get_transaction(self, txid: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         data, err = await self._request_or_error("blockchain.transaction.get", [txid, True])
         if err is not None:

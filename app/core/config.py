@@ -189,6 +189,12 @@ class Settings(BaseSettings):
     # swap invoice no single channel could carry alone — the common
     # ``no_route`` cause on small-channel nodes. 1 disables splitting.
     boltz_payment_max_parts: int = 16
+    # Sane range for a swap's timeout, checked before we pay or fund it.
+    # Reverse swap: we must claim before the timeout, so it has to leave us
+    # enough blocks. Submarine swap: our funds sit in the lockup until the
+    # timeout, so it must not be far out.
+    boltz_reverse_min_timeout_blocks: int = 24
+    boltz_submarine_max_timeout_blocks: int = 1008
 
     # ── BOLT 12 Gateway ──
     # gRPC target of the bare-LDK onion-message gateway daemon.

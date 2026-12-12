@@ -17,7 +17,6 @@ Tests:
 
 import hashlib
 import json
-import subprocess
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -3504,6 +3503,12 @@ class TestCooperativeRefundSubmarine:
                 new_callable=AsyncMock,
                 return_value=(None, "lockup 404"),
             ),
+            patch.object(
+                svc,
+                "_lockup_tx_hex_from_chain",
+                new_callable=AsyncMock,
+                return_value=(None, "no unspent output at the lockup address"),
+            ),
             patch(
                 "app.services.boltz_service.asyncio.create_subprocess_exec",
                 new=spawn_mock,
@@ -3512,7 +3517,9 @@ class TestCooperativeRefundSubmarine:
             mock_path.exists.return_value = True
             txid, err = await svc.cooperative_refund_submarine(swap, "bcrt1qrefund")
         assert txid is None
+        # Both sources are reported: Boltz, then the chain fallback.
         assert "lockup 404" in err
+        assert "no unspent output" in err
         spawn_mock.assert_not_called()
 
     @pytest.mark.asyncio

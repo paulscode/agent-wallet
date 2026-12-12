@@ -118,6 +118,44 @@ def verify_liquid_lockup_address(
     return bool(parsed.get("ok")), str(parsed.get("reason") or ("ok" if parsed.get("ok") else "unknown"))
 
 
+def check_swap_timeout(
+    kind: str,
+    timeout_block_height: Any,
+    current_block_height: int | None,
+) -> tuple[bool, str]:
+    """Is a swap's timeout in a sane range for us? ``(ok, reason)``.
+
+    ``reverse``: we claim with our preimage before the timeout (after it,
+    the operator can refund), so it must leave at least
+    ``BOLTZ_REVERSE_MIN_TIMEOUT_BLOCKS``. ``submarine``: our funds are
+    locked until the timeout (our refund leaf opens then), so it must be in
+    the future and at most ``BOLTZ_SUBMARINE_MAX_TIMEOUT_BLOCKS`` away. An
+    unknown tip fails closed: the check is what makes the terms safe.
+    """
+    from app.core.config import settings
+
+    if current_block_height is None:
+        return False, "timeout_unchecked_tip_unknown"
+    try:
+        timeout = int(timeout_block_height)
+    except (TypeError, ValueError):
+        return False, "timeout_missing"
+    delta = timeout - int(current_block_height)
+    if kind == "reverse":
+        minimum = int(settings.boltz_reverse_min_timeout_blocks)
+        if delta < minimum:
+            return False, f"timeout_too_soon:{delta}<{minimum}"
+        return True, "ok"
+    if kind == "submarine":
+        maximum = int(settings.boltz_submarine_max_timeout_blocks)
+        if delta <= 0:
+            return False, f"timeout_in_past:{delta}"
+        if delta > maximum:
+            return False, f"timeout_too_far:{delta}>{maximum}"
+        return True, "ok"
+    return False, f"unknown_swap_kind:{kind}"
+
+
 def verify_reverse_lockup_address(
     *,
     swap_tree_json: Any,
@@ -126,7 +164,9 @@ def verify_reverse_lockup_address(
     lockup_address: str,
     network: str,
     preimage_hash_hex: str,
-    timeout_block_height: int,
+    # As the operator returned it; ``check_swap_timeout`` validates it.
+    timeout_block_height: Any,
+    current_block_height: int | None,
 ) -> tuple[bool, str]:
     """Verify a reverse-swap lockup address commits to the swap tree + our
     claim key BEFORE the wallet pays the swap's hold invoice.
@@ -140,7 +180,11 @@ def verify_reverse_lockup_address(
     early, before any LN funds move.
 
     Returns ``(ok, reason)``. Fails closed on any subprocess / parse error.
+    Also checks the timeout leaves us time to claim (``check_swap_timeout``).
     """
+    ok, reason = check_swap_timeout("reverse", timeout_block_height, current_block_height)
+    if not ok:
+        return False, reason
     script = Path(scripts_dir()) / "boltz_verify_lockup_address.js"
     if not script.is_file():
         return False, "verifier_script_missing"
@@ -198,7 +242,9 @@ def verify_submarine_lockup_address(
     lockup_address: str,
     network: str,
     preimage_hash_hex: str,
-    timeout_block_height: int,
+    # As the operator returned it; ``check_swap_timeout`` validates it.
+    timeout_block_height: Any,
+    current_block_height: int | None,
     claim_public_key_hex: str | None = None,
 ) -> tuple[bool, str]:
     """Verify a submarine lockup address commits to the swap tree + our
@@ -212,8 +258,12 @@ def verify_submarine_lockup_address(
     preventing direct theft of the funding amount.
 
     Returns ``(ok, reason)``. Fails closed: any subprocess / parse error
-    yields ``(False, reason)`` so the caller refuses to fund.
+    yields ``(False, reason)`` so the caller refuses to fund. Also checks
+    the timeout does not lock our funds too long (``check_swap_timeout``).
     """
+    ok, reason = check_swap_timeout("submarine", timeout_block_height, current_block_height)
+    if not ok:
+        return False, reason
     script = Path(scripts_dir()) / "boltz_verify_lockup_address.js"
     if not script.is_file():
         return False, "verifier_script_missing"

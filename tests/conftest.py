@@ -551,6 +551,43 @@ def _restore_app_main_logger():
 
 
 @pytest.fixture(autouse=True)
+def _no_live_fee_estimate_for_boltz_scripts(monkeypatch, request):
+    """Wallet claims and refunds ask the fee estimator for a rate, and swap
+    creation reads the chain tip. In tests
+    that would go to the network (a DNS lookup that stalls each claim test
+    for tens of seconds), so default it to "no estimate". Tests that cover
+    the fee path patch ``_wallet_fee_rate`` or the estimator themselves."""
+    if request.node.get_closest_marker("real_chain_lookups"):
+        return
+    try:
+        from app.services.boltz_service import BoltzSwapService
+    except Exception:  # noqa: BLE001
+        return
+
+    async def _none(self, priority: str = "medium"):
+        return None
+
+    monkeypatch.setattr(BoltzSwapService, "_wallet_fee_rate", _none)
+
+    # Same for the chain tip the swap timeout check reads: a fixed height
+    # that keeps the fixtures' timeouts in range. Tests of the check itself
+    # call ``check_swap_timeout`` / the verifiers directly.
+    async def _tip(self):
+        return None
+
+    monkeypatch.setattr(BoltzSwapService, "_tip_height_for_check", _tip)
+    try:
+        from app.services.anonymize import boltz_egress
+    except Exception:  # noqa: BLE001
+        return
+
+    async def _anon_tip():
+        return None
+
+    monkeypatch.setattr(boltz_egress, "_anonymize_tip_for_check", _anon_tip)
+
+
+@pytest.fixture(autouse=True)
 def _disable_bolt12_subscriber_lnd_probes(monkeypatch):
     """2026-06-12: the subscriber loops added two new pre-flight
     LND calls: the S4 warmup probe (``get_info`` before each stream

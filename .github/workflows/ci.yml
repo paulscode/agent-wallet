@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
-    branches: [main]
+    branches: [master]
 
 # Least-privilege default token scope for every job.
 permissions:
@@ -60,6 +60,37 @@ jobs:
         with:
           name: coverage-report
           path: coverage.xml
+
+  regtest:
+    name: Boltz scripts on regtest
+    # Runs the claim and refund scripts (both modes, the Boltz failure
+    # cases, sign-only) against a real node. The suite above skips this test
+    # when no bitcoind is on PATH.
+    runs-on: ubuntu-latest
+    env:
+      KNOTS_VERSION: 29.3.knots20260508
+      # From the release's SHA256SUMS on bitcoinknots.org.
+      KNOTS_SHA256: 70bd12fb56a2fe3908e0f44f7f142f77a55aabc8427bf00b61cfa4deedcf0899
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Install bitcoind (Bitcoin Knots, checksum-pinned)
+        run: |
+          f="bitcoin-${KNOTS_VERSION}-x86_64-linux-gnu.tar.gz"
+          curl -fsSLO "https://bitcoinknots.org/files/29.x/${KNOTS_VERSION}/${f}"
+          echo "${KNOTS_SHA256}  ${f}" | sha256sum -c -
+          tar -xzf "${f}"
+          echo "AW_REGTEST_BITCOIND=$PWD/bitcoin-${KNOTS_VERSION}/bin/bitcoind" >> "$GITHUB_ENV"
+      - run: cd scripts && npm ci
+      - run: pip install -e ".[dev]"
+      - name: Run the regtest test
+        run: pytest -q -p no:cacheprovider tests/integration/test_boltz_scripts_regtest.py
 
   security:
     name: Dependency Audit

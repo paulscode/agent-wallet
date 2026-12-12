@@ -99,6 +99,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.COMPLETED
 
         mock_db = self._make_mock_db(swap=swap)
@@ -112,6 +114,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.FAILED
 
         mock_db = self._make_mock_db(swap=swap)
@@ -126,6 +130,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -170,6 +176,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -202,6 +210,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.PAYING_INVOICE
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -236,6 +246,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.PAYING_INVOICE
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -270,6 +282,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -319,6 +333,8 @@ class TestRunProcessSwap:
         expected_hash = "15ce98b6d04136af61069758a49aa247e5f62da719688a7d32f4ed952de7251b"
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 101920
         swap.boltz_invoice = real_invoice
@@ -378,6 +394,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."  # decoder returns None on this — that's OK
@@ -418,6 +436,8 @@ class TestRunProcessSwap:
         )
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 101920
         swap.boltz_invoice = real_invoice
@@ -462,6 +482,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.INVOICE_PAID
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -495,6 +517,8 @@ class TestRunProcessSwap:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."
@@ -560,6 +584,8 @@ class TestMarkSwapFailed:
         from app.tasks.boltz_tasks import _mark_swap_failed
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.CREATED
         swap.status_history = []
 
@@ -581,6 +607,8 @@ class TestMarkSwapFailed:
         from app.tasks.boltz_tasks import _mark_swap_failed
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.COMPLETED
 
         mock_db = AsyncMock()
@@ -727,6 +755,8 @@ class TestRunProcessSwapInvoicePaid:
         from app.tasks.boltz_tasks import _run_process_swap
 
         swap = MagicMock()
+
+        swap.managed_by = None  # a wallet swap (real rows have the column)
         swap.status = SwapStatus.INVOICE_PAID
         swap.invoice_amount_sats = 100000
         swap.boltz_invoice = "lnbcrt1..."

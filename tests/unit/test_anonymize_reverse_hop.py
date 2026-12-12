@@ -793,3 +793,57 @@ async def test_exiting_claim_subprocess_failure_surfaces(db_session) -> None:
     out = await execute_reverse_hop_step(db_session, s, deps)
     assert out.kind == "error"
     assert "claim_subprocess" in out.detail
+
+
+@pytest.mark.asyncio
+async def test_exiting_broadcast_via_boltz_uses_the_operator_after_checks(
+    db_session,
+    monkeypatch,
+) -> None:
+    """The claim script only signs; with broadcast_via=boltz the hop hands
+    the persisted claim to the session's operator itself."""
+    monkeypatch.setattr(settings, "anonymize_broadcast_via", "boltz")
+    pj = {
+        "exit": {"destination_address": "bcrt1qtest"},
+        "reverse_swap_id": "swap-zz",
+        "reverse_swap_invoice": "lnbcrt1zz",
+        "reverse_payment_chunks_k_requested": 1,
+    }
+    s = _session(pj=pj)
+    db_session.add(s)
+    await db_session.flush()
+    deps = _mock_deps(claim_returns=(_VALID_CLAIM_TX_HEX, None))
+    deps.boltz_broadcast_tx = AsyncMock(return_value=("txid", None))
+    out = await execute_reverse_hop_step(db_session, s, deps)
+    assert out.kind == "claim_broadcast"
+    deps.boltz_broadcast_tx.assert_awaited_once()
+    assert deps.boltz_broadcast_tx.await_args.args[0] == _VALID_CLAIM_TX_HEX
+    # The claim was persisted first, so the grace sweep can re-broadcast.
+    assert s.claim_tx_hex == _VALID_CLAIM_TX_HEX
+    # It also received the session and the operator's checked fee rate.
+    claim_kwargs = deps.run_claim_subprocess.await_args.kwargs
+    assert claim_kwargs["session"] is s
+    assert "fee_rate_sat_vb" in claim_kwargs
+
+
+@pytest.mark.asyncio
+async def test_operator_broadcast_failure_is_left_to_the_grace_sweep(
+    db_session,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(settings, "anonymize_broadcast_via", "boltz")
+    pj = {
+        "exit": {"destination_address": "bcrt1qtest"},
+        "reverse_swap_id": "swap-zz",
+        "reverse_swap_invoice": "lnbcrt1zz",
+        "reverse_payment_chunks_k_requested": 1,
+    }
+    s = _session(pj=pj)
+    db_session.add(s)
+    await db_session.flush()
+    deps = _mock_deps(claim_returns=(_VALID_CLAIM_TX_HEX, None))
+    deps.boltz_broadcast_tx = AsyncMock(return_value=(None, "operator down"))
+    out = await execute_reverse_hop_step(db_session, s, deps)
+    assert out.kind == "claim_broadcast"
+    assert s.broadcast_deadline_unix_s is not None
+    deps.chain_broadcast_tx.assert_not_awaited()

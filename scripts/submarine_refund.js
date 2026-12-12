@@ -309,6 +309,10 @@ async function main() {
     emitTxHexStdout = false,
     // Total time allowed for Boltz to take the broadcast (tests shorten it).
     broadcastDeadlineMs = 15000,
+    // false: sign without sending it anywhere; the caller broadcasts. The
+    // event is {event: 'refund_signed', txid}, plus txHex when
+    // emitTxHexStdout is set; BOLTZ_TX_OUT_FILE gets the hex when set.
+    broadcast = true,
   } = input;
 
   const refundFeeRate = Number.isFinite(feeRate) && feeRate > 0
@@ -447,6 +451,13 @@ async function main() {
     refundTx.ins[0].witness = [finalSig];
 
     const finalTxHex = refundTx.toHex();
+    if (!broadcast) {
+      maybeWriteFd3(finalTxHex);
+      console.log(JSON.stringify({
+        event: 'refund_signed', txid: refundTx.getId(), mode: 'cooperative', ...(emitTxHexStdout ? { txHex: finalTxHex } : {}),
+      }));
+      return;
+    }
     const txid = await broadcastViaBoltz(boltzUrl, refundTx, finalTxHex, {
       emitTxHexStdout, onFail: maybeWriteFd3, deadlineMs: broadcastDeadlineMs,
     });
@@ -528,6 +539,13 @@ async function main() {
     resignScriptPath(refundTx, swapOutput, keys, tree.refundLeaf);
 
     const finalTxHex = refundTx.toHex();
+    if (!broadcast) {
+      maybeWriteFd3(finalTxHex);
+      console.log(JSON.stringify({
+        event: 'refund_signed', txid: refundTx.getId(), mode: 'unilateral', ...(emitTxHexStdout ? { txHex: finalTxHex } : {}),
+      }));
+      return;
+    }
     const txid = await broadcastViaBoltz(boltzUrl, refundTx, finalTxHex, {
       emitTxHexStdout, onFail: maybeWriteFd3, deadlineMs: broadcastDeadlineMs,
     });

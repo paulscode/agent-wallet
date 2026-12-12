@@ -91,6 +91,18 @@ def _boltz_base_url() -> str:
     return settings.boltz_api_url
 
 
+async def _anonymize_tip_for_check() -> int | None:
+    """Chain tip for the swap timeout check, through the anonymize chain
+    client (never the wallet's shared one). None fails the check closed."""
+    from .chain_egress import get_anonymize_tip_height
+
+    tip, err = await get_anonymize_tip_height()
+    if err is not None or tip is None:
+        logger.warning("anonymize: chain tip for the swap timeout check unavailable: %s", err)
+        return None
+    return int(tip)
+
+
 def _generate_preimage() -> tuple[str, str]:
     """Generate a 32-byte random preimage + its SHA-256 hash."""
     preimage = secrets.token_bytes(32)
@@ -446,6 +458,7 @@ class AnonymizeBoltzClient:
             network=settings.bitcoin_network,
             preimage_hash_hex=preimage_hash_hex,
             timeout_block_height=data.get("timeoutBlockHeight"),
+            current_block_height=await _anonymize_tip_for_check(),
         )
         if not ok:
             logger.error(
@@ -474,6 +487,8 @@ class AnonymizeBoltzClient:
             timeout_block_height=data.get("timeoutBlockHeight"),
             boltz_blinding_key=data.get("blindingKey"),
             status=SwapStatus.CREATED,
+            # Anonymize drives this swap; the wallet's processor must not.
+            managed_by="anonymize",
             boltz_status="swap.created",
             status_history=[
                 {
@@ -596,6 +611,7 @@ class AnonymizeBoltzClient:
             network=settings.bitcoin_network,
             preimage_hash_hex=submarine_payment_hash,
             timeout_block_height=data.get("timeoutBlockHeight"),
+            current_block_height=await _anonymize_tip_for_check(),
             claim_public_key_hex=data.get("claimPublicKey"),
         )
         if not ok:
@@ -650,6 +666,8 @@ class AnonymizeBoltzClient:
             timeout_block_height=data.get("timeoutBlockHeight"),
             boltz_blinding_key=data.get("blindingKey"),
             status=SwapStatus.CREATED,
+            # Anonymize drives this swap; the wallet's processor must not.
+            managed_by="anonymize",
             boltz_status="swap.created",
             status_history=[
                 {
@@ -714,6 +732,39 @@ class AnonymizeBoltzClient:
         if not isinstance(data, dict):
             return None, None, "Boltz status response was not a JSON object"
         return data.get("status"), data, None
+
+    async def broadcast_transaction(self, tx_hex: str) -> tuple[str | None, str | None]:
+        """POST a signed transaction to the operator's
+        ``/chain/BTC/transaction`` through the anonymize HTTP wrapper.
+
+        Used by the reverse hop when ``ANONYMIZE_BROADCAST_VIA=boltz``: the
+        claim script only signs, and the hop broadcasts after its checks
+        and jitter. Returns ``(txid, None)`` or ``(None, error)``; the txid
+        is the operator's report, which the hop checks against the txid it
+        computed from the hex.
+        """
+        if not isinstance(tx_hex, str) or not tx_hex.strip():
+            return None, "tx_hex must be a non-empty string"
+        port = self._resolved_port()
+        url = f"{self._base_url}/chain/BTC/transaction"
+        try:
+            async with get_anonymize_client(
+                call_site=_CALL_SITE,
+                socks_host=self._socks_host,
+                socks_port=port,
+                timeout_s=self._timeout_s,
+            ) as client:
+                response = await request_capped(client, "POST", url, json={"hex": tx_hex.strip()})
+                response.raise_for_status()
+                data = response.json()
+        except httpx.HTTPStatusError as exc:
+            return None, f"Boltz broadcast failed: {exc.response.status_code}: {exc.response.text[:200]}"
+        except Exception as exc:  # noqa: BLE001
+            return None, f"Boltz broadcast egress failed: {exc}"
+        txid = data.get("id") if isinstance(data, dict) else None
+        if not txid:
+            return None, "Boltz broadcast response carried no txid"
+        return str(txid), None
 
 
 # --------------------------------------------------------------------

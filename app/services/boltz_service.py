@@ -14,10 +14,10 @@ Key improvements over earlier implementations:
 - Recovery on startup for interrupted swaps
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
-import asyncio
 import logging
 import os
 import secrets
@@ -773,6 +773,7 @@ class BoltzSwapService:
             network=settings.bitcoin_network,
             preimage_hash_hex=submarine_payment_hash,
             timeout_block_height=data.get("timeoutBlockHeight"),
+            current_block_height=await self._tip_height_for_check(),
             claim_public_key_hex=data.get("claimPublicKey"),
         )
         if not ok:
@@ -832,6 +833,9 @@ class BoltzSwapService:
             timeout_block_height=data.get("timeoutBlockHeight"),
             boltz_blinding_key=data.get("blindingKey"),
             status=SwapStatus.CREATED,
+            # The reverse-swap processor must never pick this up: it would
+            # try to pay our own invoice.
+            managed_by="submarine",
             boltz_status="swap.created",
             status_history=[
                 {
@@ -979,6 +983,7 @@ class BoltzSwapService:
             network=settings.bitcoin_network,
             preimage_hash_hex=preimage_hash_hex,
             timeout_block_height=data.get("timeoutBlockHeight"),
+            current_block_height=await self._tip_height_for_check(),
         )
         if not ok:
             return None, f"Boltz reverse lockup address failed verification: {reason}"
@@ -1240,136 +1245,111 @@ class BoltzSwapService:
         lockup_tx_hex: str,
         *,
         publish_via_lnd: bool = True,
+        broadcast: bool = True,
+        boltz_url: Optional[str] = None,
+        socks_proxy: Optional[str] = None,
+        fee_rate_sat_vb: Optional[float] = None,
     ) -> tuple[Optional[str], Optional[str], Optional[str]]:
-        """Construct and broadcast a cooperative Taproot claim transaction.
+        """Cooperative Taproot claim; returns ``(txid, tx_hex, error)``.
 
-        Delegates to Node.js boltz-core for Musig2 signing.
-        Routes through Tor when configured.
+        Delegates to Node.js boltz-core for Musig2 signing. By default the
+        claim goes to the wallet's Boltz (over Tor when configured) and is
+        broadcast through Boltz and our LND. Anonymize passes its operator's
+        URL, an isolated Tor circuit, its own fee rate and
+        ``broadcast=False``: the script then only signs, and the hop
+        broadcasts on its own schedule and channel.
         """
-        if not CLAIM_SCRIPT_PATH.exists():
-            return None, None, f"Claim script not found at {CLAIM_SCRIPT_PATH}"
-
-        claim_input = {
-            "boltzUrl": self._boltz_url,
-            "swapId": swap.boltz_swap_id,
-            "preimage": decrypt_field(swap.preimage_hex),  # type: ignore[arg-type]
-            "claimPrivateKey": decrypt_field(swap.claim_private_key_hex),  # type: ignore[arg-type]
-            "refundPublicKey": swap.boltz_refund_public_key_hex,
-            "swapTree": swap.boltz_swap_tree_json,
-            "lockupTxHex": lockup_tx_hex,
-            "destinationAddress": swap.destination_address,
-            # Return the broadcast claim-tx hex on stdout so we can
-            # cross-check the output script against our destination.
-            "emitTxHexStdout": True,
-            # The script parses the destination for this network; without it
-            # it assumed mainnet, so a testnet/signet/regtest claim failed.
-            "network": settings.bitcoin_network,
-        }
-
-        proxy = self._proxy
-        if proxy:
-            claim_input["socksProxy"] = proxy
-
-        script_timeout = 120 if proxy else 60
-        # Use ``asyncio.create_subprocess_exec`` so the 60-120 s wait
-        # for the Node.js claim script does NOT block the event loop.
-        # The previous ``subprocess.run`` froze every coroutine in this
-        # loop for the script's lifetime — including any open DB
-        # session — which is what wedged 30 connections in ``idle in
-        # transaction`` and exhausted the SQLAlchemy pool. Other
-        # callers' HTTP requests + LND/Boltz timeouts now get to
-        # observe their own deadlines instead of starving.
-        stdout_bytes = b""
-        stderr_bytes = b""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                _NODE_BIN,
-                str(CLAIM_SCRIPT_PATH),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(CLAIM_SCRIPT_DIR),
-                env=_SUBPROCESS_ENV,
-            )
-        except FileNotFoundError:
-            return None, None, "Node.js not found for claim script execution"
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(input=json.dumps(claim_input).encode()),
-                timeout=script_timeout,
-            )
-        except asyncio.TimeoutError:
-            # ``proc.communicate`` doesn't kill the child on its own
-            # timeout — drain explicitly so the subprocess doesn't
-            # outlive its handle.
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
-            return None, None, f"Claim script timed out ({script_timeout}s)"
-        return await self._finish_boltz_script(
+        return await self._run_claim_script(
             swap,
+            lockup_tx_hex,
+            mode="cooperative",
             label="Claim script",
-            returncode=proc.returncode,
-            stdout_bytes=stdout_bytes,
-            stderr_bytes=stderr_bytes,
-            verify_claim=True,
             publish_via_lnd=publish_via_lnd,
+            broadcast=broadcast,
+            boltz_url=boltz_url,
+            socks_proxy=socks_proxy,
+            fee_rate_sat_vb=fee_rate_sat_vb,
         )
 
     async def unilateral_claim(
         self,
         swap: BoltzSwap,
         lockup_tx_hex: str,
+        fee_rate_sat_vb: Optional[float] = None,
     ) -> tuple[Optional[str], Optional[str]]:
-        """Construct and broadcast a unilateral script-path claim.
+        """Unilateral script-path claim; returns ``(txid, error)``.
 
-        Used as the post-timeout escape hatch when Boltz cooperative
-        signing is unavailable. Spends the lockup via the swap's
-        claim leaf (preimage + claim key + script-path Taproot witness)
-        rather than the cooperative key-path.
-
-        Delegates to the same Node.js script as :py:meth:`cooperative_claim`
-        but with ``mode="unilateral"`` in the input envelope. The script
-        broadcasts via Boltz's ``/chain/BTC/transaction`` endpoint, same
-        as the cooperative path.
+        The fallback for when Boltz will not co-sign: spends the lockup via
+        the swap's claim leaf (preimage + claim key). The claim leaf has no
+        timelock, so this works before the timeout; after it, Boltz's
+        refund competes for the same output.
         """
-        if not CLAIM_SCRIPT_PATH.exists():
-            return None, f"Claim script not found at {CLAIM_SCRIPT_PATH}"
+        txid, _tx_hex, error = await self._run_claim_script(
+            swap,
+            lockup_tx_hex,
+            mode="unilateral",
+            label="Unilateral claim script",
+            fee_rate_sat_vb=fee_rate_sat_vb,
+        )
+        return txid, error
 
-        claim_input = {
-            "mode": "unilateral",
-            "boltzUrl": self._boltz_url,
-            "swapId": swap.boltz_swap_id,
-            "preimage": decrypt_field(swap.preimage_hex),  # type: ignore[arg-type]
-            "claimPrivateKey": decrypt_field(swap.claim_private_key_hex),  # type: ignore[arg-type]
-            "refundPublicKey": swap.boltz_refund_public_key_hex,
-            "swapTree": swap.boltz_swap_tree_json,
-            "lockupTxHex": lockup_tx_hex,
-            "destinationAddress": swap.destination_address,
-            # Return the broadcast claim-tx hex on stdout for the output
-            # cross-check (see cooperative_claim).
-            "emitTxHexStdout": True,
-            # The script parses the destination for this network; without it
-            # it assumed mainnet, so a testnet/signet/regtest claim failed.
-            "network": settings.bitcoin_network,
-        }
-        proxy = self._proxy
-        if proxy:
-            claim_input["socksProxy"] = proxy
+    async def _tip_height_for_check(self) -> Optional[int]:
+        """Chain tip for the swap timeout check, or None (the check then
+        fails closed)."""
+        from app.services.mempool_fee_service import mempool_fee_service
 
-        script_timeout = 120 if proxy else 60
-        # See ``cooperative_claim``: blocking ``subprocess.run`` here
-        # froze the event loop for up to 120 s and was the upstream
-        # cause of leaked ``idle in transaction`` connections.
+        cached = mempool_fee_service.cached_tip_height
+        if cached is not None:
+            return int(cached)
+        try:
+            tip, err = await asyncio.wait_for(mempool_fee_service.get_block_tip_height(), timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Chain tip for the swap timeout check failed: %s", exc)
+            return None
+        return int(tip) if tip is not None and err is None else None
+
+    async def _wallet_fee_rate(self, priority: str = "medium") -> Optional[float]:
+        """Current fee estimate for a wallet claim or refund, clamped.
+
+        ``None`` when no estimate is available; the scripts then fall back
+        to 2 sat/vB, which may confirm slowly but is replaceable (RBF).
+        """
+        from app.services.chain.backend import clamp_feerate_sat_per_vb
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        try:
+            # Bounded: a slow estimator must not hold up a claim or refund.
+            rate = await asyncio.wait_for(mempool_fee_service.get_fee_for_priority(priority), timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Fee estimate for a Boltz claim/refund failed: %s", exc)
+            return None
+        clamped = clamp_feerate_sat_per_vb(rate) if rate is not None else None
+        if clamped is None:
+            logger.warning("No fee estimate for a Boltz claim/refund; the script falls back to 2 sat/vB")
+            return None
+        return float(clamped)
+
+    async def _run_node_script(
+        self,
+        script_path: Path,
+        payload: dict[str, Any],
+        *,
+        label: str,
+        proxied: bool,
+    ) -> tuple[Optional[int], bytes, bytes, Optional[str]]:
+        """Run a Boltz script with ``payload`` on stdin, without blocking the
+        event loop. Returns ``(returncode, stdout, stderr, error)``.
+
+        ``asyncio.create_subprocess_exec`` rather than ``subprocess.run``:
+        a blocking run froze every coroutine in the loop for the script's
+        lifetime, including open DB sessions, which once wedged the
+        SQLAlchemy pool with ``idle in transaction`` connections.
+        """
+        script_timeout = 120 if proxied else 60
         try:
             proc = await asyncio.create_subprocess_exec(
                 _NODE_BIN,
-                str(CLAIM_SCRIPT_PATH),
+                str(script_path),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -1377,13 +1357,14 @@ class BoltzSwapService:
                 env=_SUBPROCESS_ENV,
             )
         except FileNotFoundError:
-            return None, "Node.js not found for unilateral claim script execution"
+            return None, b"", b"", f"Node.js not found for {label.lower()} execution"
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(input=json.dumps(claim_input).encode()),
+                proc.communicate(input=json.dumps(payload).encode()),
                 timeout=script_timeout,
             )
         except asyncio.TimeoutError:
+            # ``communicate`` does not kill the child on its own timeout.
             try:
                 proc.kill()
             except ProcessLookupError:
@@ -1392,16 +1373,72 @@ class BoltzSwapService:
                 await proc.wait()
             except Exception:  # noqa: BLE001
                 pass
-            return None, f"Unilateral claim script timed out ({script_timeout}s)"
-        txid, _tx_hex, error = await self._finish_boltz_script(
+            return None, b"", b"", f"{label} timed out ({script_timeout}s)"
+        return proc.returncode, stdout_bytes, stderr_bytes, None
+
+    async def _run_claim_script(
+        self,
+        swap: BoltzSwap,
+        lockup_tx_hex: str,
+        *,
+        mode: str,
+        label: str,
+        publish_via_lnd: bool = True,
+        broadcast: bool = True,
+        boltz_url: Optional[str] = None,
+        socks_proxy: Optional[str] = None,
+        fee_rate_sat_vb: Optional[float] = None,
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        if not CLAIM_SCRIPT_PATH.exists():
+            return None, None, f"Claim script not found at {CLAIM_SCRIPT_PATH}"
+        if fee_rate_sat_vb is None and boltz_url is None:
+            # Wallet claims use a current estimate. A caller that routes to
+            # its own operator (Anonymize) passes its own rate.
+            fee_rate_sat_vb = await self._wallet_fee_rate()
+
+        claim_input: dict[str, Any] = {
+            "mode": mode,
+            "boltzUrl": boltz_url or self._boltz_url,
+            "swapId": swap.boltz_swap_id,
+            "preimage": decrypt_field(swap.preimage_hex),  # type: ignore[arg-type]
+            "claimPrivateKey": decrypt_field(swap.claim_private_key_hex),  # type: ignore[arg-type]
+            "refundPublicKey": swap.boltz_refund_public_key_hex,
+            "swapTree": swap.boltz_swap_tree_json,
+            "lockupTxHex": lockup_tx_hex,
+            "destinationAddress": swap.destination_address,
+            # Return the claim-tx hex on stdout so we can cross-check the
+            # output script against our destination.
+            "emitTxHexStdout": True,
+            # The script parses the destination for this network; without it
+            # it assumed mainnet, so a testnet/signet/regtest claim failed.
+            "network": settings.bitcoin_network,
+            "broadcast": broadcast,
+        }
+        if fee_rate_sat_vb is not None and fee_rate_sat_vb > 0:
+            from app.services.chain.backend import clamp_feerate_sat_per_vb
+
+            clamped = clamp_feerate_sat_per_vb(fee_rate_sat_vb)
+            if clamped is not None:
+                claim_input["feeRate"] = float(clamped)
+        proxy = socks_proxy if boltz_url is not None else self._proxy
+        if proxy:
+            claim_input["socksProxy"] = proxy
+
+        returncode, stdout_bytes, stderr_bytes, run_err = await self._run_node_script(
+            CLAIM_SCRIPT_PATH, claim_input, label=label, proxied=bool(proxy)
+        )
+        if run_err:
+            return None, None, run_err
+        return await self._finish_boltz_script(
             swap,
-            label="Unilateral claim script",
-            returncode=proc.returncode,
+            label=label,
+            returncode=returncode,
             stdout_bytes=stdout_bytes,
             stderr_bytes=stderr_bytes,
             verify_claim=True,
+            # An unbroadcast claim is the caller's to send; never relay it.
+            publish_via_lnd=publish_via_lnd and broadcast,
         )
-        return txid, error
 
     async def retry_cooperative_claim(
         self,
@@ -1422,6 +1459,8 @@ class BoltzSwapService:
         """
         if swap.claim_txid:
             return swap.claim_txid, None
+        if swap.managed_by:
+            return None, f"This swap is managed by {swap.managed_by}; recover it there."
         if swap.status != SwapStatus.CLAIMING:
             return None, (
                 f"Swap is in status {swap.status.value}; "
@@ -1482,11 +1521,14 @@ class BoltzSwapService:
         """
         if swap.claim_txid:
             return swap.claim_txid, None
+        if swap.managed_by:
+            return None, f"This swap is managed by {swap.managed_by}; recover it there."
         if swap.status not in (SwapStatus.CLAIMING, SwapStatus.INVOICE_PAID):
-            return None, (
-                f"Swap is in status {swap.status.value}; "
-                "unilateral claim is only valid for swaps with funds in the lockup."
-            )
+            if not await self._failed_while_paid(swap):
+                return None, (
+                    f"Swap is in status {swap.status.value}; "
+                    "unilateral claim is only valid for swaps with funds in the lockup."
+                )
         if (
             btc_tip_height is not None
             and swap.timeout_block_height is not None
@@ -1500,7 +1542,9 @@ class BoltzSwapService:
                 swap.timeout_block_height,
             )
 
-        lockup_hex, lockup_err = await self.get_lockup_transaction(swap.boltz_swap_id)
+        # Boltz first, then the chain: the fallback claim exists for when
+        # Boltz is not there to ask.
+        lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
         if lockup_err or not lockup_hex:
             return None, lockup_err or "Lockup transaction unavailable"
 
@@ -1531,6 +1575,74 @@ class BoltzSwapService:
         swap.error_message = None
         await db.commit()
         return swap.claim_txid, None
+
+    async def _failed_while_paid(self, swap: BoltzSwap) -> bool:
+        """True for a swap marked FAILED only because polling Boltz ran out
+        of retries while our Lightning payment was still held or settled.
+
+        Before 0.4.20 a swap whose Boltz stopped answering was marked FAILED
+        after ~14 h of polling, which then blocked the fallback claim. Our
+        payment being in flight or settled is what makes claiming ours: if
+        it failed back, Boltz was never paid and the claim must not run.
+        """
+        if swap.status != SwapStatus.FAILED or (swap.error_message or "") != "Max retries exceeded":
+            return False
+        from app.core.bolt11 import payment_hash_from_bolt11
+
+        payment_hash = swap.lnd_payment_hash or (
+            payment_hash_from_bolt11(swap.boltz_invoice) if swap.boltz_invoice else None
+        )
+        if not payment_hash:
+            return False
+        from app.services.lnd_service import lnd_service
+
+        lookup, err = await lnd_service.lookup_payment(payment_hash)
+        if err is not None or not lookup:
+            return False
+        return str(lookup.get("status") or "").upper() in ("IN_FLIGHT", "SUCCEEDED")
+
+    async def _lockup_tx_hex(self, swap: BoltzSwap, *, submarine: bool) -> tuple[Optional[str], Optional[str]]:
+        """The swap's lockup transaction: from Boltz, else from the chain.
+
+        The chain lookup finds the unspent output at the swap's lockup
+        address through the wallet's chain backend, so the fallback claim
+        and refund still work when Boltz is gone. The claim and refund
+        scripts locate the swap output by its key, so a wrong transaction
+        fails there rather than being spent.
+        """
+        if submarine:
+            hex_, err = await self.get_submarine_lockup_transaction(swap.boltz_swap_id)
+        else:
+            hex_, err = await self.get_lockup_transaction(swap.boltz_swap_id)
+        if hex_ and not err:
+            return hex_, None
+        chain_hex, chain_err = await self._lockup_tx_hex_from_chain(swap)
+        if chain_hex:
+            logger.warning(
+                "Lockup tx for swap %s taken from the chain (Boltz lookup failed: %s)",
+                swap.boltz_swap_id,
+                err,
+            )
+            return chain_hex, None
+        return None, f"lockup tx unavailable from Boltz ({err}) and from the chain ({chain_err})"
+
+    async def _lockup_tx_hex_from_chain(self, swap: BoltzSwap) -> tuple[Optional[str], Optional[str]]:
+        address = swap.boltz_lockup_address
+        if not address:
+            return None, "swap has no lockup address"
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        utxos, err = await mempool_fee_service.get_address_utxos(address)
+        if err is not None or not utxos:
+            return None, err or "no unspent output at the lockup address"
+        # One lockup per swap address; if someone sent more, prefer the one
+        # closest to the amount the swap expects.
+        expected = swap.onchain_amount_sats or 0
+        utxo = min(utxos, key=lambda u: abs(int(u.get("value_sats") or 0) - expected))
+        txid = utxo.get("txid")
+        if not txid:
+            return None, "chain backend returned a UTXO without a txid"
+        return await mempool_fee_service.get_transaction_hex(str(txid))
 
     async def broadcast_transaction(self, tx_hex: str) -> tuple[Optional[str], Optional[str]]:
         """Broadcast a raw transaction via Boltz API."""
@@ -1622,100 +1734,19 @@ class BoltzSwapService:
         claim_public_key_hex: Optional[str] = None,
         fee_rate_sat_vb: Optional[float] = None,
     ) -> tuple[Optional[str], Optional[str]]:
-        """Construct and broadcast a cooperative submarine refund.
+        """Cooperative (Musig2 key-path) submarine refund; ``(txid, error)``.
 
-        Sends our refund-side Musig2 pubNonce + unsigned refund tx
-        to Boltz, receives Boltz's partial signature, aggregates,
-        broadcasts via ``/chain/BTC/transaction``.
-
-        Returns ``(txid, None)`` on success, ``(None, error)`` on
-        failure. Caller is responsible for transitioning the swap
-        row to ``SwapStatus.REFUNDED`` and any related session.
+        Sends our refund-side pubNonce + unsigned refund tx to Boltz,
+        aggregates its partial signature, and broadcasts through Boltz and
+        our LND. The caller marks the swap row ``REFUNDED``.
         """
-        if not REFUND_SCRIPT_PATH.exists():
-            return None, f"Refund script not found at {REFUND_SCRIPT_PATH}"
-
-        if not swap.claim_private_key_hex:
-            return None, "swap is missing the encrypted refund private key"
-        if not swap.boltz_swap_tree_json:
-            return None, "swap is missing the persisted swap tree"
-
-        claim_pubkey = await self._resolve_boltz_claim_pubkey(swap, claim_public_key_hex)
-        if not claim_pubkey:
-            return None, (
-                "cannot determine Boltz claim public key "
-                "(missing on row, not returned by Boltz status endpoint, "
-                "and could not be extracted from the persisted swap tree)"
-            )
-
-        if lockup_tx_hex is None:
-            lockup_tx_hex, lookup_err = await self.get_submarine_lockup_transaction(swap.boltz_swap_id)
-            if lookup_err or not lockup_tx_hex:
-                return None, (f"cannot fetch lockup tx for cooperative refund: {lookup_err}")
-
-        refund_input: dict[str, Any] = {
-            "mode": "cooperative",
-            "boltzUrl": self._boltz_url,
-            "swapId": swap.boltz_swap_id,
-            "refundPrivateKey": decrypt_field(swap.claim_private_key_hex),
-            "refundPublicKey": swap.claim_public_key_hex,
-            "claimPublicKey": claim_pubkey,
-            "swapTree": swap.boltz_swap_tree_json,
-            "lockupTxHex": lockup_tx_hex,
-            "refundAddress": refund_address,
-            "timeoutBlockHeight": swap.timeout_block_height,
-            "network": settings.bitcoin_network,
-            # So the signed refund can also be broadcast through our LND.
-            "emitTxHexStdout": True,
-        }
-        proxy = self._proxy
-        if proxy:
-            refund_input["socksProxy"] = proxy
-        if fee_rate_sat_vb is not None and fee_rate_sat_vb > 0:
-            # Clamp to the same sane ceiling the on-chain send path uses, so
-            # an untrusted feerate ever forwarded here cannot inflate the
-            # refund's miner fee and burn the locked funds.
-            from app.services.chain.backend import clamp_feerate_sat_per_vb
-
-            clamped = clamp_feerate_sat_per_vb(fee_rate_sat_vb)
-            if clamped is not None:
-                refund_input["feeRate"] = float(clamped)
-
-        script_timeout = 120 if proxy else 60
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                _NODE_BIN,
-                str(REFUND_SCRIPT_PATH),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(CLAIM_SCRIPT_DIR),
-                env=_SUBPROCESS_ENV,
-            )
-        except FileNotFoundError:
-            return None, "Node.js not found for refund script execution"
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(input=json.dumps(refund_input).encode()),
-                timeout=script_timeout,
-            )
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
-            return None, f"Refund script timed out ({script_timeout}s)"
-        txid, _tx_hex, error = await self._finish_boltz_script(
+        txid, _hex, error = await self.refund_submarine_with_hex(
             swap,
-            label="Refund script",
-            returncode=proc.returncode,
-            stdout_bytes=stdout_bytes,
-            stderr_bytes=stderr_bytes,
-            verify_claim=False,
+            mode="cooperative",
+            refund_address=refund_address,
+            lockup_tx_hex=lockup_tx_hex,
+            claim_public_key_hex=claim_public_key_hex,
+            fee_rate_sat_vb=fee_rate_sat_vb,
         )
         return txid, error
 
@@ -1727,62 +1758,115 @@ class BoltzSwapService:
         lockup_tx_hex: Optional[str] = None,
         fee_rate_sat_vb: Optional[float] = None,
     ) -> tuple[Optional[str], Optional[str]]:
-        """Construct and broadcast a unilateral (script-path) submarine refund.
+        """Unilateral (script-path) submarine refund; ``(txid, error)``.
 
-        The post-timeout escape hatch for when Boltz cooperative signing is
-        unavailable (e.g. it returns ``cooperative signatures are disabled``).
-        Spends the lockup via the swap's refund leaf using only our refund key,
-        so it needs no Boltz cooperation — but the leaf carries a
-        CHECKLOCKTIMEVERIFY, so it is only spendable once the chain tip has
-        reached ``timeout_block_height``. We refuse early (with a clear
-        ``blocks remaining`` message) so a premature broadcast can't waste fees
-        on a tx the network will reject.
-
-        Returns ``(txid, None)`` on success, ``(None, error)`` on failure. The
-        caller transitions the swap row to ``SwapStatus.REFUNDED``.
+        The fallback for when Boltz will not co-sign. Spends the refund leaf
+        with only our key, so it needs no Boltz cooperation, but the leaf
+        carries a CHECKLOCKTIMEVERIFY: it is only valid once the tip reaches
+        ``timeout_block_height``, and is refused before that.
         """
+        txid, _hex, error = await self.refund_submarine_with_hex(
+            swap,
+            mode="unilateral",
+            refund_address=refund_address,
+            current_block_height=btc_tip_height,
+            lockup_tx_hex=lockup_tx_hex,
+            fee_rate_sat_vb=fee_rate_sat_vb,
+        )
+        return txid, error
+
+    async def refund_submarine_with_hex(
+        self,
+        swap: BoltzSwap,
+        *,
+        mode: str,
+        refund_address: str,
+        current_block_height: Optional[int] = None,
+        lockup_tx_hex: Optional[str] = None,
+        claim_public_key_hex: Optional[str] = None,
+        fee_rate_sat_vb: Optional[float] = None,
+        broadcast: bool = True,
+        boltz_url: Optional[str] = None,
+        socks_proxy: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        """Build a submarine refund; returns ``(txid, tx_hex, error)``.
+
+        ``mode`` is ``cooperative`` or ``unilateral``. A caller with its own
+        operator and channel (Anonymize) passes ``boltz_url``,
+        ``socks_proxy``, ``lockup_tx_hex``, its fee rate and
+        ``broadcast=False``: nothing then goes to the wallet's Boltz or LND,
+        not even a lookup, and the signed refund comes back for the caller
+        to broadcast.
+        """
+        if mode not in ("cooperative", "unilateral"):
+            return None, None, f"unknown refund mode {mode!r}"
         if not REFUND_SCRIPT_PATH.exists():
-            return None, f"Refund script not found at {REFUND_SCRIPT_PATH}"
+            return None, None, f"Refund script not found at {REFUND_SCRIPT_PATH}"
         if not swap.claim_private_key_hex:
-            return None, "swap is missing the encrypted refund private key"
+            return None, None, "swap is missing the encrypted refund private key"
         if not swap.boltz_swap_tree_json:
-            return None, "swap is missing the persisted swap tree"
-        if swap.timeout_block_height is None:
-            return None, "Swap has no recorded timeout height; cannot verify refund safety."
-        if btc_tip_height is None:
-            return None, (
-                "Chain tip is unavailable; cannot verify the lockup timeout has "
-                "passed. Refusing the unilateral refund until the tip is known."
+            return None, None, "swap is missing the persisted swap tree"
+        own_channel = boltz_url is not None
+        if mode == "unilateral":
+            if swap.timeout_block_height is None:
+                return None, None, "Swap has no recorded timeout height; cannot verify refund safety."
+            if current_block_height is None:
+                return (
+                    None,
+                    None,
+                    (
+                        "Chain tip is unavailable; cannot verify the lockup timeout has "
+                        "passed. Refusing the unilateral refund until the tip is known."
+                    ),
+                )
+            if current_block_height < swap.timeout_block_height:
+                blocks_remaining = swap.timeout_block_height - current_block_height
+                return (
+                    None,
+                    None,
+                    (
+                        f"Lockup timeout has not passed yet ({blocks_remaining} blocks "
+                        "remaining); the unilateral refund only becomes valid at the "
+                        "timeout. The cooperative refund is the only option until then."
+                    ),
+                )
+
+        # Both modes need Boltz's claim pubkey: the cooperative refund
+        # co-signs with it, and the unilateral one needs the Musig2 aggregate
+        # to find the lockup output and build the control block. A caller on
+        # its own channel never asks the wallet's Boltz for it.
+        if own_channel:
+            claim_pubkey = (
+                claim_public_key_hex
+                or swap.boltz_claim_public_key_hex
+                or _extract_claim_pubkey_from_swap_tree(swap.boltz_swap_tree_json)
             )
-        if btc_tip_height < swap.timeout_block_height:
-            blocks_remaining = swap.timeout_block_height - btc_tip_height
-            return None, (
-                f"Lockup timeout has not passed yet ({blocks_remaining} blocks "
-                "remaining); the unilateral refund only becomes valid at the "
-                "timeout. The cooperative refund is the only option until then."
+        else:
+            claim_pubkey = await self._resolve_boltz_claim_pubkey(swap, claim_public_key_hex)
+        if not claim_pubkey:
+            return (
+                None,
+                None,
+                (
+                    "cannot determine Boltz claim public key "
+                    "(missing on row, not returned by Boltz status endpoint, "
+                    "and could not be extracted from the persisted swap tree)"
+                ),
             )
 
         if lockup_tx_hex is None:
-            lockup_tx_hex, lookup_err = await self.get_submarine_lockup_transaction(swap.boltz_swap_id)
+            if own_channel:
+                return None, None, "lockup tx hex is required when refunding through a caller's own channel"
+            lockup_tx_hex, lookup_err = await self._lockup_tx_hex(swap, submarine=True)
             if lookup_err or not lockup_tx_hex:
-                return None, (f"cannot fetch lockup tx for unilateral refund: {lookup_err}")
+                return None, None, f"cannot fetch lockup tx for {mode} refund: {lookup_err}"
 
-        # The script-path refund needs no co-signing, but the script still
-        # needs Boltz's claim pubkey to find the lockup output and build the
-        # control block (it refuses with exit 9 without it).
-        claim_pubkey = await self._resolve_boltz_claim_pubkey(swap)
-        if not claim_pubkey:
-            return None, (
-                "cannot determine Boltz claim public key "
-                "(missing on row, not returned by Boltz status endpoint, "
-                "and could not be extracted from the persisted swap tree)"
-            )
+        if fee_rate_sat_vb is None and not own_channel:
+            fee_rate_sat_vb = await self._wallet_fee_rate()
 
-        # Same envelope as the cooperative path; ``mode`` plus
-        # ``currentBlockHeight`` route the JS subprocess to the refund leaf.
         refund_input: dict[str, Any] = {
-            "mode": "unilateral",
-            "boltzUrl": self._boltz_url,
+            "mode": mode,
+            "boltzUrl": boltz_url or self._boltz_url,
             "swapId": swap.boltz_swap_id,
             "refundPrivateKey": decrypt_field(swap.claim_private_key_hex),
             "refundPublicKey": swap.claim_public_key_hex,
@@ -1791,58 +1875,41 @@ class BoltzSwapService:
             "lockupTxHex": lockup_tx_hex,
             "refundAddress": refund_address,
             "timeoutBlockHeight": swap.timeout_block_height,
-            "currentBlockHeight": btc_tip_height,
             "network": settings.bitcoin_network,
             # So the signed refund can also be broadcast through our LND.
             "emitTxHexStdout": True,
+            "broadcast": broadcast,
         }
-        proxy = self._proxy
+        if mode == "unilateral":
+            refund_input["currentBlockHeight"] = current_block_height
+        proxy = socks_proxy if own_channel else self._proxy
         if proxy:
             refund_input["socksProxy"] = proxy
         if fee_rate_sat_vb is not None and fee_rate_sat_vb > 0:
+            # Clamp to the same sane ceiling the on-chain send path uses, so
+            # an untrusted feerate cannot inflate the refund's miner fee and
+            # burn the locked funds.
             from app.services.chain.backend import clamp_feerate_sat_per_vb
 
             clamped = clamp_feerate_sat_per_vb(fee_rate_sat_vb)
             if clamped is not None:
                 refund_input["feeRate"] = float(clamped)
 
-        script_timeout = 120 if proxy else 60
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                _NODE_BIN,
-                str(REFUND_SCRIPT_PATH),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(CLAIM_SCRIPT_DIR),
-                env=_SUBPROCESS_ENV,
-            )
-        except FileNotFoundError:
-            return None, "Node.js not found for refund script execution"
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(input=json.dumps(refund_input).encode()),
-                timeout=script_timeout,
-            )
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
-            return None, f"Unilateral refund script timed out ({script_timeout}s)"
-        txid, _tx_hex, error = await self._finish_boltz_script(
+        label = "Refund script" if mode == "cooperative" else "Unilateral refund script"
+        returncode, stdout_bytes, stderr_bytes, run_err = await self._run_node_script(
+            REFUND_SCRIPT_PATH, refund_input, label=label, proxied=bool(proxy)
+        )
+        if run_err:
+            return None, None, run_err
+        return await self._finish_boltz_script(
             swap,
-            label="Unilateral refund script",
-            returncode=proc.returncode,
+            label=label,
+            returncode=returncode,
             stdout_bytes=stdout_bytes,
             stderr_bytes=stderr_bytes,
             verify_claim=False,
+            publish_via_lnd=broadcast and not own_channel,
         )
-        return txid, error
 
     async def _backfill_claim_txid_from_wallet(self, swap: BoltzSwap) -> None:
         """Best-effort recovery of a reverse-swap ``claim_txid`` that was
@@ -1902,7 +1969,10 @@ class BoltzSwapService:
 
         Called by the Celery monitoring task. Handles all state transitions
         from CREATED through COMPLETED, including failure and refund states.
+        Swaps another feature drives (``managed_by``) are left alone.
         """
+        if swap.managed_by:
+            return swap, None
         boltz_status, boltz_data, err = await self.get_swap_status_from_boltz(swap.boltz_swap_id)
         if err:
             logger.warning("Failed to check Boltz status for %s: %s", swap.boltz_swap_id, err)
@@ -2189,7 +2259,10 @@ class BoltzSwapService:
                     BoltzSwap.status == SwapStatus.INVOICE_PAID,
                     BoltzSwap.status == SwapStatus.CLAIMING,
                     BoltzSwap.status == SwapStatus.CLAIMED,
-                )
+                ),
+                # Swaps another feature drives (Anonymize, submarine swaps)
+                # are not the wallet processor's to pay or claim.
+                BoltzSwap.managed_by.is_(None),
             )
         )
         pending_swaps = result.scalars().all()

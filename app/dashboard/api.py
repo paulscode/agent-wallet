@@ -704,18 +704,14 @@ async def logout(request: Request) -> Any:
 async def _get_dashboard_setting(db: AsyncSession, key: str) -> Optional[str]:
     from app.models.dashboard_setting import DashboardSetting
 
-    row = (
-        await db.execute(select(DashboardSetting).where(DashboardSetting.key == key))
-    ).scalar_one_or_none()
+    row = (await db.execute(select(DashboardSetting).where(DashboardSetting.key == key))).scalar_one_or_none()
     return row.value if row is not None else None
 
 
 async def _set_dashboard_setting(db: AsyncSession, key: str, value: str) -> None:
     from app.models.dashboard_setting import DashboardSetting
 
-    row = (
-        await db.execute(select(DashboardSetting).where(DashboardSetting.key == key))
-    ).scalar_one_or_none()
+    row = (await db.execute(select(DashboardSetting).where(DashboardSetting.key == key))).scalar_one_or_none()
     if row is None:
         db.add(DashboardSetting(key=key, value=value))
     else:
@@ -726,9 +722,7 @@ async def _set_dashboard_setting(db: AsyncSession, key: str, value: str) -> None
 async def _delete_dashboard_setting(db: AsyncSession, key: str) -> None:
     from app.models.dashboard_setting import DashboardSetting
 
-    row = (
-        await db.execute(select(DashboardSetting).where(DashboardSetting.key == key))
-    ).scalar_one_or_none()
+    row = (await db.execute(select(DashboardSetting).where(DashboardSetting.key == key))).scalar_one_or_none()
     if row is not None:
         await db.delete(row)
         await db.commit()
@@ -758,9 +752,7 @@ async def get_summary(db: AsyncSession = Depends(get_db)) -> Any:
     node_pubkey = ""
     if isinstance(data, dict):
         node_pubkey = (data.get("node_info") or {}).get("identity_pubkey", "") or ""
-        data["onboarding_dismissed"] = await _onboarding_dismissed_for_current_node(
-            db, node_pubkey
-        )
+        data["onboarding_dismissed"] = await _onboarding_dismissed_for_current_node(db, node_pubkey)
         # Surface any in-flight channel-mix run so the SPA can restore its
         # progress view after a page refresh (the run id lives only in
         # front-end state otherwise, so a reload would silently orphan a
@@ -819,9 +811,7 @@ async def get_summary(db: AsyncSession = Depends(get_db)) -> Any:
                 )
             ).scalar_one_or_none()
             if failed is not None:
-                dismissed_id = await _get_dashboard_setting(
-                    db, LAST_FAILED_MIX_RUN_DISMISSED_KEY
-                )
+                dismissed_id = await _get_dashboard_setting(db, LAST_FAILED_MIX_RUN_DISMISSED_KEY)
                 if dismissed_id != str(failed.id):
                     data["last_failed_channel_mix_run"] = {
                         "id": str(failed.id),
@@ -1138,9 +1128,7 @@ async def get_channels() -> Any:
         if ts:
             ch["last_used"] = ts
         if peer_pubkeys is not None:
-            ch["peer_connected"] = (
-                ch.get("remote_pubkey", "") in peer_pubkeys
-            )
+            ch["peer_connected"] = ch.get("remote_pubkey", "") in peer_pubkeys
     return channels
 
 
@@ -1206,7 +1194,8 @@ async def reconnect_channel_peer(
             content={"detail": sanitize_upstream_error(err, "LND")},
         )
     chan = next(
-        (c for c in (channels or []) if c.get("chan_id") == chan_id), None,
+        (c for c in (channels or []) if c.get("chan_id") == chan_id),
+        None,
     )
     if chan is None:
         return JSONResponse(
@@ -1227,21 +1216,25 @@ async def reconnect_channel_peer(
     if node_err is not None or node_info is None:
         return JSONResponse(
             status_code=502,
-            content={"detail": (
-                "Couldn't find this peer in the gossip graph — try "
-                "again in a few minutes, or reconnect manually if you "
-                "know their address."
-            )},
+            content={
+                "detail": (
+                    "Couldn't find this peer in the gossip graph — try "
+                    "again in a few minutes, or reconnect manually if you "
+                    "know their address."
+                )
+            },
         )
     addr = _pick_clearnet_addr_from_node_info(node_info)
     if not addr:
         return JSONResponse(
             status_code=400,
-            content={"detail": (
-                "This peer hasn't published a reachable address in the "
-                "gossip graph, so we can't reconnect to them "
-                "automatically."
-            )},
+            content={
+                "detail": (
+                    "This peer hasn't published a reachable address in the "
+                    "gossip graph, so we can't reconnect to them "
+                    "automatically."
+                )
+            },
         )
 
     # 3) Disconnect + reconnect. ``disconnect_peer`` is idempotent —
@@ -1258,15 +1251,20 @@ async def reconnect_channel_peer(
         # couldn't reconnect, which is recoverable on the next LND
         # gossip cycle but worth telling the user about.
         await log_dashboard_action(
-            db, DASHBOARD_KEY_ID, "channel_reconnect_peer",
-            "channel", amount_sats=None,
+            db,
+            DASHBOARD_KEY_ID,
+            "channel_reconnect_peer",
+            "channel",
+            amount_sats=None,
             details={
                 "chan_id": chan_id,
                 "peer_pubkey": pubkey,
                 "address": addr,
                 "step": "connect",
             },
-            success=False, error_message=conn_err, ip_address=ip,
+            success=False,
+            error_message=conn_err,
+            ip_address=ip,
         )
         return JSONResponse(
             status_code=502,
@@ -1274,14 +1272,19 @@ async def reconnect_channel_peer(
         )
 
     await log_dashboard_action(
-        db, DASHBOARD_KEY_ID, "channel_reconnect_peer",
-        "channel", amount_sats=None,
+        db,
+        DASHBOARD_KEY_ID,
+        "channel_reconnect_peer",
+        "channel",
+        amount_sats=None,
         details={
             "chan_id": chan_id,
             "peer_pubkey": pubkey,
             "address": addr,
         },
-        success=True, error_message=None, ip_address=ip,
+        success=True,
+        error_message=None,
+        ip_address=ip,
     )
     return {"status": "reconnected", "address": addr}
 
@@ -2284,12 +2287,8 @@ class _DashChannelMixPlanRequest(BaseModel):
     # the shared planner/executor helpers.
     mode: Literal["parallel", "bootstrap"] = "parallel"
     bootstrap_input_kind: Literal["target", "deposit"] = "target"
-    bootstrap_target_inbound_sats: Optional[int] = Field(
-        default=None, ge=0, le=1_000_000_000
-    )
-    bootstrap_deposit_sats: Optional[int] = Field(
-        default=None, ge=0, le=1_000_000_000
-    )
+    bootstrap_target_inbound_sats: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
+    bootstrap_deposit_sats: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
 
 
 class _DashChannelMixExecuteRequest(_DashChannelMixPlanRequest):
@@ -2407,9 +2406,7 @@ async def channel_mix_execute(
     )
     from app.services.channel_mix_plan_token import sign_plan, verify_plan_token
 
-    plan_inputs = _DashChannelMixPlanRequest(
-        **body.model_dump(exclude={"plan_token"})
-    )
+    plan_inputs = _DashChannelMixPlanRequest(**body.model_dump(exclude={"plan_token"}))
     is_bootstrap = body.mode == "bootstrap"
     if is_bootstrap:
         plan = await _build_bootstrap_plan(plan_inputs)
@@ -2512,9 +2509,7 @@ async def channel_mix_execute(
             bootstrap_params={
                 "peer_mix_mode": plan_inputs.peer_mix_mode,
                 "manual_picks": list(plan_inputs.manual_picks),
-                "include_marginal_routing": bool(
-                    plan_inputs.include_marginal_routing
-                ),
+                "include_marginal_routing": bool(plan_inputs.include_marginal_routing),
                 "network": settings.bitcoin_network,
                 "deposit_sats": plan.initial_deposit_sats,
                 "expected_total_inbound_sats": plan.expected_total_inbound_sats,
@@ -2551,9 +2546,7 @@ async def channel_mix_execute(
     except _IntegrityError:
         await db.rollback()
         existing = (
-            await db.execute(
-                select(ChannelMixRun).where(ChannelMixRun.plan_token_digest == token_digest)
-            )
+            await db.execute(select(ChannelMixRun).where(ChannelMixRun.plan_token_digest == token_digest))
         ).scalar_one_or_none()
         if existing is not None:
             return {
@@ -2592,9 +2585,7 @@ async def channel_mix_run_status(
     from app.api.channel_mix import _channels_summary
     from app.models.channel_mix_run import ChannelMixRun
 
-    result = await db.execute(
-        select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id)
-    )
+    result = await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id))
     run = result.scalar_one_or_none()
     if run is None:
         return JSONResponse(status_code=404, content={"detail": "Channel-mix run not found"})
@@ -2648,11 +2639,7 @@ async def channel_mix_run_stop(
 
     if force:
         run = (
-            await db.execute(
-                select(ChannelMixRun)
-                .where(ChannelMixRun.id == mix_run_id)
-                .with_for_update()
-            )
+            await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id).with_for_update())
         ).scalar_one_or_none()
         if run is None:
             return JSONResponse(status_code=404, content={"detail": "Channel-mix run not found"})
@@ -2671,9 +2658,7 @@ async def channel_mix_run_stop(
             "stop_requested": bool(run.stop_requested),
         }
 
-    run = (
-        await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id))
-    ).scalar_one_or_none()
+    run = (await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id))).scalar_one_or_none()
     if run is None:
         return JSONResponse(status_code=404, content={"detail": "Channel-mix run not found"})
     if run.state not in TERMINAL_RUN_STATES and not run.stop_requested:
@@ -2699,9 +2684,7 @@ async def channel_mix_last_failed_dismiss(
     given failed run, so the summary stops surfacing it."""
     from app.models.dashboard_setting import LAST_FAILED_MIX_RUN_DISMISSED_KEY
 
-    await _set_dashboard_setting(
-        db, LAST_FAILED_MIX_RUN_DISMISSED_KEY, str(body.run_id)
-    )
+    await _set_dashboard_setting(db, LAST_FAILED_MIX_RUN_DISMISSED_KEY, str(body.run_id))
     return {"dismissed": str(body.run_id)}
 
 
@@ -2724,9 +2707,7 @@ class _OnboardingRecommendRequest(BaseModel):
 
 @router.post("/onboarding/recommend", dependencies=[Depends(_require_auth_csrf)])
 @limiter.limit("60/minute")
-async def onboarding_recommend(
-    request: Request, body: _OnboardingRecommendRequest
-) -> Any:
+async def onboarding_recommend(request: Request, body: _OnboardingRecommendRequest) -> Any:
     """Recommend how much to deposit (and which strategy) from the user's
     stated intent, reusing the channel-mix planners so the numbers match the
     executor. See ``internal_docs/onboarding_funding_ux_plan.md``.
@@ -2748,10 +2729,7 @@ async def onboarding_recommend(
     def _note_bump(target: int, bumped: bool) -> None:
         # Only nag when the user typed the amount — not for our own presets.
         if bumped and body.scale_is_custom:
-            warnings.append(
-                f"That's below the minimum for one channel — raised to "
-                f"~{target:,} sats."
-            )
+            warnings.append(f"That's below the minimum for one channel — raised to ~{target:,} sats.")
 
     if body.use_case in ("spend", "both", "explore"):
         if body.use_case == "explore":
@@ -2768,22 +2746,18 @@ async def onboarding_recommend(
                 )
             )
             primary = rec.parallel_card(
-                plan, target_capacity_sats=target, outbound_option="custom",
+                plan,
+                target_capacity_sats=target,
+                outbound_option="custom",
                 rationale=rec.spend_rationale(target),
             )
         else:
-            rationale = (
-                rec.explore_rationale(target)
-                if body.use_case == "explore"
-                else rec.both_rationale(target)
-            )
-            plan = await _build_plan(
-                ChannelMixPlanRequest(
-                    target_capacity_sats=target, outbound_option="balanced"
-                )
-            )
+            rationale = rec.explore_rationale(target) if body.use_case == "explore" else rec.both_rationale(target)
+            plan = await _build_plan(ChannelMixPlanRequest(target_capacity_sats=target, outbound_option="balanced"))
             primary = rec.parallel_card(
-                plan, target_capacity_sats=target, outbound_option="balanced",
+                plan,
+                target_capacity_sats=target,
+                outbound_option="balanced",
                 rationale=rationale,
             )
         if primary is None:
@@ -2802,20 +2776,14 @@ async def onboarding_recommend(
             bootstrap_target_inbound_sats=target,
         )
     )
-    efficient = (
-        rec.bootstrap_card(bplan, rationale=rec.receive_efficient_rationale(bplan))
-        if bplan.rounds
-        else None
-    )
+    efficient = rec.bootstrap_card(bplan, rationale=rec.receive_efficient_rationale(bplan)) if bplan.rounds else None
 
     fast_cap = min(rec.receive_fast_capacity(target), 1_000_000_000)
-    fplan = await _build_plan(
-        ChannelMixPlanRequest(
-            target_capacity_sats=fast_cap, outbound_option="receive_heavy"
-        )
-    )
+    fplan = await _build_plan(ChannelMixPlanRequest(target_capacity_sats=fast_cap, outbound_option="receive_heavy"))
     fast = rec.parallel_card(
-        fplan, target_capacity_sats=fast_cap, outbound_option="receive_heavy",
+        fplan,
+        target_capacity_sats=fast_cap,
+        outbound_option="receive_heavy",
         rationale=rec.receive_fast_rationale(target),
     )
 
@@ -2859,7 +2827,8 @@ async def cold_storage_initiate(
         # ``detail`` message). The frontend mirrors this in
         # ``_withBoltzBuffer`` in dashboard.js — keep in sync.
         suggested = max(
-            0, int(available // (1 + routing_fee_buffer_pct)),
+            0,
+            int(available // (1 + routing_fee_buffer_pct)),
         )
         await log_dashboard_action(
             db,
@@ -3006,7 +2975,11 @@ async def cold_storage_swaps(
 ) -> list[dict[str, Any]]:
     from app.models.boltz_swap import BoltzSwap
 
-    result = await db.execute(select(BoltzSwap).order_by(BoltzSwap.created_at.desc()).limit(limit))
+    # Swaps another feature drives (Anonymize, submarine swaps) have their own
+    # views; listed here they would sit at "created" forever.
+    result = await db.execute(
+        select(BoltzSwap).where(BoltzSwap.managed_by.is_(None)).order_by(BoltzSwap.created_at.desc()).limit(limit)
+    )
     swaps = result.scalars().all()
     return [
         {

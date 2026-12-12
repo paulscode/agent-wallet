@@ -195,6 +195,12 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                 logger.info("Swap %s already in terminal state: %s", swap_id, swap.status.value)
                 return {"status": swap.status.value}
 
+            if swap.managed_by:
+                # Anonymize and submarine swaps are driven by their own
+                # code; paying or claiming them here would bypass it.
+                logger.warning("Swap %s is managed by %s; not processing it here", swap_id, swap.managed_by)
+                return {"status": "skipped", "detail": f"managed_by:{swap.managed_by}"}
+
             # Step 1: Pay the Boltz invoice (if not already paid).
             #
             # Normally only CREATED swaps pay. But an interrupted tick — a
@@ -210,8 +216,7 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
             should_pay = swap.status == SwapStatus.CREATED
             if swap.status == SwapStatus.PAYING_INVOICE:
                 reentry_hash = swap.lnd_payment_hash or (
-                    payment_hash_from_bolt11(swap.boltz_invoice)
-                    if swap.boltz_invoice else None
+                    payment_hash_from_bolt11(swap.boltz_invoice) if swap.boltz_invoice else None
                 )
                 if reentry_hash:
                     lookup, lookup_err = await lnd.lookup_payment(reentry_hash)
@@ -224,7 +229,8 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                                 "Swap %s stuck in PAYING_INVOICE with no live "
                                 "LND payment (lookup=%s); re-attempting the "
                                 "invoice payment",
-                                swap_id, pay_state,
+                                swap_id,
+                                pay_state,
                             )
                             should_pay = True
                         elif pay_state == "SUCCEEDED":
@@ -239,12 +245,14 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                                 swap.error_message = None
                             if swap.status_history is None:
                                 swap.status_history = []
-                            swap.status_history.append({
-                                "status": SwapStatus.INVOICE_PAID.value,
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
-                                "payment_hash": reentry_hash,
-                                "reconciled": True,
-                            })
+                            swap.status_history.append(
+                                {
+                                    "status": SwapStatus.INVOICE_PAID.value,
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    "payment_hash": reentry_hash,
+                                    "reconciled": True,
+                                }
+                            )
                             await db.commit()
                         # IN_FLIGHT → a payment is live; leave as-is and let
                         # advance_swap reconcile against the Boltz side.
@@ -500,14 +508,21 @@ def process_boltz_swap(self: Any, swap_id: str, routing_fee_limit_percent: float
         logger.error("Swap %s exceeded max retries (%d)", swap_id, self.max_retries)
         # Mark as failed in DB
         try:
-            _run_async(_mark_swap_failed(swap_id, "Max retries exceeded"))
+            _run_async(_mark_swap_failed(swap_id, "Max retries exceeded", keep_if_paid=True))
         except Exception:
             logger.exception("Failed to mark swap %s as failed after max retries", swap_id)
         return {"status": "failed", "detail": "max_retries_exceeded"}
 
 
-async def _mark_swap_failed(swap_id: str, error_message: str) -> None:
-    """Mark a swap as failed in the database."""
+async def _mark_swap_failed(swap_id: str, error_message: str, *, keep_if_paid: bool = False) -> None:
+    """Mark a swap as failed in the database.
+
+    ``keep_if_paid`` (used when polling Boltz runs out of retries): a swap we
+    have already paid keeps its state, with the reason in ``error_message``.
+    Marking it FAILED blocked the fallback claim for exactly the case it is
+    for, a Boltz that stopped answering after locking funds, and the
+    periodic recovery keeps advancing a swap left in its state.
+    """
     from sqlalchemy import select
 
     from app.core.database import get_db_context
@@ -516,6 +531,22 @@ async def _mark_swap_failed(swap_id: str, error_message: str) -> None:
     async with get_db_context() as db:
         result = await db.execute(select(BoltzSwap).where(BoltzSwap.id == swap_id))
         swap = result.scalar_one_or_none()
+        if (
+            keep_if_paid
+            and swap
+            and swap.status
+            in (
+                SwapStatus.INVOICE_PAID,
+                SwapStatus.CLAIMING,
+                SwapStatus.CLAIMED,
+            )
+        ):
+            swap.error_message = (
+                "Boltz has not answered for a long time. If its lockup is on chain, "
+                "the fallback claim can take it without Boltz."
+            )
+            await db.commit()
+            return
         if swap and swap.status not in (SwapStatus.COMPLETED, SwapStatus.FAILED):
             swap.status = SwapStatus.FAILED
             swap.error_message = error_message

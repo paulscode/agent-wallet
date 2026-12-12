@@ -65,7 +65,10 @@ async function fund(outputKey, sats) {
 // answers 201 with a made-up txid and does not broadcast; 'stall' never
 // answers (the script's broadcast deadline must fire). In the last two
 // the script must exit 6 with the signed tx, which the harness then
-// broadcasts itself, as the wallet does through LND.
+// broadcasts itself, as the wallet does through LND. 'none' passes
+// broadcast:false and a 7 sat/vB fee rate: the script must sign without
+// contacting the broadcast endpoint, and the harness broadcasts the signed
+// tx (as Anonymize does) and checks its txid and fee rate.
 function runScript(file, input, handlers, boltzBroadcast = 'ok') {
   return new Promise(async (resolve) => {
     let broadcastHex = null, broadcastErr = null;
@@ -75,6 +78,7 @@ function runScript(file, input, handlers, boltzBroadcast = 'ok') {
         const data = JSON.parse(body || '{}');
         const send = (code, obj) => { rs.writeHead(code, { 'content-type': 'application/json' }); rs.end(JSON.stringify(obj)); };
         if (rq.url === '/chain/BTC/transaction') {
+          if (boltzBroadcast === 'none') { broadcastErr = 'script broadcast despite broadcast:false'; return send(500, {}); }
           if (boltzBroadcast === 'fail') return send(500, { error: 'boltz is having a bad day' });
           if (boltzBroadcast === 'fakeid') return send(201, { id: 'ab'.repeat(32) });
           if (boltzBroadcast === 'stall') return; // never answers
@@ -89,6 +93,7 @@ function runScript(file, input, handlers, boltzBroadcast = 'ok') {
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     input.boltzUrl = `http://127.0.0.1:${server.address().port}`;
     if (boltzBroadcast === 'stall') input.broadcastDeadlineMs = 2000;
+    if (boltzBroadcast === 'none') { input.broadcast = false; input.feeRate = 7; }
     const child = spawn(process.execPath, [path.join(scriptsDir, file)], { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (err += d));
@@ -96,7 +101,22 @@ function runScript(file, input, handlers, boltzBroadcast = 'ok') {
     child.on('close', async (code) => {
       server.closeAllConnections && server.closeAllConnections();
       server.close();
-      if (code === 6 && boltzBroadcast !== 'ok') {
+      if (code === 0 && boltzBroadcast === 'none' && !broadcastErr) {
+        const ev = JSON.parse(out.trim().split('\n').pop());
+        if (!/_signed$/.test(ev.event) || !ev.txHex) {
+          broadcastErr = `expected a *_signed event with txHex, got ${ev.event}`;
+        } else {
+          broadcastHex = ev.txHex;
+          try {
+            const txid = await rpc('sendrawtransaction', [ev.txHex]);
+            if (txid !== ev.txid) broadcastErr = `script txid ${ev.txid} != node txid ${txid}`;
+            const entry = await rpc('getmempoolentry', [txid]);
+            const rate = (entry.fees.base * 1e8) / entry.vsize;
+            if (rate < 6.5 || rate > 8) broadcastErr = `fee rate ${rate.toFixed(2)} sat/vB, expected ~7`;
+          } catch (e) { broadcastErr = e.message; }
+        }
+      }
+      if (code === 6 && boltzBroadcast !== 'ok' && boltzBroadcast !== 'none') {
         const ev = JSON.parse(out.trim().split('\n').pop());
         if (ev.event === 'broadcast_failed' && ev.txHex) {
           broadcastHex = ev.txHex;
@@ -184,7 +204,11 @@ async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = '
     ['refund-boltz-fail', refundCase, 'unilateral', 'compressed', 'fail'],
     ['refund-boltz-fakeid', refundCase, 'cooperative', 'compressed', 'fakeid'],
     ['claim-boltz-stall', claimCase, 'unilateral', undefined, 'stall'],
-    ['refund-boltz-stall', refundCase, 'unilateral', 'compressed', 'stall']]) {
+    ['refund-boltz-stall', refundCase, 'unilateral', 'compressed', 'stall'],
+    ['claim-sign-only', claimCase, 'cooperative', undefined, 'none'],
+    ['claim-sign-only', claimCase, 'unilateral', undefined, 'none'],
+    ['refund-sign-only', refundCase, 'cooperative', 'compressed', 'none'],
+    ['refund-sign-only', refundCase, 'unilateral', 'xonly', 'none']]) {
     const r = await fn(secp, mode, keyForm, boltzBroadcast);
     const ok = r.code === 0 && r.broadcastHex && !r.broadcastErr;
     if (!ok) failed++;

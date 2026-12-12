@@ -57,6 +57,17 @@ def _socks_auth_pair() -> tuple[str, str]:
     return secrets.token_hex(8), secrets.token_hex(16)
 
 
+def isolated_socks_proxy_url(call_site: str) -> str:
+    """A SOCKS URL for one subprocess call: the call site's listener plus a
+    fresh auth pair, so Tor gives that call its own circuit (the same
+    isolation the httpx client gets per request). For the Boltz scripts,
+    which take the proxy as a string."""
+    from .tor import resolve_socks_host, resolve_socks_port
+
+    user, password = _socks_auth_pair()
+    return _build_socks_proxy_url(resolve_socks_host(), resolve_socks_port(call_site), user, password)
+
+
 def _build_socks_proxy_url(host: str, port: int, username: str, password: str) -> str:
     """Build a SOCKS5 URL with auth so Tor enforces stream isolation.
 

@@ -252,7 +252,17 @@ async function main() {
     emitTxHexStdout = false,
     // Total time allowed for Boltz to take the broadcast (tests shorten it).
     broadcastDeadlineMs = 15000,
+    // sat/vB for the claim. The caller passes a current estimate; 2 is
+    // only the fallback when it has none.
+    feeRate,
+    // false: sign without sending it anywhere ({event: 'claim_signed',
+    // txid}, plus txHex when emitTxHexStdout is set). The cooperative claim still
+    // asks Boltz for its partial signature; only the broadcast is left to
+    // the caller (Anonymize broadcasts on its own schedule and channel).
+    broadcast = true,
   } = input;
+
+  const claimFeeRate = Number.isFinite(feeRate) && feeRate > 0 ? Number(feeRate) : 2;
 
   // ── Step 0: Initialize SOCKS proxy for Tor routing ──
   if (socksProxy) {
@@ -321,7 +331,7 @@ async function main() {
     // to build the script-path witness (control block + leaf script
     // + signature + preimage) rather than the empty key-path witness
     // it leaves room for under cooperative mode.
-    const claimTx = targetFee(2, (fee) =>
+    const claimTx = targetFee(claimFeeRate, (fee) =>
       constructClaimTransaction(
         [
           {
@@ -352,6 +362,13 @@ async function main() {
 
     const finalTxHex = claimTx.toHex();
 
+    if (!broadcast) {
+      console.log(JSON.stringify({
+        event: 'claim_signed', txid: claimTx.getId(), mode: 'unilateral', ...(emitTxHexStdout ? { txHex: finalTxHex } : {}),
+      }));
+      return;
+    }
+
     const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout, deadlineMs: broadcastDeadlineMs });
 
     console.log(JSON.stringify({
@@ -364,7 +381,7 @@ async function main() {
   }
 
   // ── Cooperative Musig2 key-path claim (default) ──
-  const claimTx = targetFee(2, (fee) =>
+  const claimTx = targetFee(claimFeeRate, (fee) =>
     constructClaimTransaction(
       [
         {
@@ -441,6 +458,13 @@ async function main() {
   claimTx.ins[0].witness = [finalSig];
 
   const finalTxHex = claimTx.toHex();
+
+  if (!broadcast) {
+    console.log(JSON.stringify({
+      event: 'claim_signed', txid: claimTx.getId(), ...(emitTxHexStdout ? { txHex: finalTxHex } : {}),
+    }));
+    return;
+  }
 
   const txid = await broadcastViaBoltz(boltzUrl, claimTx, finalTxHex, { emitTxHexStdout, deadlineMs: broadcastDeadlineMs });
 

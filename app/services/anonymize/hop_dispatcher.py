@@ -159,32 +159,45 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
         *,
         swap_id: str,
         lockup_tx: Any,
+        session: AnonymizeSession | None = None,
+        fee_rate_sat_vb: float | None = None,
     ) -> tuple[Any, Any]:
-        # The LN-source reverse leg delegates to
-        # ``boltz_service.cooperative_claim_with_hex``, which spawns
-        # ``boltz_claim.js`` with timeouts + SOCKS proxy, verifies the
-        # claim pays the swap's destination, and returns the broadcast
-        # tx hex (the script prints it on stdout when asked).
-        # The wallet's claim takes a swap row; the
-        # adapter signature exposes the swap_id + lockup hex so the
-        # reverse-leg implementation can mock-test the call.
+        # The LN-source reverse leg signs through
+        # ``boltz_service.cooperative_claim_with_hex`` on Anonymize's own
+        # channel: the session's reverse operator (the swap lives there; the
+        # wallet's Boltz may be a different operator), a fresh Tor circuit
+        # on the reverse listener, the operator's checked claim fee rate,
+        # and ``broadcast=False``. The script asks the operator for its
+        # partial signature and hands back the signed claim; the hop runs
+        # its checks and jitter and then broadcasts. The claim output check
+        # against the swap's destination still runs.
         from sqlalchemy import select
 
         from app.core.database import get_session_maker
         from app.models.boltz_swap import BoltzSwap
         from app.services.boltz_service import boltz_service
 
+        from .http import isolated_socks_proxy_url
+
         async with get_session_maker()() as db:
             swap = (await db.execute(select(BoltzSwap).where(BoltzSwap.boltz_swap_id == swap_id))).scalar_one_or_none()
             if swap is None:
                 return None, f"swap row missing for id={swap_id}"
             lockup_hex = lockup_tx if isinstance(lockup_tx, str) else (lockup_tx or {}).get("hex", "")
+            if session is not None:
+                boltz_url = _reverse_base_url_for(session)
+            else:
+                boltz_url = resolve_reverse_leg_url()
             _txid, tx_hex, error = await boltz_service.cooperative_claim_with_hex(
                 swap=swap,
                 lockup_tx_hex=lockup_hex,
                 # Never relay an anonymized claim from the user's own LND:
                 # that links the node to the output. The hop broadcasts.
                 publish_via_lnd=False,
+                broadcast=False,
+                boltz_url=boltz_url,
+                socks_proxy=isolated_socks_proxy_url("boltz_reverse"),
+                fee_rate_sat_vb=fee_rate_sat_vb,
             )
         # The reverse hop expects the claim tx hex, not the txid: it runs
         # the envelope and output checks on it, persists it as
@@ -194,6 +207,10 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
         if not tx_hex:
             return None, "claim script returned no tx hex"
         return tx_hex, None
+
+    async def _boltz_broadcast(tx_hex: str, *, session: AnonymizeSession) -> tuple[Any, Any]:
+        client = AnonymizeBoltzClient(base_url=_reverse_base_url_for(session))
+        return await client.broadcast_transaction(tx_hex)
 
     async def _chain_broadcast(tx_hex: str) -> tuple[Any, Any]:
         # Self-broadcast fallback through the
@@ -215,6 +232,7 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
         lnd_send_payment=_send_payment,
         run_claim_subprocess=_run_claim_subprocess,
         chain_broadcast_tx=_chain_broadcast,
+        boltz_broadcast_tx=_boltz_broadcast,
     )
 
 
@@ -545,40 +563,36 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
         swap_id: str,
         session: AnonymizeSession,
     ) -> tuple[Any, Any]:
-        # refund — bridges into ``scripts/submarine_refund.js``
-        # using the persisted refund private key. The subprocess
-        # writes the refund tx hex on fd 3 (out-of-band
-        # transport). Swap state (refund key, lockup hex, swap tree,
-        # timeout) is piped on stdin as JSON; the script never sees
-        # any of it via argv (visible in ``ps``) or env.
-        import json
-        from pathlib import Path
-
+        # Builds the refund through ``boltz_service.refund_submarine_with_hex``
+        # on Anonymize's own channel: the session's operator, a fresh Tor
+        # circuit on the submarine listener, the lockup tx the hop itself
+        # broadcast, and ``broadcast=False`` (the hop broadcasts through its
+        # chain client). Nothing goes to the wallet's Boltz or LND. The
+        # cooperative refund needs the operator; once the swap has timed out
+        # the script-path refund needs nobody, so it is the fallback.
+        #
+        # This adapter never worked before 0.4.20: it sent the script no
+        # lockup tx, network, operator URL or Boltz claim key, so the script
+        # exited at once and a timed-out submarine hop was never refunded.
         from sqlalchemy import select
 
         from app.core.database import get_session_maker
-        from app.core.encryption import decrypt_field
         from app.models.boltz_swap import BoltzSwap
+        from app.services.boltz_service import boltz_service
 
-        from .subprocess import (
-            SubprocessTimeoutError,
-            run_boltz_claim_js,
-        )
+        from .chain_egress import get_anonymize_economy_feerate, get_anonymize_tip_height
+        from .http import isolated_socks_proxy_url
 
         async with get_session_maker()() as db:
             swap = (await db.execute(select(BoltzSwap).where(BoltzSwap.boltz_swap_id == swap_id))).scalar_one_or_none()
         if swap is None:
             return None, f"submarine swap row missing for id={swap_id}"
+        pj = session.pipeline_json or {}
+        lockup_tx_hex = pj.get("submarine_funding_tx_hex") if isinstance(pj, dict) else None
+        if not lockup_tx_hex:
+            return None, "submarine refund: the funding (lockup) tx was not recorded"
 
-        # A persisted submarine swap always carries the encrypted refund
-        # (claim) private key; the create path writes it before the row
-        # is committed. Guard so the refund payload never wraps None.
-        assert swap.claim_private_key_hex is not None  # refund key persisted at swap creation
-
-        # Derive a fresh wallet-controlled BIP-86 (p2tr) address for the
-        # refund output. Previously this was left empty, so the refund
-        # script aborted before broadcasting and the locked funds could
-        # not be auto-refunded on a swap timeout.
+        # A fresh wallet-controlled BIP-86 (p2tr) address for the refund.
         from app.services.lnd_service import lnd_service
 
         try:
@@ -593,35 +607,36 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
         if addr_err or not refund_address:
             return None, f"submarine refund: could not derive change address: {addr_err or 'no address'}"
 
-        payload = {
-            "swapId": swap.boltz_swap_id,
-            "refundPrivateKey": decrypt_field(swap.claim_private_key_hex),
-            "refundPublicKey": swap.claim_public_key_hex,
-            "swapTree": swap.boltz_swap_tree_json,
-            "timeoutBlockHeight": swap.timeout_block_height,
-            "refundAddress": refund_address,
+        fee_rate, _fee_err = await get_anonymize_economy_feerate()
+        common: dict[str, Any] = {
+            "refund_address": refund_address,
+            "lockup_tx_hex": lockup_tx_hex,
+            "fee_rate_sat_vb": fee_rate,
+            "broadcast": False,
+            "boltz_url": _submarine_base_url_for(session),
         }
-        repo_root = Path(__file__).resolve().parents[3]
-        try:
-            # Use the temp-file out-of-band transport (same as the Liquid
-            # scripts) so the refund-tx hex is captured reliably — the
-            # legacy fd transport mismatched the wrapper's fd number.
-            result = await run_boltz_claim_js(
-                args=("scripts/submarine_refund.js",),
-                cwd=repo_root,
-                stdin_payload=json.dumps(payload).encode("utf-8"),
-                use_tx_out_file=True,
-            )
-        except SubprocessTimeoutError as exc:
-            return None, f"submarine refund subprocess timeout: {exc}"
-        except RuntimeError as exc:
-            return None, f"submarine refund subprocess failed: {exc}"
-        hex_value = result.claim_tx_hex.value if result.claim_tx_hex is not None else None
-        if not hex_value:
-            return None, "submarine refund subprocess produced no fd-3 hex"
-        if result.returncode != 0:
-            return None, (f"submarine refund subprocess exit={result.returncode}")
-        return hex_value, None
+        _txid, tx_hex, coop_err = await boltz_service.refund_submarine_with_hex(
+            swap,
+            mode="cooperative",
+            socks_proxy=isolated_socks_proxy_url("boltz_submarine"),
+            **common,
+        )
+        if tx_hex and not coop_err:
+            return tx_hex, None
+
+        tip, tip_err = await get_anonymize_tip_height()
+        if tip_err is not None or tip is None:
+            return None, f"submarine refund: cooperative refund failed ({coop_err}); chain tip unknown ({tip_err})"
+        _txid, tx_hex, uni_err = await boltz_service.refund_submarine_with_hex(
+            swap,
+            mode="unilateral",
+            current_block_height=int(tip),
+            socks_proxy=isolated_socks_proxy_url("boltz_submarine"),
+            **common,
+        )
+        if tx_hex and not uni_err:
+            return tx_hex, None
+        return None, f"submarine refund: cooperative refund failed ({coop_err}); unilateral: {uni_err}"
 
     async def _chain_broadcast(tx_hex: str) -> tuple[Any, Any]:
         from .chain_egress import anonymize_broadcast_tx
@@ -630,6 +645,11 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
         if error is not None:
             return None, error
         return txid, None
+
+    async def _get_chain_tip() -> tuple[Any, Any]:
+        from .chain_egress import get_anonymize_tip_height
+
+        return await get_anonymize_tip_height()
 
     async def _check_inbound_sufficient(receive_sats: int) -> str | None:
         # Local-only inbound capacity check (no third-party egress);
@@ -650,6 +670,7 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
         run_refund_subprocess=_run_refund_subprocess,
         chain_broadcast_tx=_chain_broadcast,
         check_inbound_sufficient=_check_inbound_sufficient,
+        get_chain_tip=_get_chain_tip,
     )
 
 

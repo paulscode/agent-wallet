@@ -116,6 +116,16 @@ class BoltzSwap(Base):
         nullable=True,
     )
 
+    # Which feature drives this swap, when it is not the wallet's own swap
+    # flow: "anonymize" (its hops create, pay, claim and refund their swaps
+    # themselves) or "submarine" (a submarine swap, which the reverse-swap
+    # processor must never pick up). NULL = the wallet's swap processor owns
+    # it. Recovery and process_boltz_swap skip any row with a value here.
+    managed_by: Mapped[Optional[str]] = mapped_column(
+        String(32),
+        nullable=True,
+    )
+
     # -- Crypto material (encrypted at rest via Fernet) --
     # Populated after Boltz API responds, so nullable on initial creation
     preimage_hex: Mapped[Optional[str]] = mapped_column(

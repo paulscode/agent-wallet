@@ -118,5 +118,11 @@ def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None
         # caller would kill the script, so the signed tx is not lost.
         "claim-boltz-stall/unilateral",
         "refund-boltz-stall/unilateral",
+        # broadcast:false (Anonymize): sign only, at the requested fee rate;
+        # the caller's broadcast of the signed tx is accepted.
+        "claim-sign-only/cooperative",
+        "claim-sign-only/unilateral",
+        "refund-sign-only/cooperative",
+        "refund-sign-only/unilateral",
     ):
         assert f"PASS {case}" in report, report

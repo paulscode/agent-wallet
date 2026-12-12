@@ -125,12 +125,8 @@ class ChannelMixPlanRequest(BaseModel):
     # ("I have X to start").
     mode: Literal["parallel", "bootstrap"] = "parallel"
     bootstrap_input_kind: Literal["target", "deposit"] = "target"
-    bootstrap_target_inbound_sats: Optional[int] = Field(
-        default=None, ge=0, le=1_000_000_000
-    )
-    bootstrap_deposit_sats: Optional[int] = Field(
-        default=None, ge=0, le=1_000_000_000
-    )
+    bootstrap_target_inbound_sats: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
+    bootstrap_deposit_sats: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
 
 
 class ChannelMixExecuteRequest(ChannelMixPlanRequest):
@@ -170,12 +166,20 @@ async def _resolve_boltz_available() -> bool:
     fails, which the executor catches and surfaces as a per-channel
     ``seed_failed``.
     """
-    if settings.boltz_use_tor is None:
+    if settings.boltz_use_tor is None or not settings.boltz_api_url:
         return False
-    # The simplest available signal: an enabled Boltz API URL. Future
-    # work could probe the breaker; for now, "configured" is enough to
-    # plan against.
-    return bool(settings.boltz_api_url)
+    # Ask for the reverse pair info (cached for its TTL, so this is cheap):
+    # a fresh answer means Boltz is up. A failure, or only a stale cached
+    # answer, means it is not answering now, and a plan built on it would
+    # fail at the seed step. "Configured" alone kept offering Boltz plans
+    # while Boltz was down.
+    from app.services.boltz_service import boltz_service
+
+    try:
+        info, err = await boltz_service.get_reverse_pair_info()
+    except Exception:  # noqa: BLE001
+        return False
+    return err is None and info is not None and bool(info) and not info.get("stale")
 
 
 def _selection_seed(request: ChannelMixPlanRequest) -> bytes:
@@ -395,9 +399,7 @@ async def post_channel_mix_execute(
     # backstop if two requests race past this lookup.
     token_digest = plan_token_digest(body.plan_token)
     existing = (
-        await db.execute(
-            select(ChannelMixRun).where(ChannelMixRun.plan_token_digest == token_digest)
-        )
+        await db.execute(select(ChannelMixRun).where(ChannelMixRun.plan_token_digest == token_digest))
     ).scalar_one_or_none()
     if existing is not None:
         # Idempotent replay: return 200 OK (the default for this route),
@@ -444,9 +446,7 @@ async def post_channel_mix_execute(
             bootstrap_params={
                 "peer_mix_mode": plan_inputs.peer_mix_mode,
                 "manual_picks": list(plan_inputs.manual_picks),
-                "include_marginal_routing": bool(
-                    plan_inputs.include_marginal_routing
-                ),
+                "include_marginal_routing": bool(plan_inputs.include_marginal_routing),
                 "network": settings.bitcoin_network,
                 "deposit_sats": plan.initial_deposit_sats,
                 "expected_total_inbound_sats": plan.expected_total_inbound_sats,
@@ -486,9 +486,7 @@ async def post_channel_mix_execute(
         # Re-resolve and return the winning row.
         await db.rollback()
         existing = (
-            await db.execute(
-                select(ChannelMixRun).where(ChannelMixRun.plan_token_digest == token_digest)
-            )
+            await db.execute(select(ChannelMixRun).where(ChannelMixRun.plan_token_digest == token_digest))
         ).scalar_one_or_none()
         if existing is not None:
             return {
@@ -533,9 +531,7 @@ async def get_channel_mix_run(
     :mod:`app.tasks.channel_mix_tasks` for the per-channel sub-state
     enumeration.
     """
-    result = await db.execute(
-        select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id)
-    )
+    result = await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id))
     run = result.scalar_one_or_none()
     if run is None:
         raise HTTPException(status_code=404, detail="Channel-mix run not found")
@@ -575,14 +571,8 @@ def _channels_summary(run: ChannelMixRun) -> dict[str, Any]:
     channels = list(run.channels or [])
     if run.mode == "bootstrap":
         settled = sum(1 for c in channels if c.get("state") == "settled")
-        failed = sum(
-            1 for c in channels if c.get("state") in ("open_failed", "swap_failed")
-        )
-        in_flight = sum(
-            1
-            for c in channels
-            if c.get("state") not in BOOTSTRAP_ROUND_TERMINAL_STATES
-        )
+        failed = sum(1 for c in channels if c.get("state") in ("open_failed", "swap_failed"))
+        in_flight = sum(1 for c in channels if c.get("state") not in BOOTSTRAP_ROUND_TERMINAL_STATES)
         params = run.bootstrap_params or {}
         return {
             "mode": "bootstrap",
@@ -599,10 +589,7 @@ def _channels_summary(run: ChannelMixRun) -> dict[str, Any]:
         }
     total = len(channels)
     active = sum(1 for c in channels if c.get("open_state") == "open_active")
-    failed = sum(
-        1 for c in channels
-        if c.get("open_state") == "open_failed" or c.get("seed_state") == "seed_failed"
-    )
+    failed = sum(1 for c in channels if c.get("open_state") == "open_failed" or c.get("seed_state") == "seed_failed")
     return {
         "mode": "parallel",
         "channels_total": total,
@@ -648,11 +635,7 @@ async def post_channel_mix_run_stop(
     """
     if body.force:
         run = (
-            await db.execute(
-                select(ChannelMixRun)
-                .where(ChannelMixRun.id == mix_run_id)
-                .with_for_update()
-            )
+            await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id).with_for_update())
         ).scalar_one_or_none()
         if run is None:
             raise HTTPException(status_code=404, detail="Channel-mix run not found")
@@ -666,9 +649,7 @@ async def post_channel_mix_run_stop(
             "stop_requested": bool(run.stop_requested),
         }
 
-    run = (
-        await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id))
-    ).scalar_one_or_none()
+    run = (await db.execute(select(ChannelMixRun).where(ChannelMixRun.id == mix_run_id))).scalar_one_or_none()
     if run is None:
         raise HTTPException(status_code=404, detail="Channel-mix run not found")
     if run.state not in TERMINAL_RUN_STATES and not run.stop_requested:

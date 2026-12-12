@@ -257,6 +257,11 @@ class MempoolFeeService(MempoolHttpBackend):
             return await super().get_transaction(txid)
         return await self._dispatch("get_transaction", txid)
 
+    async def get_transaction_hex(self, txid: str) -> tuple[Optional[str], Optional[str]]:
+        if self._electrum is None:
+            return await super().get_transaction_hex(txid)
+        return await self._dispatch("get_transaction_hex", txid)
+
     async def get_transaction_confirmations(self, txid: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         if self._electrum is None:
             return await super().get_transaction_confirmations(txid)

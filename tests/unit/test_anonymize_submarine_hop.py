@@ -511,3 +511,65 @@ async def test_unhandled_status_returns_noop(db_session) -> None:
     deps = _mock_deps()
     out = await execute_submarine_hop_step(db_session, sess, deps)
     assert out.kind == "noop"
+
+
+# ── Operator gone: refund once the timeout has passed ───────────────
+
+
+def _unreachable_deps(tip):
+    deps = _mock_deps(status_returns=(None, None, "operator unreachable"))
+    deps.get_chain_tip = AsyncMock(return_value=(tip, None))
+    return deps
+
+
+@pytest.mark.asyncio
+async def test_unreachable_operator_after_timeout_moves_to_refund(db_session) -> None:
+    """Our refund leaf opens at the timeout and needs no operator, so an
+    operator that stopped answering cannot keep our lockup."""
+    sess = _session(
+        status=AnonymizeStatus.LN_HOLDING.value,
+        pj={
+            "submarine_swap_id": "sub-gone",
+            "submarine_timeout_block_height": 900,
+            "submarine_funding_tx_hex": "0200lock",
+        },
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    deps = _unreachable_deps(tip=900)
+    out = await execute_submarine_hop_step(db_session, sess, deps)
+    assert out.kind == "refund_broadcast"
+    deps.run_refund_subprocess.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unreachable_operator_before_timeout_keeps_polling(db_session) -> None:
+    sess = _session(
+        status=AnonymizeStatus.LN_HOLDING.value,
+        pj={
+            "submarine_swap_id": "sub-gone",
+            "submarine_timeout_block_height": 900,
+            "submarine_funding_tx_hex": "0200lock",
+        },
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    deps = _unreachable_deps(tip=899)
+    out = await execute_submarine_hop_step(db_session, sess, deps)
+    assert out.kind == "error" and out.detail.startswith("poll_status:")
+    deps.run_refund_subprocess.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unreachable_operator_without_funding_does_not_refund(db_session) -> None:
+    """Nothing was locked, so there is nothing to refund."""
+    sess = _session(
+        status=AnonymizeStatus.LN_HOLDING.value,
+        pj={"submarine_swap_id": "sub-gone", "submarine_timeout_block_height": 900},
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    deps = _unreachable_deps(tip=1000)
+    out = await execute_submarine_hop_step(db_session, sess, deps)
+    assert out.kind == "error"
+    deps.run_refund_subprocess.assert_not_awaited()

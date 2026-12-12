@@ -89,6 +89,10 @@ class SubmarineHopDeps:
     # deps constructions / tests that don't exercise it). Production
     # wires it to ``inbound_preflight``.
     check_inbound_sufficient: Optional[Callable[[int], Awaitable[Optional[str]]]] = None
+    # Chain tip through the anonymize chain client. When the operator stops
+    # answering, the hop compares it with the swap's timeout and moves to
+    # the refund once the refund leaf is open. Default None → no fallback.
+    get_chain_tip: Optional[Callable[[], Awaitable[tuple[Any, Any]]]] = None
 
 
 @dataclass(frozen=True)
@@ -457,6 +461,21 @@ async def _step_observe_settlement(
         operator_id=op_id,
     )
     if err is not None:
+        # The operator may be gone for good. Our funds sit in the lockup
+        # until its timeout; from then on the refund leaf needs no operator,
+        # so move to the refund instead of polling forever.
+        timeout = int(pj.get("submarine_timeout_block_height") or 0)
+        if deps.get_chain_tip is not None and timeout > 0 and pj.get("submarine_funding_tx_hex"):
+            tip, tip_err = await deps.get_chain_tip()
+            if tip_err is None and tip is not None and int(tip) >= timeout:
+                logger.warning(
+                    "submarine hop %s: operator unreachable (%s) and the swap timed out at %s (tip %s); refunding",
+                    session.id,
+                    err,
+                    timeout,
+                    tip,
+                )
+                return await _step_refund(db, session, deps)
         return SubmarineHopOutcome(kind="error", detail=f"poll_status:{err}")
 
     # Persist the latest server status so the on-chain observation

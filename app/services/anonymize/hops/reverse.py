@@ -35,7 +35,7 @@ import logging
 import secrets as _secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -94,6 +94,11 @@ class ReverseHopDeps:
     lnd_send_payment: Callable[..., Awaitable[tuple[Any, Any]]]
     run_claim_subprocess: Callable[..., Awaitable[tuple[Any, Any]]]
     chain_broadcast_tx: Callable[[str], Awaitable[tuple[Any, Any]]]
+    # Broadcast through the session's operator (``ANONYMIZE_BROADCAST_VIA=
+    # boltz``). The claim script only signs; this runs after the checks and
+    # the jitter. Default None → no operator broadcast; the grace-window
+    # self-broadcast still covers the claim.
+    boltz_broadcast_tx: Optional[Callable[..., Awaitable[tuple[Any, Any]]]] = None
 
 
 @dataclass(frozen=True)
@@ -674,6 +679,10 @@ async def _poll_and_claim(
     claim_tx_hex, err = await deps.run_claim_subprocess(
         swap_id=swap_id,
         lockup_tx=swap_data.get("transaction", {}),
+        session=session,
+        # The operator's quoted claim rate, which passed the sanity gate
+        # above against our own economy estimate.
+        fee_rate_sat_vb=boltz_claim_feerate,
     )
     if err is not None or not claim_tx_hex:
         return HopStepOutcome(
@@ -719,7 +728,9 @@ async def _poll_and_claim(
         destination = str((session.pipeline_json or {}).get("exit", {}).get("destination_address", "") or "")
         expected_spk_hex = address_to_script_pubkey(destination, settings.bitcoin_network).hex()
     except Exception as exc:  # noqa: BLE001 — can't derive the script ⇒ skip the cross-check (envelope already ran)
-        logger.warning("reverse hop %s: could not derive expected claim script (%s); skipping output cross-check", session.id, exc)
+        logger.warning(
+            "reverse hop %s: could not derive expected claim script (%s); skipping output cross-check", session.id, exc
+        )
         expected_spk_hex = None
     if expected_spk_hex is not None:
         from ..cooperative_claim import ClaimTxValidationError, validate_cooperative_claim_tx
@@ -782,6 +793,16 @@ async def _poll_and_claim(
         await asyncio.sleep(jitter_s)
 
     broadcast_via_boltz = str(settings.anonymize_broadcast_via).lower() == "boltz"
+    if broadcast_via_boltz and deps.boltz_broadcast_tx is not None:
+        # A failure here is not fatal: the claim is persisted, and the
+        # grace-window sweep self-broadcasts it if it does not show up.
+        _result, boltz_err = await deps.boltz_broadcast_tx(claim_tx_hex, session=session)
+        if boltz_err is not None:
+            logger.warning(
+                "reverse hop %s: operator broadcast failed (%s); the grace-window sweep will self-broadcast",
+                session.id,
+                boltz_err,
+            )
     if not broadcast_via_boltz:
         _result, broadcast_err = await deps.chain_broadcast_tx(claim_tx_hex)
         if broadcast_err is not None:

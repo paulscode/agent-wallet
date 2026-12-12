@@ -277,3 +277,35 @@ __all__ = [
     "anonymize_broadcast_tx",
     "get_anonymize_economy_feerate",
 ]
+
+
+async def get_anonymize_tip_height(
+    *,
+    base_url: str | None = None,
+    socks_host: str | None = None,
+    socks_port: int | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[int | None, str | None]:
+    """Current chain tip height through the dedicated anonymize client.
+
+    The submarine hop uses it to tell when its refund leaf opens (the
+    swap's timeout), so a refund does not depend on the swap operator still
+    answering.
+    """
+    resolved_base = (base_url or _resolved_base_url()).rstrip("/")
+    if not resolved_base:
+        return None, "anonymize chain backend URL not configured"
+    resolved_host = socks_host or _resolved_socks_host()
+    resolved_port = socks_port if socks_port is not None else _resolved_socks_port()
+    try:
+        async with get_anonymize_client(
+            call_site=_CALL_SITE,
+            socks_host=resolved_host,
+            socks_port=resolved_port,
+            timeout_s=timeout_s,
+        ) as client:
+            response = await request_capped(client, "GET", f"{resolved_base}/api/blocks/tip/height")
+            response.raise_for_status()
+            return int(response.text.strip()), None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"anonymize chain tip query failed: {exc}"

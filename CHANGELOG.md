@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Startup recovery no longer takes over Anonymize's swaps.** Anonymize
+  keeps its Boltz swaps in the wallet's swap table and drives them itself,
+  but they stayed at "created" there, so every restart handed them, past and
+  in flight, to the wallet's swap processor. That could pay an in-flight
+  swap outside Anonymize's payment rules and claim it through the wallet's
+  Boltz and your LND. Swaps another feature drives are now marked and left
+  alone, and no longer clutter the swap list as permanently "created".
+- **Swaps survive Boltz disappearing.** The fallback claim and refund now
+  find the lockup transaction on chain when Boltz cannot be asked. A swap
+  you already paid is no longer marked failed after a day of Boltz not
+  answering, which used to block the fallback claim; swaps marked failed
+  that way can still be claimed, after the wallet checks your Lightning
+  payment went through. The recovery panel offers the fallback claim for
+  them, and for a swap whose lockup Boltz never reported.
+- **Anonymize's submarine refund works.** It never had: it sent the refund
+  script no lockup transaction, network, operator or key, so a timed-out
+  on-chain hop was never refunded. It now refunds cooperatively through the
+  session's operator, or after the timeout without it. When the operator
+  stops answering altogether, the hop moves to the refund once the timeout
+  passes.
+- **Anonymize's claims stay on Anonymize's channel.** The claim used the
+  wallet's Boltz address and Tor circuit instead of the session's operator,
+  and the claim script broadcast it at once, before the hop's checks and
+  randomized delay, ignoring `ANONYMIZE_BROADCAST_VIA=self`. The script now
+  only signs; the hop broadcasts after its checks, through the operator or
+  its own chain connection.
+- **Claims and refunds pay a current fee rate** instead of a fixed 2 sat/vB.
+  Wallet claims and refunds use the wallet's fee estimate; Anonymize uses the
+  operator's checked claim rate and its own estimate for refunds.
+- Bootstrap and "efficient inbound" plans are no longer offered while Boltz
+  is not answering; the check only looked at whether a URL was configured.
+- CI ran on a `main` branch this repository does not have; it now runs on
+  `master`, and runs the claim and refund scripts against a real node.
+
+### Security
+
+- **A swap's timeout is checked before the wallet pays or funds it.** A
+  reverse swap must leave at least `BOLTZ_REVERSE_MIN_TIMEOUT_BLOCKS` (24)
+  blocks to claim in; a submarine swap must not lock your funds for more
+  than `BOLTZ_SUBMARINE_MAX_TIMEOUT_BLOCKS` (1008). An unknown chain tip
+  refuses the swap.
+
 ## [0.4.19] - 2026-12-11
 
 ### Fixed
