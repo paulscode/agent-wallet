@@ -126,6 +126,22 @@ class BoltzSwap(Base):
         nullable=True,
     )
 
+    # The swap provider this swap was made with (an id from the provider
+    # registry) and the API URL used to make it (migration 055). Every later
+    # call on the swap (status, lockup tx, claim, refund, broadcast) goes
+    # there, whatever the registry says now. Creation always sets both; the
+    # default only covers rows built without them (old fixtures), which are
+    # Boltz's, as the migration's backfill assumes.
+    provider_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="boltz-canonical",
+    )
+    provider_base_url: Mapped[Optional[str]] = mapped_column(
+        String(512),
+        nullable=True,
+    )
+
     # -- Crypto material (encrypted at rest via Fernet) --
     # Populated after Boltz API responds, so nullable on initial creation
     preimage_hex: Mapped[Optional[str]] = mapped_column(
