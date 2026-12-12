@@ -1012,6 +1012,9 @@ document.addEventListener('alpine:init', () => {
         // false so the experimental Anonymize tab stays hidden unless the backend
         // confirms the feature is on; also gates its session polling.
         anonymizeEnabled: false,
+        // Set when Anonymize's startup checks failed (its endpoints then
+        // answer 503); the tab shows it. Empty when Anonymize is fine.
+        anonymizeUnavailableReason: '',
         // Which glossary info tip is open ('' = none). See ``GLOSSARY``.
         infoTipOpen: '',
 
@@ -5589,6 +5592,9 @@ document.addEventListener('alpine:init', () => {
                 }
                 if (cfg && typeof cfg.anonymize_enabled === 'boolean') {
                     this.anonymizeEnabled = cfg.anonymize_enabled;
+                }
+                if (cfg && typeof cfg.anonymize_unavailable_reason === 'string') {
+                    this.anonymizeUnavailableReason = cfg.anonymize_unavailable_reason;
                 }
                 if (cfg && typeof cfg.tip_lightning_address === 'string') {
                     this.tipAddress = cfg.tip_lightning_address;

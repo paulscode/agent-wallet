@@ -352,28 +352,49 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
         # any session row can be written.
         install_last_error_redaction_listener()
 
+        app.state.anonymize_unavailable_reason = None
         try:
             anonymize_status = run_anonymize_startup_gates()
         except AnonymizeStartupError as exc:
-            # Hard fail: the message names the offending endpoint and
-            # points at the config-knob escape hatch. The operator can
-            # either fix the URL or set
-            # ``ANONYMIZE_ENFORCE_ONION_ONLY_EGRESS=false`` to opt into
-            # the documented privacy-tier downgrade.
-            raise RuntimeError(str(exc)) from exc
-        # Surface the boolean health summary on the FastAPI app state
-        # so the ``/dashboard/api/anonymize/health`` endpoint can read
-        # it without re-running the gates on every request.
-        app.state.anonymize_health = dict(anonymize_status)
+            # Anonymize stays off (fail closed): no orchestrator, and its
+            # endpoints answer 503 with this reason. The rest of the wallet
+            # (swap recovery, the lockup banner and refunds, payments) keeps
+            # running: an unverified provider list or a bad override must
+            # not take the whole API down. The message names what failed
+            # (for example the endpoint and the
+            # ``ANONYMIZE_ENFORCE_ONION_ONLY_EGRESS`` escape hatch).
+            reason = str(exc)
+            app.state.anonymize_unavailable_reason = reason
+            app.state.anonymize_health = {}
+            logger.critical(
+                "ANONYMIZE IS UNAVAILABLE: a startup check failed: %s. The wallet keeps running; "
+                "Anonymize stays off until this is fixed and the wallet restarted.",
+                reason,
+            )
+            try:
+                from app.services.alert_service import send_alert
 
-        # Stand up the orchestrator: registers the audit-emit,
-        # GC sweep, and decoy-catchup recurring tasks
-        # and starts the supervisor. Shutdown stops it cleanly below.
-        from app.services.anonymize.service import (
-            bootstrap_anonymize_orchestrator,
-        )
+                await send_alert(
+                    "anonymize_unavailable",
+                    f"Anonymize is unavailable: {reason}",
+                    details={"reason": reason},
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not send the anonymize_unavailable alert", exc_info=True)
+        else:
+            # Surface the boolean health summary on the FastAPI app state
+            # so the ``/dashboard/api/anonymize/health`` endpoint can read
+            # it without re-running the gates on every request.
+            app.state.anonymize_health = dict(anonymize_status)
 
-        await bootstrap_anonymize_orchestrator(app=app)
+            # Stand up the orchestrator: registers the audit-emit,
+            # GC sweep, and decoy-catchup recurring tasks
+            # and starts the supervisor. Shutdown stops it cleanly below.
+            from app.services.anonymize.service import (
+                bootstrap_anonymize_orchestrator,
+            )
+
+            await bootstrap_anonymize_orchestrator(app=app)
 
     # Warn when the dashboard is exposed beyond loopback but no
     # ``TRUSTED_PROXIES`` are configured. Without trusted proxies the

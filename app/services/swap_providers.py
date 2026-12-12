@@ -244,7 +244,7 @@ def log_registry_state_at_startup() -> None:
     elif st.source == "unverified":
         logger.error(
             "The swap provider registry did not verify (%s). The wallet makes no new swaps "
-            "and Anonymize refuses to start; existing swaps still go to their own provider. "
+            "and Anonymize stays off; existing swaps still go to their own provider. "
             "Set SWAP_PROVIDERS_OVERRIDE to choose providers yourself.",
             st.error,
         )

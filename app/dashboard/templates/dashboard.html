@@ -3023,6 +3023,19 @@
                             middleware and contains no inline JS (item 1).
                         -->
                         <div x-show="activeTab === 'anonymize'" x-cloak x-init="anonymizeInitTab()">
+                            <!-- Anonymize's startup checks failed: it is off, the
+                                 rest of the wallet runs. The reason comes from the
+                                 server (dashboard-config). -->
+                            <template x-if="anonymizeUnavailableReason">
+                                <div class="flex items-start gap-2 p-3 mb-4 rounded-lg bg-neon-pink/10 border border-neon-pink/20">
+                                    <i data-lucide="alert-triangle" class="w-4 h-4 text-neon-pink shrink-0 mt-0.5"></i>
+                                    <div class="text-xs text-neon-pink">
+                                        <p class="font-medium">Anonymize is unavailable</p>
+                                        <p class="mt-1" x-text="anonymizeUnavailableReason"></p>
+                                        <p class="mt-1 text-gray-400">The rest of the wallet works as usual. Fix the cause and restart the wallet to use Anonymize.</p>
+                                    </div>
+                                </div>
+                            </template>
                             <div class="bg-navy-900 border border-navy-700 rounded-lg p-4 mb-4">
                                 <div class="flex items-center justify-between gap-3 mb-2">
                                     <h3 class="text-sm font-medium text-white flex items-center gap-2">
@@ -9208,6 +9221,7 @@
 <script id="dashboard-config" type="application/json" nonce="{{ csp_nonce }}">
 {"mempool_public_url": {{ mempool_public_url | tojson }},
  "anonymize_enabled": {{ anonymize_enabled | tojson }},
+ "anonymize_unavailable_reason": {{ anonymize_unavailable_reason | tojson }},
  "tip_lightning_address": {{ tip_lightning_address | tojson }}}
 </script>
 <script nonce="{{ csp_nonce }}" src="/dashboard/static/dashboard.js"></script>

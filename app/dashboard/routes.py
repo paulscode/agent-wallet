@@ -257,6 +257,11 @@ async def dashboard_page(request: Request) -> Response:
             "csrf_token": await get_csrf_token(request) or "",
             "mempool_public_url": _resolve_mempool_public_url(),
             "anonymize_enabled": settings.anonymize_enabled,
+            "anonymize_unavailable_reason": (
+                (getattr(request.app.state, "anonymize_unavailable_reason", None) or "")
+                if settings.anonymize_enabled
+                else ""
+            ),
             "tip_lightning_address": settings.dashboard_tip_lightning_address,
         },
     )

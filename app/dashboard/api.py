@@ -96,6 +96,18 @@ async def _require_auth(request: Request) -> None:
         raise _unauth()
 
 
+async def _require_anonymize_available(request: Request) -> None:
+    """Dependency for the Anonymize endpoints, after the auth check: 503
+    with the reason when Anonymize's startup checks failed (see
+    ``app.main.lifespan``). The rest of the wallet keeps running then."""
+    reason = getattr(request.app.state, "anonymize_unavailable_reason", None)
+    if settings.anonymize_enabled and reason:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Anonymize is unavailable: {reason}",
+        )
+
+
 async def _require_auth_csrf(request: Request, response: Response) -> None:
     """Dependency for write endpoints: session auth + CSRF token check.
 
@@ -4708,7 +4720,7 @@ async def dash_audit_log_actions(db: AsyncSession = Depends(get_db)) -> Any:
 
 @router.get(
     "/anonymize/sessions",
-    dependencies=[Depends(_require_auth)],
+    dependencies=[Depends(_require_auth), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_sessions(
     db: AsyncSession = Depends(get_db),
@@ -4745,7 +4757,7 @@ async def dash_anonymize_sessions(
 
 @router.get(
     "/anonymize/sessions/{session_id}",
-    dependencies=[Depends(_require_auth)],
+    dependencies=[Depends(_require_auth), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_session_detail(
     session_id: str,
@@ -4814,7 +4826,7 @@ async def dash_anonymize_session_detail(
 
 @router.post(
     "/anonymize/quote",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_quote(
     request: Request,
@@ -5079,7 +5091,7 @@ async def dash_anonymize_quote(
 
 @router.post(
     "/anonymize/sessions",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_create_session(
     request: Request,
@@ -5627,7 +5639,7 @@ async def dash_anonymize_create_session(
 
 @router.post(
     "/anonymize/sessions/{session_id}/cancel",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_cancel_session(
     session_id: str,
@@ -5651,7 +5663,7 @@ async def dash_anonymize_cancel_session(
 
 @router.post(
     "/anonymize/sessions/{session_id}/refund",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_refund_session(
     session_id: str,
@@ -5683,7 +5695,7 @@ async def dash_anonymize_refund_session(
 
 @router.post(
     "/anonymize/sessions/{session_id}/reconciliation/retry",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_reconciliation_retry(
     session_id: str,
@@ -5709,7 +5721,7 @@ async def dash_anonymize_reconciliation_retry(
 
 @router.post(
     "/anonymize/sessions/{session_id}/reconciliation/fail",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_reconciliation_fail(
     session_id: str,
@@ -5736,7 +5748,7 @@ async def dash_anonymize_reconciliation_fail(
 
 @router.post(
     "/anonymize/sessions/{session_id}/reconciliation/cancel",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_reconciliation_cancel(
     session_id: str,
@@ -5762,7 +5774,7 @@ async def dash_anonymize_reconciliation_cancel(
 
 @router.post(
     "/anonymize/sessions/{session_id}/reconciliation/refund",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_reconciliation_refund(
     session_id: str,
@@ -6092,7 +6104,7 @@ async def _reconciliation_refund(
 
 @router.post(
     "/anonymize/stepup/issue",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_stepup_issue(
     request: Request,
@@ -6155,7 +6167,7 @@ async def dash_anonymize_stepup_issue(
 
 @router.post(
     "/anonymize/sessions/{session_id}/spend-override",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_spend_override(
     session_id: str,
@@ -6255,7 +6267,7 @@ async def dash_anonymize_spend_override(
 
 @router.post(
     "/anonymize/quote/multi",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_quote_multi(request: Request) -> Any:
     """Dry-run quote for a multi-output session.
@@ -6337,7 +6349,7 @@ async def dash_anonymize_quote_multi(request: Request) -> Any:
 
 @router.post(
     "/anonymize/sessions/multi",
-    dependencies=[Depends(_require_auth_csrf)],
+    dependencies=[Depends(_require_auth_csrf), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_create_multi_output_session(
     request: Request,
@@ -6628,7 +6640,7 @@ async def _transition_session_endpoint(
 
 @router.get(
     "/anonymize/policy",
-    dependencies=[Depends(_require_auth)],
+    dependencies=[Depends(_require_auth), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_policy(request: Request) -> Any:
     """Server-side limits + enabled hop kinds + amount bins."""
@@ -6750,7 +6762,7 @@ async def dash_anonymize_policy(request: Request) -> Any:
 
 @router.get(
     "/anonymize/health",
-    dependencies=[Depends(_require_auth)],
+    dependencies=[Depends(_require_auth), Depends(_require_anonymize_available)],
 )
 async def dash_anonymize_health(
     request: Request,

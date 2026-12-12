@@ -163,8 +163,10 @@ If `operators.json` fails its signature check and no override is set:
 
 - the wallet makes **no new swaps** (Cold Storage, Add Receive Capacity
   and Open Inbound say "No swap service is available for new swaps"),
-- Anonymize refuses to start (a list that does not verify may have been
-  tampered with), as it always has,
+- Anonymize stays off (a list that does not verify may have been
+  tampered with): its endpoints answer 503 with the reason and the
+  Anonymize tab shows it. The rest of the wallet keeps running (swap
+  recovery, the swap lockup banner and refunds, payments),
 - existing swaps are not affected: they keep going to their own service.
 
 The startup log says so at error level. Setting
