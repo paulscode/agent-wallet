@@ -6087,7 +6087,8 @@
                             <div class="flex-1 min-w-0">
                                 <p class="text-xs text-neon-pink" x-text="swapLimitsUnavailableText"></p>
                                 <p class="text-[11px] text-neon-pink/80 mt-1">
-                                    Please try again in a few minutes.
+                                    Asked again every 15 seconds.
+                                    <button type="button" class="underline hover:text-white ml-1" x-show="swapLimitsRetryable" @click="retrySwapLimits()">retry</button>
                                 </p>
                             </div>
                         </div>
@@ -6476,7 +6477,8 @@
                                 <i data-lucide="alert-circle" class="w-4 h-4 text-neon-pink shrink-0 mt-0.5"></i>
                                 <div class="flex-1 min-w-0">
                                     <p class="text-xs text-neon-pink" x-text="swapLimitsUnavailableText"></p>
-                                    <p class="text-[11px] text-neon-pink/80 mt-1">Please try again in a few minutes.</p>
+                                    <p class="text-[11px] text-neon-pink/80 mt-1">Asked again every 15 seconds.
+                                    <button type="button" class="underline hover:text-white ml-1" x-show="swapLimitsRetryable" @click="retrySwapLimits()">retry</button></p>
                                 </div>
                             </div>
                         </template>
@@ -7434,7 +7436,8 @@
                              they are not loaded, say so (Review Swap stays
                              disabled) rather than showing a made-up range. -->
                         <template x-if="!boltzFeesUsable">
-                            <p class="text-[10px] text-gray-500 mt-1" x-text="swapLimitsUnavailableText"></p>
+                            <p class="text-[10px] text-gray-500 mt-1"><span x-text="swapLimitsUnavailableText"></span>
+                            <button type="button" class="underline hover:text-white ml-1" x-show="swapLimitsRetryable" @click="retrySwapLimits()">retry</button></p>
                         </template>
                         <template x-if="coldBoltzAmountBelowMin()">
                             <p class="text-[10px] text-neon-pink mt-1" x-text="coldBoltzLimitError"></p>

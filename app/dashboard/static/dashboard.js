@@ -848,6 +848,10 @@ document.addEventListener('alpine:init', () => {
         swapQuoteErrorAmount: 0,
         swapQuoteLoading: false,
         _swapQuoteAt: 0,
+        // The limits (/cold-storage/fees): a failed load is retried every
+        // SWAP_QUOTE_RETRY_MS while a swap dialog is open.
+        swapLimitsLoading: false,
+        _swapLimitsRetryTimer: null,
         _swapQuoteTimer: null,
         _swapQuoteRetryTimer: null,
         _swapQuoteSeq: 0,
@@ -1416,9 +1420,22 @@ document.addEventListener('alpine:init', () => {
             this._swapQuoteTimer = null;
             this._cancelSwapQuoteRetry();
             const a = Math.floor(Number(amount) || 0);
-            if (!(a > 0)) return;
+            if (!this._swapQuoteWanted(a)) return;
             if (this.swapQuote.amount_sats === a && Date.now() - this._swapQuoteAt < 60000) return;
             this._swapQuoteTimer = setTimeout(() => { this.fetchSwapQuote(a); }, 400);
+        },
+        /** Whether a quote for ``amount`` is worth asking for: the limits
+         *  are loaded and the amount is inside them (outside, the limit
+         *  message says why, and no quote would qualify). */
+        _swapQuoteWanted(amount) {
+            const a = Math.floor(Number(amount) || 0);
+            return a > 0 && this.boltzFeesUsable && a >= this.boltzFees.min && a <= this.boltzFees.max;
+        },
+        /** Forget when the quote on screen was fetched, so the next
+         *  start fetches it again and compares (after a refused swap,
+         *  which may have been refused because the fee changed). */
+        _invalidateSwapQuote() {
+            this._swapQuoteAt = 0;
         },
         /** Fetch the quote for ``amount``. A later request wins. */
         async fetchSwapQuote(amount) {
@@ -1473,6 +1490,7 @@ document.addEventListener('alpine:init', () => {
             this._swapQuoteRetryTimer = null;
             if (!this._swapQuoteDialogOpen()) return;
             if (this.swapQuoteErrorAmount !== amount) return;
+            if (!this._swapQuoteWanted(amount)) return;
             this.fetchSwapQuote(amount);
         },
         /** The "retry" link next to a quote error. */
@@ -6373,6 +6391,9 @@ document.addEventListener('alpine:init', () => {
             this.coldLoading = false;
         },
         async fetchBoltzFees() {
+            this._cancelSwapLimitsRetry();
+            this.swapLimitsLoading = true;
+            let failed = false;
             try {
                 const fees = await this.api('GET', '/cold-storage/fees');
                 this.boltzFees = fees || { min: Infinity, max: -Infinity };
@@ -6384,12 +6405,48 @@ document.addEventListener('alpine:init', () => {
                 // from a response that no longer holds.
                 this.boltzFees = { min: Infinity, max: -Infinity };
                 this.boltzFeesError = (e && e.message) || '';
+                failed = true;
             }
+            this.swapLimitsLoading = false;
             // Drives the inbound wizard's three-state form. Set
             // *after* the try/catch so the inbound dialog can
             // distinguish "still loading" (flag false) from
             // "fetch failed" (flag true, fees still at sentinel).
             this._boltzFeesFetched = true;
+            // Failed: ask again by itself while a swap dialog is open, so
+            // it is not blocked until it is reopened.
+            if (failed) {
+                this._swapLimitsRetryTimer = setTimeout(() => { this._retrySwapLimitsIfOpen(); }, SWAP_QUOTE_RETRY_MS);
+            }
+        },
+        _cancelSwapLimitsRetry() {
+            if (this._swapLimitsRetryTimer) clearTimeout(this._swapLimitsRetryTimer);
+            this._swapLimitsRetryTimer = null;
+        },
+        _retrySwapLimitsIfOpen() {
+            this._swapLimitsRetryTimer = null;
+            if (!this._swapQuoteDialogOpen()) return;
+            this.retrySwapLimits();
+        },
+        /** Load the limits again (the timed retry and the "retry" link),
+         *  then carry on as the open dialog does after its first load. */
+        async retrySwapLimits() {
+            if (this.swapLimitsLoading) return;
+            await this.fetchBoltzFees();
+            if (!this.boltzFeesUsable) return;
+            if (this.showColdStorage) this._scheduleSwapQuote(this.coldBoltzAmount);
+            if (this.showInboundCapacity) {
+                this._maybePrefillInboundAmount();
+                this._scheduleSwapQuote(this.inboundAmountSats);
+            }
+            if (this.showChannelInbound) {
+                this._ciMaybePrefillAmount();
+                this._scheduleSwapQuote(this.ciAmountSats);
+            }
+        },
+        /** Whether the "retry" link next to a limits error shows. */
+        get swapLimitsRetryable() {
+            return this._boltzFeesFetched && !this.boltzFeesUsable && !this.swapLimitsLoading;
         },
         async fetchSwapHistory() {
             try {
@@ -6429,6 +6486,9 @@ document.addEventListener('alpine:init', () => {
                 this.coldStep = 'progress';
                 this.startSwapPoll();
             } catch (e) {
+                // A refusal may be "the fee changed": the next try must
+                // check a fresh quote, not send the one shown.
+                this._invalidateSwapQuote();
                 this.coldResultData = { success: false, error: e.message };
                 this.coldStep = 'result';
             }
@@ -8694,6 +8754,7 @@ document.addEventListener('alpine:init', () => {
                     this._startInboundPoller();
                 }
             } catch (e) {
+                this._invalidateSwapQuote();
                 this.inboundError = e.message || 'Could not add receive capacity. Please try again.';
             }
             this.inboundLoading = false;
@@ -9172,6 +9233,7 @@ document.addEventListener('alpine:init', () => {
                     this._startCiPoller();
                 }
             } catch (e) {
+                this._invalidateSwapQuote();
                 this.ciError = e.message || 'Could not start the transfer. Please try again.';
                 // Backend ships ``suggested_amount_sats`` on the
                 // insufficient-balance rejection so the UI can offer a
