@@ -298,8 +298,7 @@ impl OffersMessageHandler for GatewayOffersHandler {
 
         let received_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
 
         // If the message arrived along a blinded path we issued via
         // `CreateBlindedPath`, recover the orchestrator-supplied

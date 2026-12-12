@@ -276,7 +276,7 @@ impl Bolt12Gateway for GatewayService {
         let mut candidates = Vec::with_capacity(req.introduction_node_candidates.len());
         for (idx, raw) in req.introduction_node_candidates.iter().enumerate() {
             let pk = PublicKey::from_slice(raw).map_err(|e| {
-                Status::invalid_argument(format!("introduction_node_candidates[{idx}]: {e}",))
+                Status::invalid_argument(format!("introduction_node_candidates[{idx}]: {e}"))
             })?;
             candidates.push(pk);
         }

@@ -193,6 +193,8 @@ async fn main() -> anyhow::Result<()> {
             // invoked for every incoming request, including the streaming
             // inbound feed.
             let expected_digest = sha256::Hash::hash(expected.as_bytes()).to_byte_array();
+            // tonic's interceptor signature fixes the error type to Status.
+            #[allow(clippy::result_large_err)]
             let interceptor = move |req: Request<()>| -> Result<Request<()>, Status> {
                 let provided = req
                     .metadata()

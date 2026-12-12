@@ -89,6 +89,8 @@ agent-wallet = "app.main:run"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Explicit, as newer pytest-asyncio warns when it is unset (an error here).
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # The -W flag below also suppresses the swigvarlink warning at
 # interpreter shutdown (after pytest's own filterwarnings have stopped

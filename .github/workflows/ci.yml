@@ -106,7 +106,9 @@ jobs:
       - run: pip install pip-audit
       - run: pip install -e .
       - name: Audit Python dependencies
-        run: pip-audit --strict
+        # The pinned set the images install; auditing the environment also
+        # tried to look up this project itself on PyPI and failed --strict.
+        run: pip-audit --strict -r constraints.txt
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -132,7 +134,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends protobuf-compiler
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          # The toolchain Dockerfile.gateway builds with, so CI checks what ships.
+          toolchain: "1.98"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
