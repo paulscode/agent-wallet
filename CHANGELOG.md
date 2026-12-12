@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **The Liquid option in Anonymize is gone.** "Route through Liquid" never
+  actually routed through Liquid: no session ever entered the Liquid step,
+  so sessions that chose it ran as ordinary sessions, and the wallet never
+  held any L-BTC. No funds are affected. With it go the Liquid settings,
+  the `docker-compose.liquid.yml` overlay and its `elementsd` and
+  `electrs-liquid` containers (stopping the wallet with `start.sh` now
+  removes leftover ones), the Liquid banners and recovery buttons, and
+  the `liquid=9052` Tor listener. `start.sh` removes `liquid=9052` from an
+  existing `.env`, and the wallet ignores it (with one log line) if it is
+  still listed. An `ANONYMIZE_LIQUID_SEED_FERNET` you already have is left
+  in place; nothing uses it. The database upgrade moves any session left in
+  the Liquid step to failed (none are expected) and drops the Liquid
+  columns and table; `scripts/check_liquid_sessions.py` lists what it would
+  touch, so you can check before upgrading.
+
+### Changed
+
+- **Honest tier wording for on-chain sources.** The docs said the strongest
+  tier needed the Liquid hop; it never did. Lightning sources reach
+  `strong` without it, and on-chain sources were always capped at
+  `moderate`. That cap now says why: "An on-chain entry and exit are the
+  same amount bin within a few days. Anyone who sees both can narrow your
+  session to the other sessions of that size in that window."
+
 ## [0.4.20] - 2026-12-12
 
 ### Fixed

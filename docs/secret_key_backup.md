@@ -5,13 +5,12 @@ are catastrophic to lose. This page walks through *which* keys
 matter, *why* they matter, and *how* to back them up so you can
 recover from disk loss, container reset, or accidental wipe.
 
-> **TL;DR:** Two keys — `SECRET_KEY` and (only if you enabled the
-> Liquid round-trip) `ANONYMIZE_LIQUID_SEED_FERNET` — must be backed
-> up to offline storage the first time you start the wallet. Both
-> are written to a small, self-describing `*-backup-<timestamp>.txt`
-> file next to your `.env` whenever `start.sh` generates them. Move
-> those files to a USB stick, password manager, or paper backup,
-> then delete the on-disk copy.
+> **TL;DR:** `SECRET_KEY` must be backed up to offline storage the
+> first time you start the wallet. It is written to a small,
+> self-describing `secret-key-backup-<timestamp>.txt` file next to
+> your `.env` whenever `start.sh` generates it. Move that file to a
+> USB stick, password manager, or paper backup, then delete the
+> on-disk copy.
 
 ---
 
@@ -25,8 +24,6 @@ database:
 
 - Boltz swap claim and refund private keys
 - Boltz swap preimages (the hashlock secret for reverse swaps)
-- Per-session Liquid blinding seeds (encrypted again with the
-  Liquid master, see §2)
 - Operator API keys and a handful of integration tokens
 
 If `SECRET_KEY` is lost while a Boltz swap is in flight:
@@ -166,92 +163,13 @@ fees in this scenario.
 
 ---
 
-## 2. `ANONYMIZE_LIQUID_SEED_FERNET` — the Liquid blinding master
+## 2. Older Liquid seed backups
 
-> Only relevant if you answered `yes` to "Enable Liquid round-trip?"
-> in the start wizard (or set `ENABLE_LIQUID=true` in `.env`).
-> LN-only deployments can skip this section.
-
-### What it protects
-
-`ANONYMIZE_LIQUID_SEED_FERNET` is a second, separate master Fernet
-key that encrypts the per-Anonymize-session Liquid blinding seed.
-The per-session seed, in turn, derives (via SLIP-77) the blinding
-keypair that lets the wallet unblind its Liquid lockup outputs and
-construct claim or refund transactions on the Liquid network.
-
-The key chain is:
-
-```
-ANONYMIZE_LIQUID_SEED_FERNET   (env, operator-managed)
-   ↓ decrypts
-session.liquid_blinding_seed_enc  (per-row, DB)
-   ↓ SLIP-77 derives
-per-session blinding privkey      (in memory only)
-   ↓ unblinds
-L-BTC lockup outputs              (on-chain)
-```
-
-If the master is lost:
-
-- The wallet cannot decrypt any session's blinding seed → cannot
-  derive the per-session blinding key → cannot unblind L-BTC
-  outputs → cannot construct claim or cooperative refund.
-- Funds remain safe in the long run — Boltz refunds the L-BTC
-  lockup at the swap's `timeout_block_height` automatically — but
-  **every in-flight Liquid session blocks until Boltz's timeout
-  fires**. Liquid blocks are 60 seconds, so the wait is typically
-  minutes to a few hours depending on the operator's
-  `timeout_block_delta`. No funds are at risk; only liveness is.
-
-### How `start.sh` writes the backup
-
-When the start wizard generates a fresh `ANONYMIZE_LIQUID_SEED_FERNET`
-(i.e. you opted into Liquid and no existing value was present), it
-writes:
-
-```
-liquid-seed-backup-<timestamp>.txt   (mode 0600)
-```
-
-with the same self-describing header pattern as the `SECRET_KEY`
-backup, containing only the Liquid master:
-
-```
-# Agent Wallet — ANONYMIZE_LIQUID_SEED_FERNET backup
-# Generated: 2026-05-25T18:04:12Z
-# PURPOSE: required to decrypt per-session Liquid blinding seeds.
-# Without this value, in-flight Liquid hops cannot be claimed or
-# cooperatively refunded; Boltz will refund the lockup at the
-# Liquid timeout block height (typically minutes to a few hours).
-#
-# STORE THIS OFFLINE — same handling as SECRET_KEY.
-
-ANONYMIZE_LIQUID_SEED_FERNET=<value>
-```
-
-The wizard prompts for acknowledgement the same way it does for
-`SECRET_KEY`. Back up both files together — losing one but keeping
-the other still breaks half your recovery surface.
-
-### Restoring + rotating
-
-Restoration is identical to `SECRET_KEY`: paste the backed-up value
-into `.env` before the first start, then proceed.
-
-Rotation is **not** supported via a parallel `_PREVIOUS` slot today.
-The Liquid blinding chain is per-session and short-lived — any given
-session terminates within the operator's `timeout_block_delta`
-window — so the operational guidance is:
-
-1. Wait until no Anonymize sessions are in the `awaiting_liquid_dwell`
-   or `hopping` states.
-2. Generate a fresh `ANONYMIZE_LIQUID_SEED_FERNET`.
-3. Replace the value in `.env`.
-4. Restart the wallet.
-
-New sessions encrypt under the new master. Already-completed sessions
-do not need to be decrypted again.
+If an older release generated an `ANONYMIZE_LIQUID_SEED_FERNET` for
+you (and a `liquid-seed-backup-<timestamp>.txt` file), nothing uses
+it any more: the Liquid option was removed, and it never held funds.
+`start.sh` leaves the value in `.env` as it is. You can keep or
+discard the backup file.
 
 ---
 
@@ -261,14 +179,12 @@ When you finish the start wizard, you should have:
 
 - [ ] `secret-key-backup-<timestamp>.txt` — copied to durable offline
       storage, then deleted from the wallet host.
-- [ ] `liquid-seed-backup-<timestamp>.txt` (Liquid users only) —
-      same handling.
 - [ ] (Optional) A full backup of the wallet database itself
       (`agent_wallet.db` or your configured database file). The
       encryption keys above are only useful in combination with the
       encrypted rows; the database is the rows.
 
-The two backup files together are tiny (a few hundred bytes). Treat
-them like you would your Lightning channel seed: store at least two
+The backup file is tiny (a few hundred bytes). Treat
+it like you would your Lightning channel seed: store at least two
 copies in physically separate locations, and verify periodically
 that you can still read them.

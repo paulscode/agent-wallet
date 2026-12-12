@@ -93,8 +93,7 @@ open-source software.
 - **Anonymize** — privacy-preserving UTXO + Lightning mixing via Boltz
   submarine + reverse swaps with per-call Tor stream isolation, amount
   binning, randomized inter-leg delay, MPP fragmentation, optional
-  private-channel hop, optional Liquid Confidential-Transactions
-  round-trip, multi-output sessions, decoy outputs with separate
+  private-channel hop, multi-output sessions, decoy outputs with separate
   BIP-86 seed, BIP-353 / BOLT 12 destination resolution and per-session
   deposit-offer minting. Ships with a curated, GPG-signed operator
   registry (canonical Boltz + community alts) and an install wizard
@@ -1046,7 +1045,6 @@ agent-wallet/
 ├── CHANGELOG.md
 ├── .env.example                      # Annotated config template
 ├── docker-compose.yml                # postgres, redis, tor-proxy, migrate, api, celery, bolt12-gateway
-├── docker-compose.liquid.yml         # Optional Liquid overlay (strong-tier Anonymize)
 ├── docker-compose.tor-split.yml      # Optional split-Tor overlay
 ├── Dockerfile                        # Python 3.12 + Node.js 20 (wallet image)
 ├── Dockerfile.gateway                # Rust 1.85 (BOLT 12 gateway image)

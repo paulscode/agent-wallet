@@ -31,7 +31,7 @@ If operator A and operator B are the same entity, their logs contain both halves
 
 Two genuinely independent operators each only see one half. Neither alone can correlate your input UTXO with your destination address without colluding with the other.
 
-This is **distinct-operator splitting**, and it's the dominant non-Lightning correlation defense the wallet relies on for `strong`-tier on-chain sessions.
+This is **distinct-operator splitting**, and it's the dominant non-Lightning correlation defense the wallet relies on for on-chain sessions. Those are still capped at `moderate`: the entry and the exit are the same amount bin within a few days, so anyone who sees both can narrow a session to the other sessions of that size in that window (see [Score tiers](anonymize.md#score-tiers)).
 
 ## What's still mitigated when you only have one operator
 
@@ -46,7 +46,6 @@ The wallet's other defenses don't go away. With a single operator configured, th
 | Inter-leg delay 6–48 h | The two legs are separated by a randomized multi-hour gap, weakening timing correlation. |
 | Priv-channel hop | Lightning-side traffic routes through a fresh throwaway private channel, hiding your primary Lightning node identity from the operator. |
 | MPP fragmentation | Lightning payments split across paths weaken any "this LN node paid me" signal. |
-| Liquid round-trip hop | Interposes a Confidential-Transactions-blinded L-BTC dwell between the two legs (when `ANONYMIZE_LIQUID_ENABLED=true`). |
 | Multi-output sessions | Lets you split a single source into N outputs with independent timing; breaks the 1:1 input:output relationship. |
 
 So a single-operator session with all of the above enabled is meaningfully better than no mixing — an attacker has to actively correlate amounts, timings, and destination addresses against the operator's own volume to break the link. The operator has the data to do this; the wallet's job is to make the work hard and the link probabilistic.
@@ -63,8 +62,8 @@ For both of these, **two independent operators** is the only defense — neither
 ## How the wallet surfaces this trade-off
 
 - **Wizard banner.** When you select an on-chain source (`onchain-self` or `ext-onchain`) and the deployment is single-operator, the wizard shows an advisory banner with a "Learn more" link pointing here.
-- **Tier cap.** The scorer caps single-operator on-chain sessions at `moderate` via the existing stacked caps (`no distinct operators`, `no Liquid round-trip`, `<3 registered operators`). The review step shows the cap reason verbatim.
-- **No silent downgrade.** Configuring `BOLTZ_SUBMARINE_ONION_URL` and `BOLTZ_REVERSE_ONION_URL` to two distinct onions lifts the cap and removes the banner. The wizard re-renders the tier badge without anyone needing to re-deploy.
+- **Tier cap.** The scorer caps single-operator on-chain sessions at `moderate` via the existing stacked caps (`no distinct operators`, `on-chain entry and exit`, `<3 registered operators`). The review step shows the cap reason verbatim.
+- **No silent downgrade.** Configuring `BOLTZ_SUBMARINE_ONION_URL` and `BOLTZ_REVERSE_ONION_URL` to two distinct onions lifts the distinct-operators cap and removes the banner (the on-chain entry and exit cap still holds the session at `moderate`). The wizard re-renders the tier badge without anyone needing to re-deploy.
 
 ## How to find a second operator
 

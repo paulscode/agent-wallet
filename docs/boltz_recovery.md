@@ -1,10 +1,8 @@
 # Boltz swap recovery
 
 The wallet uses Boltz swaps to move sats between Lightning and
-on-chain Bitcoin (Cold Storage, Braiins Deposit), and — when the
-Liquid round-trip is enabled — through Liquid as part of the
-Anonymize hop. Most swaps complete in a few minutes without any
-operator interaction. This page describes what happens when one
+on-chain Bitcoin (Cold Storage, Braiins Deposit, Anonymize). Most
+swaps complete in a few minutes without any operator interaction. This page describes what happens when one
 doesn't, and how to get unstuck.
 
 > **Funds-safety bottom line.** A "stuck" swap is almost never a
@@ -133,8 +131,8 @@ count; the recovery surface only flags this as actionable if
 
 Boltz reclaimed the on-chain lockup via the timeout-script path.
 For reverse swaps this means the on-chain leg never completed and
-your Lightning HTLC will be cancelled — your Lightning sats remain
-liquid in your channel balance. For submarine swaps this is the
+your Lightning HTLC will be cancelled, and your Lightning sats stay
+in your channel balance. For submarine swaps this is the
 expected terminal state of the unilateral refund flow.
 
 - **What you do:** Nothing. The banner is purely informational.
@@ -193,96 +191,7 @@ fee-bearing.
 
 ---
 
-## 5. Anonymize sessions and the Liquid hop
-
-When the Anonymize feature is configured with `ENABLE_LIQUID=true`,
-each session creates **two** Boltz swaps against **two distinct
-operators**:
-
-1. **LN → L-BTC (reverse chain swap)** — the operator wallet
-   receives a Lightning payment and locks L-BTC at a wallet-derived
-   blinded address.
-2. **L-BTC → LN (submarine chain swap)** — after the dwell delay,
-   the wallet spends the L-BTC lockup to the second operator's
-   Liquid address and receives Lightning back.
-
-The recovery surface for each leg mirrors the BTC-side surface,
-with a few Liquid-specific additions.
-
-### 5.1 Operator visibility
-
-The session row records which operator was used for each leg
-(`liquid_reverse_operator_id` and `liquid_submarine_operator_id`).
-When a Liquid leg gets stuck, the recovery banner includes the
-operator id so a support investigation can target the right
-operator's status page.
-
-### 5.2 Liquid recovery actions
-
-The Liquid-side endpoints are keyed on `(session_id, leg)`:
-
-| Endpoint                                                                                  | Purpose                                                |
-|-------------------------------------------------------------------------------------------|--------------------------------------------------------|
-| `POST /v1/anonymize/sessions/{id}/liquid-recovery/submarine/cooperative-refund`           | Cooperative L-BTC submarine refund                     |
-| `POST /v1/anonymize/sessions/{id}/liquid-recovery/submarine/unilateral-refund`            | Script-path L-BTC submarine refund after timeout       |
-| `POST /v1/anonymize/sessions/{id}/liquid-recovery/reverse/unilateral-claim`               | Script-path L-BTC reverse claim after preimage reveal  |
-
-These mirror the BTC-side cooperative-refund / unilateral-refund /
-unilateral-claim flows. The endpoints validate that you're calling
-the right action for the right leg (e.g. `unilateral-claim` on the
-submarine leg returns `incompatible_leg`).
-
-### 5.3 electrs-liquid outage
-
-The Liquid hop depends on a reachable electrs-liquid instance for
-mempool and UTxO reads. If electrs-liquid is down, sessions in the
-`awaiting_liquid_dwell` state cannot observe their lockup's
-confirmation depth and will stall indefinitely.
-
-The dashboard surfaces this two ways:
-
-- A top-of-page banner on the Anonymize tab when
-  `/anonymize/policy` reports `liquid_indexer_reachable: false`.
-- Per-session recovery banners with copy that calls out the
-  indexer as the most-likely cause.
-
-If you operate the electrs-liquid container yourself (the default
-Liquid overlay does), the fix is usually `docker compose restart
-electrs-liquid` followed by a few minutes of catch-up sync time.
-Sessions resume automatically once the indexer is reachable again.
-
-### 5.4 Residual L-BTC recovery
-
-A unilateral L-BTC claim (§5.2 above) deposits the recovered
-L-BTC at a wallet-derived blinded address. The wallet does *not*
-expose a general-purpose Liquid send/receive surface; instead,
-residual outputs are surfaced via a one-click swap-back-to-Lightning
-flow:
-
-1. A background job scans wallet-derived Liquid addresses for
-   unspent outputs and persists them in `liquid_residual_outputs`.
-2. When the table has un-recovered, non-dust rows, a banner appears
-   under the Anonymize tab showing the total residual balance and a
-   **Swap residual L-BTC to Lightning** button.
-3. Clicking the button runs one L-BTC → LN submarine swap per
-   residual output, using the same operator selection policy as
-   the regular Liquid hop's submarine leg. Each successful swap
-   stamps `recovered_at` on the row.
-
-**Dust threshold.** Outputs below 5,000 sat are flagged as dust —
-the operator fee plus Liquid network fee would exceed the residual.
-Dust rows show in the banner with the swap-out button disabled and
-an **Acknowledge as dust** action that stamps the row's
-`dust_acknowledged_at` so it stops contributing to the banner total.
-The acknowledgement is reversible if fee dynamics change.
-
-If residual rows persist for more than 30 days without resolving,
-something is wrong with either the scan or the swap-out path —
-contact support.
-
----
-
-## 6. When the banner says "contact support"
+## 5. When the banner says "contact support"
 
 A handful of states fall outside the automated recovery paths. The
 banner explicitly says **Contact support** for these:
@@ -292,12 +201,10 @@ banner explicitly says **Contact support** for these:
 - A swap is stuck past `timeout_passed` and the unilateral refund /
   claim has also failed (e.g. operator outage AND a Bitcoin
   reorg).
-- `SECRET_KEY` or `ANONYMIZE_LIQUID_SEED_FERNET` has been lost and
+- `SECRET_KEY` has been lost and
   the wallet cannot decrypt the row's secrets (see the
   [encryption-key backup](./secret_key_backup.md) page for the
   recovery path).
-- A residual L-BTC output has been visible for more than 30 days
-  without successfully recovering.
 
 In all of these cases, the swap rows and their on-chain history
 remain intact in the database. A support technician can use the
@@ -306,10 +213,10 @@ status history to determine the right manual intervention.
 
 ---
 
-## 7. Related reading
+## 6. Related reading
 
-- [Encryption-key backup](./secret_key_backup.md) — `SECRET_KEY` and
-  `ANONYMIZE_LIQUID_SEED_FERNET` handling.
+- [Encryption-key backup](./secret_key_backup.md): `SECRET_KEY`
+  handling.
 - [Boltz integration overview](./boltz.md) — how the wallet talks to
   Boltz under the hood.
 - [Anonymize troubleshooting](./anonymize_troubleshooting.md) —

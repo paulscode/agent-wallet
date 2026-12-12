@@ -14,10 +14,10 @@ sources are mandatorily normalised to the Lightning side via a
 Boltz submarine swap before any mixing hop runs.
 
 The multi-hop pipeline composes from: Lightning self-routing,
-Boltz reverse swaps, an optional private-channel ephemeral hop
-(`priv_channel`), and an optional Liquid round-trip (`liquid`).
-Score tiers are `weak` / `moderate` / `strong`; the strongest is
-reachable only with the Liquid hop enabled.
+Boltz reverse swaps, and an optional private-channel ephemeral hop
+(`priv_channel`). Score tiers are `weak` / `moderate` / `strong`.
+Lightning sources can reach `strong`; on-chain sources are capped at
+`moderate` (see [Score tiers](#score-tiers)).
 
 This guide focuses on **what operators need to do** to deploy and
 run the feature. Per-reason recovery steps for sessions stuck in
@@ -33,7 +33,6 @@ operator-diversity threat model and registry rationale live in
 - [Quick start](#quick-start)
 - [Staged adoption](#staged-adoption)
 - [Operator registry](#operator-registry)
-- [Strong-tier (Liquid) deployment](#strong-tier-liquid-deployment)
 - [BIP-353 destinations](#bip-353-destinations)
 - [BOLT 12 deposit acceptance](#bolt-12-deposit-acceptance)
 - [Step-up re-auth for overrides](#step-up-re-auth-for-overrides)
@@ -52,10 +51,7 @@ destination:
   source ──► (submarine swap, if on-chain) ──► LN
                                                 │
                                                 ▼
-                                  ┌──── priv_channel hop ────┐
-                                  │                          │
-                                  └────► (optional Liquid ◄──┘
-                                          round-trip)
+                                   (optional priv_channel hop)
                                                 │
                                                 ▼
                                        Boltz reverse swap
@@ -81,17 +77,47 @@ The dashboard exposes three source kinds:
 ## Score tiers
 
 The wizard advertises an **advisory tier** at quote time, computed
-from the pipeline that will run:
+from the pipeline that will run. The scorer adds points for what the
+session does, turns them into a tier, then applies hard caps; the
+lowest cap wins.
 
-| Tier | Required composition |
+Points: a Lightning source +3 (no on-chain entry), an external
+on-chain source +1, the `ln_self_pay` hop +1, the `priv_channel` hop
++2, an exit delay of at least 1 hour +1, an inter-leg delay of at
+least 6 hours (on-chain sources) +1, a cooperative-only claim +1, a
+binned amount +1, distinct submarine and reverse operators +1, and
+Tor exits in distinct networks (ASNs) +1.
+
+| Tier | What it takes |
 |---|---|
-| `weak` | Single-hop reverse swap, no decoys, no Liquid. |
-| `moderate` | LN routing or `priv_channel` hop with distinct operators on the reverse leg. |
-| `strong` | `priv_channel` + Liquid round-trip (LN source) **or** distinct submarine + reverse operators + Liquid round-trip (on-chain source). |
+| `weak` | Fewer than 3 points, or any `weak` cap: an un-binned amount, a public chain backend, exact audit logs, a plain BOLT 11 external deposit, non-onion endpoints, and similar. |
+| `moderate` | 3 to 5 points, or any `moderate` cap. Every on-chain source is capped here (see below). |
+| `strong` | 6 or more points and no cap. A Lightning source with the default binning, exit delay and cooperative claim reaches it; the `priv_channel` hop adds margin. |
 
-If the operator registry doesn't have enough diverse operators
-available at quote time, the wallet caps the advertised tier and
-surfaces the cap to the user before they commit.
+The quote lists every cap that applied, so the user sees why before
+committing. If the operator registry doesn't have enough diverse
+operators available at quote time, that is one of the caps.
+
+### On-chain sources are capped at `moderate`
+
+For an on-chain source the wallet already:
+
+- **bins the amount.** A session moves one of a fixed set of amounts,
+  so an entry and an exit can only be matched to "the same bin", not
+  to an exact amount;
+- **delays the legs.** 6 to 48 hours (uniform) pass between the
+  submarine leg and the reverse leg, plus a 1 to 6 hour exit delay;
+- **splits the operators.** The submarine and reverse legs go to
+  different operators, so neither alone sees both ends.
+
+What remains is the cap note the quote shows: "An on-chain entry and
+exit are the same amount bin within a few days. Anyone who sees both
+can narrow your session to the other sessions of that size in that
+window." When the operators are small, that is a set of only a few
+sessions, so `moderate` is the honest label. While fewer than three
+operators are registered, a second cap holds on-chain sources at
+`moderate` as well. A Lightning source has no on-chain entry, so this
+cap does not apply to it.
 
 ### Chain backend and the tier cap
 
@@ -117,7 +143,7 @@ swap legs are unaffected and still must be `.onion`.
 ## Quick start
 
 Minimum production configuration for the default tier
-(LN-source, `priv_channel` hop, no Liquid):
+(Lightning source, `priv_channel` hop):
 
 ```ini
 ANONYMIZE_ENABLED=true
@@ -145,7 +171,6 @@ stage adoption without re-rolling their base configuration:
 | Knob | Default | Enables |
 |---|---|---|
 | `ANONYMIZE_ENABLED` | `false` | The whole feature. |
-| `ANONYMIZE_LIQUID_ENABLED` | `false` | Liquid round-trip hop (required for `strong`). |
 | `ANONYMIZE_REGISTRY_REQUIRE_THRESHOLD_SIG` | `false` | k-of-n operator-registry signatures. |
 | `ANONYMIZE_REFUSE_DECOY_OVERRIDE_SPENDS` | `false` | Hard-refuse decoy override spends (recommended once a deployment has matured). |
 | `ANONYMIZE_REFUSE_REFUND_OVERRIDE_SPENDS` | `false` | Hard-refuse refund override spends. |
@@ -196,158 +221,13 @@ meet the threshold.
 
 ---
 
-## Strong-tier (Liquid) deployment
-
-The strongest reachable score tier (`strong`) requires:
-
-- **LN-source pipeline** — `priv_channel` + Liquid round-trip, OR
-- **on-chain-source pipeline** — distinct submarine + reverse
-  operators + Liquid round-trip.
-
-Operators who want this tier ship a Liquid backend
-(`elementsd` + `electrs-liquid`, via the
-[`docker-compose.liquid.yml`](../docker-compose.liquid.yml)
-overlay) and flip `ANONYMIZE_LIQUID_ENABLED=true`. When this is
-enabled in `start.sh config`, the wizard:
-
-1. Auto-generates `ANONYMIZE_LIQUID_SEED_FERNET` (the SLIP-77
-   master blinding key) — back this up in a SEPARATE envelope
-   from the LND seed.
-2. Auto-generates `ELEMENTSD_RPC_PASSWORD`.
-3. Sets `ENABLE_LIQUID=true` so subsequent `./start.sh up`
-   invocations automatically include `-f docker-compose.liquid.yml`
-   in the compose command — `elementsd` comes up alongside the
-   other services. If `ENABLE_LIQUID_INDEXER=true` is also set,
-   the embedded `electrs-liquid` container comes up too (default
-   off — see [Sizing the host](#sizing-the-host) below for why).
-   First boot syncs the Liquid chain (~75 GB elementsd disk +
-   ~75 GB electrs disk if self-hosting the indexer; ~1 h block
-   fetch + ~30–60 min post-IBD RocksDB compaction).
-
-```ini
-ANONYMIZE_LIQUID_ENABLED=true                          # master switch
-ENABLE_LIQUID=true                                     # compose overlay
-ANONYMIZE_LIQUID_SEED_FERNET=<bundle>                  # separate seed
-ANONYMIZE_LIQUID_ELECTRUM_URL=tcp://electrs-liquid:50001
-ELEMENTSD_RPC_PASSWORD=<auto-generated by start.sh>
-
-# Optional. Empty → both LN↔L-BTC legs are resolved from the signed
-# operator registry (operators.json) using the same diversity
-# policy as the LN↔on-chain chain selector — canonical Boltz on
-# the LN→L-BTC leg (large L-BTC dwell anonymity set); the next
-# most-recently-audited non-canonical operator (Middleway →
-# Eldamar fallback) on the L-BTC→LN leg. Set either variable to a
-# full URL to pin that leg to a specific operator (regtest /
-# externally-managed Boltz).
-BOLTZ_CHAIN_LN_TO_LBTC_API_URL=
-BOLTZ_CHAIN_LBTC_TO_LN_API_URL=
-
-# Regtest only — supply the network-specific L-BTC asset id.
-# ANONYMIZE_LIQUID_BTC_ASSET_ID=<64-char hex>
-
-# Kill-switch (default true). Set to false to refuse Liquid swap-
-# create at runtime independent of ANONYMIZE_LIQUID_ENABLED. The
-# in-repo regtest E2E harness at
-# tests/integration/anonymize/test_liquid_e2e_regtest.py is the
-# gate that backs the default-on stance.
-ANONYMIZE_LIQUID_INTEGRATION_VERIFIED=true
-```
-
-If the wizard's "Enable Liquid hop?" prompt is left
-**off**, the wallet hides every Liquid-related UI control (the
-"Route through Liquid" checkbox in the new-session wizard is
-gated on `/anonymize/policy`'s `liquid_available` flag). The
-overlay is not launched and no Liquid disk/RAM is consumed.
-
-#### Externally-managed Liquid backend
-
-Two configurations are supported, in order of decreasing
-self-hosting:
-
-1. **Embedded `elementsd`, external `electrs-liquid`.** Keep
-   `ENABLE_LIQUID=true` (so `start.sh` launches the overlay with
-   `elementsd`) but leave `ENABLE_LIQUID_INDEXER=false` (the
-   default). Point `ANONYMIZE_LIQUID_ELECTRUM_URL` at an
-   external Liquid Electrum endpoint — Blockstream operates
-   public ones, or run `electrs-liquid` yourself on a beefier
-   host. This is the recommended setup for hosts with < 48 GiB
-   of RAM (see [Sizing the host](#sizing-the-host)).
-2. **Both external.** If `elementsd` and `electrs-liquid` both
-   run outside the overlay (e.g. on a separate host), keep
-   `ANONYMIZE_LIQUID_ENABLED=true` and set `ENABLE_LIQUID=false`.
-   The wallet still uses the Liquid hop; `start.sh` won't try to
-   launch its own overlay. Point `ANONYMIZE_LIQUID_ELECTRUM_URL`
-   at your external indexer.
-
-#### Sizing the host
-
-The local Liquid backend adds ~12 GiB RAM, dominated by
-`elementsd`. The `electrs-liquid` image is built with the
-slim-headers patch
-([`liquid-overlay/patches/0001-slim-headers.patch`](../liquid-overlay/patches/0001-slim-headers.patch)),
-which keeps only per-block header metadata in RAM and reads full
-headers from RocksDB on demand, so the indexer's footprint is
-~2 GiB. `elementsd` (Elements Core) still holds the full
-~3.9 M-block index in memory — Liquid's dynafed headers are
-1–4 KiB each, far larger than Bitcoin's fixed 80 bytes — a
-~9.6 GiB resident floor that is now the heavier half of the stack.
-
-| Stack component | Build peak | Steady-state | Notes |
-|---|---|---|---|
-| `elementsd` | ~10 GiB | **~9.6 GiB** | Full block index in RAM; the dominant Liquid cost. Compose cap 12 G. |
-| `electrs-liquid` | **~3.7 GiB** | **~2.4 GiB** | slim-headers patch (build peak is the post-index compaction; restart ~1.2 GiB). Compose cap 6 G. Grows slowly as the chain extends. |
-| Agent-wallet (api + worker + postgres + redis + tor + bolt12) | ~0.4 GiB | ~0.4 GiB | Negligible |
-| `bitcoind` + Bitcoin `electrs` + LND (typical) | — | ~3–8 GiB | Bitcoin headers are 80 B fixed — none of the Liquid floor |
-| OS + filesystem cache | — | 2–10 GiB | More FS cache materially speeds RocksDB reads |
-
-Tier recommendations for a host running the agent-wallet stack
-alongside a self-hosted Bitcoin node, Bitcoin `electrs`, and
-LND:
-
-| Host RAM | What it gets you |
-|---|---|
-| **24 GiB** | Comfortable with `ENABLE_LIQUID_INDEXER=false` (external Liquid Electrum endpoint): only `elementsd` runs locally (~10 GiB). |
-| **32 GiB** ⭐ | Recommended for self-hosting the full Liquid stack. The ~12 GiB Liquid backend fits alongside the base node stack with headroom for filesystem cache. |
-| **48 GiB+** | Generous headroom for filesystem cache and years of Liquid chain growth, no tuning required. |
-
-The compose cap on `electrs-liquid` is 6 GiB and on `elementsd`
-is 12 GiB, both documented in
-[`docker-compose.liquid.yml`](../docker-compose.liquid.yml) with
-the full rationale.
-
-### Per-call-site Tor isolation
-
-The Liquid hop runs on its own dedicated Tor SOCKS listener,
-distinct from the Bitcoin chain backend, Boltz, BIP-353 DNS, and
-LND traffic. This keeps the hop's circuit identity uncorrelated
-with the operator's other egress.
-
-### Liquid seed isolation
-
-`ANONYMIZE_LIQUID_SEED_FERNET` is a **separate** seed from the
-primary LND wallet and from the decoy-output seed. Mixing them up
-during recovery is the primary operational risk for strong-tier
-deployments — see the [backup envelope discipline](#backup-envelope-discipline)
-runbook section.
-
-### Liquid dwell windows
-
-The hop draws a random dwell between
-`ANONYMIZE_LIQUID_MIN_DWELL_S` (default 3 h) and
-`ANONYMIZE_LIQUID_MAX_DWELL_S` (default 24 h) before initiating
-the L-BTC → LN return swap. Operators who want a faster turnover
-floor should be aware that shortening the window narrows the
-anonymity set the hop can join.
-
----
-
 ## BIP-353 destinations
 
 The wizard's destination field accepts both raw Bitcoin addresses
 and BIP-353-style handles (``user@domain``). The handle is
 resolved at quote time via DoH-over-Tor through a dedicated
-``bip353_dns`` listener that is never shared with Boltz, Liquid,
-or chain-backend traffic.
+``bip353_dns`` listener that is never shared with Boltz or
+chain-backend traffic.
 
 | Setting | Default | Role |
 |---|---|---|
@@ -481,72 +361,23 @@ non-anonymize payment instead.
 
 ### Backup envelope discipline
 
-Up to three independent secrets must be backed up in
+Two independent secrets must be backed up in
 **separately-labelled envelopes**:
 
-1. **Primary LND wallet seed** — the existing wallet's BIP-39 seed.
-2. **`ANONYMIZE_DECOY_SEED_FERNET`** — the decoy-output seed.
-3. **`ANONYMIZE_LIQUID_SEED_FERNET`** — the Liquid blinding seed
-   (strong-tier deployments only).
+1. **Primary LND wallet seed**: the existing wallet's BIP-39 seed.
+2. **`ANONYMIZE_DECOY_SEED_FERNET`**: the decoy-output seed.
 
-Mix-ups between the three are the primary operational risk for
-strong-tier deployments. Each envelope should call out its
-purpose + its associated config knob name, and the recovery
+Mixing them up is the primary operational risk. Each envelope should
+call out its purpose + its associated config knob name, and the recovery
 procedure should walk an operator through restoring **only one**
 seed without contaminating the others.
 
-### Liquid initial-sync expectations
+### Per-call-site Tor isolation
 
-A fresh self-hosted Liquid backend (`ENABLE_LIQUID_INDEXER=true`)
-goes through three phases on first boot:
-
-1. **`elementsd` block download** — Liquid mainnet is ~75 GB on
-   disk and ~3.9 M blocks (mid-2026). Over Tor on residential
-   bandwidth, plan for many hours to overnight. The healthcheck
-   `start_period` (30 minutes) covers steady-state restarts but
-   is intentionally NOT sized for cold-IBD; the api container
-   retry-loops against the policy endpoint until the indexer is
-   reachable.
-2. **`electrs-liquid` header download + block fetch** — once
-   `elementsd` is at chain tip, electrs fetches every header
-   then every block via RPC. Expect ~2 hours. With the
-   slim-headers patch, electrs memory peaks ~3.7 GiB (the
-   post-index RocksDB compaction) and settles to ~2.4 GiB
-   serving — headers are streamed into a slim in-RAM index
-   rather than buffered in full.
-3. **Post-IBD RocksDB compaction** — three databases compacted
-   serially (`txstore`, then `history`, then `cache`). The
-   first alone took ~22 minutes on our reference deployment;
-   plan for ~30–60 minutes total. The Electrum port stays
-   closed throughout, so the wallet's "Liquid backend not ready
-   yet" banner persists until compaction finishes.
-
-Until all three complete, the wallet's session-create surface
-returns `anonymize_quote_unavailable` because the fee-oracle's
-first refresh hasn't populated the cache.
-
-If you hit OOM kills, `missing txo` panics, or the IBD never
-seems to start, see the
-[Liquid sync troubleshooting section](anonymize_troubleshooting.md#trouble-liquid-backend-not-ready).
-
-### Fee oracle gone stale
-
-`ANONYMIZE_LIQUID_FEE_RATE_CACHE_TTL_S` (default 300 s) bounds the
-oracle's freshness. If the indexer is unreachable for longer than
-the TTL, quote-time reads return a `"stale"` marker and the SPA
-surfaces a `quote_unavailable` response. Recovery: restart
-`electrs-liquid`, watch its logs for "Index is ready", then the
-oracle's next recurring refresh will repopulate the cache.
-
-### Liquid hop disabled — does my wallet still work?
-
-Yes. `ANONYMIZE_LIQUID_ENABLED=false` (the default) leaves every
-Liquid-related setting ignored. The LN-only and on-chain
-submarine paths continue to work without any Liquid
-infrastructure. Operators staging adoption can keep the Liquid
-backend running but disabled, validate connectivity via the
-dashboard's health card, and flip the enable switch on a
-separately-scheduled change window.
+Each call site (Boltz submarine, Boltz reverse, chain backend,
+BIP-353 DNS, quote-cache refresh) uses its own Tor SOCKS listener
+(`ANONYMIZE_TOR_SOCKS_PORTS`), distinct from LND traffic, so its
+circuit identity stays uncorrelated with the wallet's other egress.
 
 ### Sessions stuck in `awaiting_reconciliation`
 
@@ -566,11 +397,11 @@ Key points operators must understand:
 - The wallet delivers **forward anonymity**, not full
   unlinkability between the chosen input and the produced output.
 - The pipeline does **not** defeat a global passive adversary
-  watching all of LN + chain + Boltz + Liquid simultaneously.
+  watching all of LN + chain + Boltz simultaneously.
 - Coinjoin / payjoin are **out of scope**: there is no
   production-grade two-party coinjoin protocol that fits a
-  single-sig, LND-only daemon. The wallet leans on LN + swaps +
-  Liquid instead.
+  single-sig, LND-only daemon. The wallet leans on LN + swaps
+  instead.
 - Operator-attested 24 h volumes published in the registry are
   not cryptographically verified — community audit is the
   mitigation.
@@ -587,7 +418,6 @@ the default operator chain, see
 - Troubleshooting `awaiting_reconciliation`: [`anonymize_troubleshooting.md`](anonymize_troubleshooting.md)
 - Boltz integration (cold-storage sweeps): [`boltz.md`](boltz.md)
 - BOLT 12 subsystem: [`bolt12.md`](bolt12.md)
-- Liquid deployment overlay: [`docker-compose.liquid.yml`](../docker-compose.liquid.yml) + [`liquid-overlay/`](../liquid-overlay/)
 - API-key model: [`api-keys.md`](api-keys.md)
 - Chain backend (Bitcoin side): [`electrs.md`](electrs.md)
 - Tor operator runbook: [`operator_tor_runbook.md`](operator_tor_runbook.md)
