@@ -302,3 +302,155 @@ def test_resend_answers_are_read_correctly() -> None:
     assert not refund_already_broadcast("bad-txns-inputs-missingorspent")
     assert refund_inputs_gone("bad-txns-inputs-missingorspent")
     assert not refund_inputs_gone("connection reset")
+
+
+# ── 0.5.0 review: a vanished expired invoice, unavailable mode, the script ──
+
+
+def _lookup_error(monkeypatch, err: str) -> None:
+    from app.services import lnd_service as lnd_mod
+
+    async def _lookup(_hash):
+        return None, err
+
+    lnd_mod.lnd_service.lookup_invoice = _lookup
+
+
+def _with_invoice(row: AnonymizeSession, invoice: str) -> AnonymizeSession:
+    row.pipeline_json = {**row.pipeline_json, "submarine_invoice": invoice}
+    return row
+
+
+@pytest.mark.asyncio
+async def test_refunds_when_lnd_no_longer_has_our_expired_invoice(harness, monkeypatch) -> None:
+    """LND never deletes a settled invoice: one it does not know whose
+    expiry has passed was never paid, and the lockup is ours (before, the
+    lookup error skipped the session forever)."""
+    from tests._bolt11_fixtures import BIND_INVOICE
+
+    _state, refund, broadcast, add = harness
+    _lookup_error(monkeypatch, "LND error (404): unable to locate invoice")
+    await add(_with_invoice(_row(AnonymizeStatus.FAILED.value), BIND_INVOICE))
+
+    await anon_service._submarine_refund_sweep_run()
+
+    refund.assert_awaited_once()
+    broadcast.assert_awaited_once_with("0200refund")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_other_invoice_lookup_answers_still_skip(harness, monkeypatch, expired) -> None:
+    from app.core.bolt11 import expiry_unix_from_bolt11
+    from app.services import submarine_lockup_service as sls
+    from tests._bolt11_fixtures import BIND_INVOICE
+
+    _state, refund, _broadcast, add = harness
+    if expired:
+        _lookup_error(monkeypatch, "Connection failed: refused")
+    else:
+        _lookup_error(monkeypatch, "LND error (404): unable to locate invoice")
+        monkeypatch.setattr(sls, "_now", lambda: float(expiry_unix_from_bolt11(BIND_INVOICE) - 1))
+    await add(_with_invoice(_row(AnonymizeStatus.FAILED.value), BIND_INVOICE))
+
+    await anon_service._submarine_refund_sweep_run()
+
+    refund.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AnonymizeStatus.LN_HOLDING.value, AnonymizeStatus.FUNDING.value])
+async def test_while_unavailable_an_active_sessions_timed_out_lockup_is_refunded(harness, status) -> None:
+    """No hop runs while Anonymize is unavailable, so the recovery sweep
+    takes active sessions too (same checks)."""
+    _state, refund, broadcast, add = harness
+    await add(_row(status))
+
+    await anon_service._submarine_refund_sweep_run()  # Anonymize running: the hop's job
+    refund.assert_not_awaited()
+
+    await anon_service._submarine_refund_sweep_unavailable_run()
+    refund.assert_awaited_once()
+    broadcast.assert_awaited_once_with("0200refund")
+
+
+@pytest.mark.asyncio
+async def test_while_unavailable_the_same_checks_hold(harness) -> None:
+    state, refund, _broadcast, add = harness
+    await add(_row(AnonymizeStatus.LN_HOLDING.value, swap_status="invoice.settled"))
+    state["tip"] = TIMEOUT - 1
+    await add(_row(AnonymizeStatus.LN_HOLDING.value))
+    await anon_service._submarine_refund_sweep_unavailable_run()
+    state["tip"] = TIMEOUT
+    state["invoice_state"] = "ACCEPTED"
+    await anon_service._submarine_refund_sweep_unavailable_run()
+    refund.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_mode_registers_the_sweep_that_takes_active_sessions(monkeypatch) -> None:
+    registered = []
+
+    class _Svc:
+        async def stop(self):
+            pass
+
+        def register_recurring(self, task):
+            registered.append(task)
+
+        async def start(self):
+            pass
+
+    monkeypatch.setattr(anon_service, "get_anonymize_service", lambda: _Svc())
+    monkeypatch.setattr(anon_service, "reset_anonymize_service", lambda: None)
+    await anon_service.start_anonymize_recovery_sweeps()
+    sweep = [t for t in registered if t.name == "submarine_refund_sweep"]
+    assert [t.run_fn for t in sweep] == [anon_service._submarine_refund_sweep_unavailable_run]
+
+
+@pytest.mark.asyncio
+async def test_recover_script_refunds_an_anonymize_submarine_swap(harness, db_engine, monkeypatch, capsys) -> None:
+    """``scripts/recover_submarine_swap.py refund`` of a ``managed_by =
+    'anonymize'`` row runs the sweep for that session alone, with its
+    checks, also for an active session."""
+    import importlib.util
+    from pathlib import Path
+
+    from app.models.boltz_swap import BoltzSwap, SwapStatus
+
+    _state, refund, broadcast, add = harness
+    other = _row(AnonymizeStatus.FAILED.value)
+    other.pipeline_json = {**other.pipeline_json, "submarine_swap_id": "sub-other"}
+    await add(other)
+    await add(_row(AnonymizeStatus.LN_HOLDING.value))
+    swap_id = uuid4()
+    await add(
+        BoltzSwap(
+            id=swap_id,
+            api_key_id=uuid4(),
+            boltz_swap_id="sub-1",
+            status=SwapStatus.CREATED,
+            managed_by="anonymize",
+            invoice_amount_sats=250_000,
+            destination_address="bcrt1qdest",
+            status_history=[],
+            timeout_block_height=TIMEOUT,
+        )
+    )
+    path = Path(__file__).resolve().parents[2] / "scripts" / "recover_submarine_swap.py"
+    spec = importlib.util.spec_from_file_location("recover_submarine_swap", path)
+    assert spec and spec.loader
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    assert await script._list() == 0
+    assert f"{swap_id}  Anonymize session" in capsys.readouterr().out
+
+    assert await script._refund(swap_id) == 0
+    refund.assert_awaited_once()  # only the session of this swap
+    broadcast.assert_awaited_once_with("0200refund")
+    assert "refund_broadcast" in capsys.readouterr().out
+
+    # Run again: the signed refund is followed, not signed again.
+    assert await script._refund(swap_id) == 0
+    refund.assert_awaited_once()

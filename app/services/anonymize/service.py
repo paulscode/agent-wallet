@@ -473,9 +473,11 @@ async def start_anonymize_recovery_sweeps() -> AnonymizeService:
     The self-broadcast claim sweep and the submarine refund sweep act only
     on existing sessions' recorded transactions and swap URLs, not on the
     provider registry, so they keep a signed claim or a timed-out lockup
-    from being lost while Anonymize is off. Nothing else runs: no session
-    task (hop progression), no quote refresh, no new session (its
-    endpoints answer 503).
+    from being lost while Anonymize is off. With no session task running,
+    the refund sweep also takes active sessions whose submarine lockup has
+    timed out with our invoice unpaid (the hop that would refund them does
+    not run). Nothing else runs: no session task (hop progression), no
+    quote refresh, no new session (its endpoints answer 503).
 
     A partly started orchestrator is stopped and replaced first.
     """
@@ -497,7 +499,7 @@ async def start_anonymize_recovery_sweeps() -> AnonymizeService:
         RecurringTask(
             name="submarine_refund_sweep",
             interval_s=float(_SUBMARINE_REFUND_SWEEP_INTERVAL_S),
-            run_fn=_submarine_refund_sweep_run,
+            run_fn=_submarine_refund_sweep_unavailable_run,
         )
     )
     await svc.start()
@@ -1232,6 +1234,19 @@ async def _self_broadcast_tick_run() -> None:
 
 
 async def _submarine_refund_sweep_run() -> None:
+    """The refund sweep while Anonymize runs: see :func:`submarine_refund_sweep`."""
+    await submarine_refund_sweep()
+
+
+async def _submarine_refund_sweep_unavailable_run() -> None:
+    """The refund sweep while Anonymize is unavailable: no session task
+    drives a hop then, so active sessions are swept too."""
+    await submarine_refund_sweep(include_active=True)
+
+
+async def submarine_refund_sweep(
+    *, include_active: bool = False, only_swap_id: str | None = None
+) -> list[tuple[Any, str]]:
     """Refund timed-out submarine lockups the hop can no longer reach.
 
     The submarine hop refunds only while its session is in ``LN_HOLDING``.
@@ -1241,11 +1256,16 @@ async def _submarine_refund_sweep_run() -> None:
     the lockup. This sweep refunds such a lockup once its timeout has
     passed, when:
 
-    * the session is in ``AWAITING_RECONCILIATION`` or ``FAILED`` and its
-      funding transaction is recorded;
+    * the session is in ``AWAITING_RECONCILIATION`` or ``FAILED`` (any
+      status short of completed with ``include_active``: while Anonymize is
+      unavailable no hop runs, so an active session's lockup would wait
+      forever) and its funding transaction is recorded;
     * settlement was never observed (``submarine_swap_status``), and our
       own LND invoice for the swap is not settled or accepted: if the
-      operator paid us, the lockup is the operator's to claim;
+      operator paid us, the lockup is the operator's to claim. An invoice
+      LND no longer has whose expiry has passed was never paid (see
+      :func:`~app.services.submarine_lockup_service.our_invoice_paid_state`);
+      any other lookup error skips the session this time;
     * the chain tip (through the anonymize chain client) is at or past the
       timeout, so the refund leaf needs no operator.
 
@@ -1253,15 +1273,18 @@ async def _submarine_refund_sweep_run() -> None:
     key) under a ``SKIP LOCKED`` row lock, so a session its loop holds is
     left alone. The session's state is not changed, as with the hop's own
     refund; the refunded output is labelled like any Anonymize refund.
+
+    ``only_swap_id`` limits the sweep to the session of that submarine swap
+    (``scripts/recover_submarine_swap.py``). Returns ``(session id, what
+    happened)`` for each session looked at past the first filter.
     """
     import logging
 
     from sqlalchemy import select
 
-    from app.core.bolt11 import payment_hash_from_bolt11
     from app.core.database import get_session_maker
     from app.models.anonymize_session import AnonymizeSession, AnonymizeStatus
-    from app.services.lnd_service import lnd_service
+    from app.services.submarine_lockup_service import our_invoice_paid_state
 
     from .chain_egress import get_anonymize_tip_height, get_anonymize_tx_confirmations
     from .hop_dispatcher import build_default_submarine_hop_deps
@@ -1272,6 +1295,12 @@ async def _submarine_refund_sweep_run() -> None:
 
     logger = logging.getLogger(ANONYMIZE_LOGGER_NAME)
     settled_statuses = {"transaction.claimed", "invoice.settled", "invoice.paid"}
+    swept_statuses = {AnonymizeStatus.AWAITING_RECONCILIATION.value, AnonymizeStatus.FAILED.value}
+    results: list[tuple[Any, str]] = []
+
+    def _eligible_status(status: str) -> bool:
+        # The query below leaves out completed sessions.
+        return include_active or status in swept_statuses
 
     async with get_session_maker()() as db:
         rows = (
@@ -1296,6 +1325,8 @@ async def _submarine_refund_sweep_run() -> None:
         stored_refunds = []
         for sess in rows:
             pj = sess.pipeline_json or {}
+            if only_swap_id is not None and str(pj.get("submarine_swap_id") or "") != only_swap_id:
+                continue
             if pj.get("submarine_refund_tx_hex"):
                 # Signed already (by the hop or an earlier sweep): follow
                 # that transaction to confirmation, never sign another.
@@ -1307,8 +1338,11 @@ async def _submarine_refund_sweep_run() -> None:
                     stored_refunds.append(
                         (sess.id, str(pj["submarine_refund_txid"]), str(pj["submarine_refund_tx_hex"]))
                     )
+                else:
+                    results.append((sess.id, f"refund {pj.get('submarine_refund_txid')} already confirmed or spent"))
                 continue
-            if sess.status not in (AnonymizeStatus.AWAITING_RECONCILIATION.value, AnonymizeStatus.FAILED.value):
+            if not _eligible_status(sess.status):
+                results.append((sess.id, f"session is {sess.status}; its hop handles the refund"))
                 continue
             timeout = int(pj.get("submarine_timeout_block_height") or 0)
             if (
@@ -1324,44 +1358,45 @@ async def _submarine_refund_sweep_run() -> None:
                 # stored) is not this sweep's to repeat.
                 refund_key = _submarine_key_for(sess, "submarine_refund", attempt=1)
                 if await has_hop_attempt_completed(db, idempotency_key=refund_key.idempotency_key):
+                    results.append((sess.id, "the hop already refunded this lockup"))
                     continue
                 candidates.append(
                     (sess.id, timeout, str(pj["submarine_invoice"]), str(pj.get("submarine_funding_txid") or ""))
                 )
+            else:
+                results.append((sess.id, "no funded, unsettled submarine leg recorded"))
         await db.rollback()
 
     for sid, refund_txid, refund_hex in stored_refunds:
         await _follow_stored_refund(sid, refund_txid, refund_hex, logger)
+        results.append((sid, f"refund {refund_txid} already signed; followed (re-sent if the chain lost it)"))
     if not candidates:
-        return
+        return results
 
     tip, tip_err = await get_anonymize_tip_height()
     if tip_err is not None or tip is None:
         logger.warning("anonymize submarine refund sweep: chain tip unavailable (%s); retrying later", tip_err)
-        return
+        results.extend((c[0], f"chain tip unavailable ({tip_err})") for c in candidates)
+        return results
 
     for sid, timeout, invoice, funding_txid in candidates:
         if int(tip) < timeout:
+            results.append((sid, f"refundable from block {timeout} (the chain is at {tip})"))
             continue
         if funding_txid:
             # Nothing to refund if the funding never reached the chain.
             funding, f_err = await get_anonymize_tx_confirmations(funding_txid)
             if f_err is not None or funding is None or funding.get("seen") is not True:
                 logger.debug("anonymize submarine refund sweep: session=%s funding not on chain (%s)", sid, f_err)
+                results.append((sid, f"the funding transaction is not on chain ({f_err or 'not seen'})"))
                 continue
-        try:
-            payment_hash = payment_hash_from_bolt11(invoice)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("anonymize submarine refund sweep: session=%s invoice unreadable (%s)", sid, exc)
+        paid_state, paid_reason = await our_invoice_paid_state(invoice)
+        if paid_state == "unknown":
+            logger.warning("anonymize submarine refund sweep: session=%s invoice check failed (%s)", sid, paid_reason)
+            results.append((sid, f"whether the operator paid our invoice is not known ({paid_reason})"))
             continue
-        if not payment_hash:
-            logger.warning("anonymize submarine refund sweep: session=%s invoice has no payment hash", sid)
-            continue
-        info, inv_err = await lnd_service.lookup_invoice(payment_hash)
-        if inv_err is not None or not info:
-            logger.warning("anonymize submarine refund sweep: session=%s invoice lookup failed (%s)", sid, inv_err)
-            continue
-        if info.get("settled") or str(info.get("state") or "").upper() in ("SETTLED", "ACCEPTED"):
+        if paid_state == "paid":
+            results.append((sid, "the operator paid our invoice; the lockup is the operator's"))
             continue
 
         async with get_session_maker()() as db:
@@ -1370,13 +1405,12 @@ async def _submarine_refund_sweep_run() -> None:
                     select(AnonymizeSession).where(AnonymizeSession.id == sid).with_for_update(skip_locked=True)
                 )
             ).scalar_one_or_none()
-            if locked is None or locked.status not in (
-                AnonymizeStatus.AWAITING_RECONCILIATION.value,
-                AnonymizeStatus.FAILED.value,
-            ):
+            if locked is None or not _eligible_status(locked.status):
+                results.append((sid, "the session is busy or changed; try again shortly"))
                 continue
             outcome = await _step_refund(db, locked, build_default_submarine_hop_deps())
             await db.commit()
+        results.append((sid, f"{outcome.kind} {outcome.detail}"))
         if outcome.kind == "noop":
             continue
         logger.warning(
@@ -1387,6 +1421,7 @@ async def _submarine_refund_sweep_run() -> None:
             outcome.kind,
             outcome.detail,
         )
+    return results
 
 
 async def _follow_stored_refund(sid: Any, refund_txid: str, refund_hex: str, logger: Any) -> None:

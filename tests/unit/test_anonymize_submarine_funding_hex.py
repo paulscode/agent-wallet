@@ -393,3 +393,73 @@ async def test_send_outputs_uses_walletkits_request_shape(lnd, monkeypatch) -> N
     assert err is None and rest.bodies["/v2/wallet/sendoutputs"]["sat_per_kw"] == "2500"
     _res, err = await lnd_service.send_outputs([{"address": "not-an-address", "amount": 1000}], sat_per_vbyte=4)
     assert err is not None and "malformed output address" in err
+
+
+@pytest.mark.asyncio
+async def test_refund_retries_reuse_the_recorded_refund_address(lnd, monkeypatch, db_engine) -> None:
+    """The refund address is recorded before signing: a retry after a failed
+    attempt pays the same address instead of taking a new one each time."""
+    import app.services.boltz_service as boltz_mod
+    from app.services.anonymize import service as anon_service
+
+    lnd_service, _rest = lnd
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    await _seed_swap(factory)
+    row = _stuck_session()
+    async with factory() as db:
+        db.add(row)
+        await db.commit()
+
+    addresses = iter(["bcrt1p" + "1" * 58, "bcrt1p" + "2" * 58])
+    new_address = AsyncMock(side_effect=lambda **_kw: ({"address": next(addresses)}, None))
+    monkeypatch.setattr(lnd_service, "new_address", new_address)
+    monkeypatch.setattr(
+        lnd_service, "lookup_invoice", AsyncMock(return_value=({"settled": False, "state": "OPEN"}, None))
+    )
+    monkeypatch.setattr("app.core.bolt11.payment_hash_from_bolt11", lambda _inv: "cd" * 32)
+
+    async def _tip(**_kw):
+        return TIMEOUT, None
+
+    async def _confs(txid, **_kw):
+        return {"txid": txid, "seen": True, "confirmed": True, "confirmations": 6, "block_height": 1}, None
+
+    async def _chain_hex(txid, **_kw):
+        return (FUNDING_HEX, None) if txid == FUNDING_TXID else (None, "unknown")
+
+    async def _broadcast(tx_hex, **_kw):
+        return compute_txid_from_hex(tx_hex), None
+
+    monkeypatch.setattr(chain_egress, "get_anonymize_tip_height", _tip)
+    monkeypatch.setattr(chain_egress, "get_anonymize_tx_confirmations", _confs)
+    monkeypatch.setattr(chain_egress, "get_anonymize_tx_hex", _chain_hex)
+    monkeypatch.setattr(chain_egress, "anonymize_broadcast_tx", _broadcast)
+
+    refund_hex = _tx_hex(3)
+    refund_calls: list[dict] = []
+    fail = [True]
+
+    async def _refund(swap, **kw):
+        refund_calls.append(kw)
+        if fail[0]:
+            return None, None, "operator gone and the chain backend timed out"
+        return compute_txid_from_hex(refund_hex), refund_hex, None
+
+    monkeypatch.setattr(boltz_mod.boltz_service, "refund_submarine_with_hex", _refund)
+
+    await anon_service._submarine_refund_sweep_run()
+    async with factory() as db:
+        stored = await db.get(AnonymizeSession, row.id)
+        assert stored.pipeline_json["submarine_refund_address"] == "bcrt1p" + "1" * 58
+        assert "submarine_refund_tx_hex" not in stored.pipeline_json
+
+    fail[0] = False
+    await anon_service._submarine_refund_sweep_run()
+
+    assert new_address.await_count == 1
+    assert {c["refund_address"] for c in refund_calls} == {"bcrt1p" + "1" * 58}
+    assert [c.get("current_block_height") is None for c in refund_calls] == [True, False, True]
+    async with factory() as db:
+        stored = await db.get(AnonymizeSession, row.id)
+        assert stored.pipeline_json["submarine_refund_tx_hex"] == refund_hex

@@ -13,7 +13,8 @@ failed.
 
 The implementation is intentionally minimal:
 
-* Only ``payment_hash_from_bolt11`` is exposed.
+* ``payment_hash_from_bolt11``, ``principal_sats_from_bolt11`` and
+  ``expiry_unix_from_bolt11`` are exposed.
 * No checksum validation, no HRP / amount / signature handling, no
   third-party dependency. A malformed input returns ``None`` rather
   than raising — recovery paths must not crash on garbage.
@@ -173,4 +174,43 @@ def principal_sats_from_bolt11(invoice: str) -> Optional[int]:
     return msat // 1000
 
 
-__all__ = ["payment_hash_from_bolt11", "principal_sats_from_bolt11"]
+def expiry_unix_from_bolt11(invoice: str) -> Optional[int]:
+    """Return the unix time at which a BOLT11 invoice expires.
+
+    The invoice timestamp (its first 35 bits) plus the ``x`` (expiry)
+    field, or the 3600 seconds BOLT11 specifies when there is none.
+    Returns ``None`` for any malformed input, like the other helpers here.
+    """
+    if not isinstance(invoice, str) or not invoice:
+        return None
+    inv = invoice.strip().lower()
+    if not inv.startswith("ln"):
+        return None
+    _, sep, data_part = inv.rpartition("1")
+    if not sep or len(data_part) < 6 + 7 + 104:
+        return None
+    try:
+        values = [_BECH32_CHARSET.index(c) for c in data_part[:-6]]
+    except ValueError:
+        return None
+    timestamp = 0
+    for v in values[:7]:
+        timestamp = (timestamp << 5) | v
+    tagged = values[7:-104]
+    expiry = 3600
+    i = 0
+    while i + 3 <= len(tagged):
+        tag = _BECH32_CHARSET[tagged[i]]
+        length = tagged[i + 1] * 32 + tagged[i + 2]
+        start, end = i + 3, i + 3 + length
+        if end > len(tagged):
+            return None
+        if tag == "x":
+            expiry = 0
+            for v in tagged[start:end]:
+                expiry = (expiry << 5) | v
+        i = end
+    return timestamp + expiry
+
+
+__all__ = ["expiry_unix_from_bolt11", "payment_hash_from_bolt11", "principal_sats_from_bolt11"]

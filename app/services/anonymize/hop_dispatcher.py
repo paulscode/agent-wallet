@@ -511,6 +511,26 @@ async def _lockup_ready_for_claim(swap: Any, lockup_hex: str) -> str | None:
     return None
 
 
+async def _commit_and_relock(session: AnonymizeSession) -> None:
+    """Commit what is recorded on ``session`` (in its own database session)
+    and take the row lock again, as the submarine refund step does before
+    broadcasting. A session object outside a database session is left as
+    is; its caller commits it."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_object_session
+
+    db = async_object_session(session)
+    if db is None:
+        return
+    await db.commit()
+    await db.execute(
+        select(AnonymizeSession)
+        .where(AnonymizeSession.id == session.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
 def build_default_submarine_hop_deps() -> SubmarineHopDeps:
     """Bind the production adapters for the submarine hop body.
 
@@ -877,20 +897,27 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
         if not lockup_tx_hex:
             return None, "submarine refund: the funding (lockup) tx was not recorded"
 
-        # A fresh wallet-controlled BIP-86 (p2tr) address for the refund.
-        from app.services.lnd_service import lnd_service
+        # The refund address: the one recorded by an earlier attempt, else a
+        # fresh wallet-controlled BIP-86 (p2tr) address, recorded (and
+        # committed) before anything is signed. A retry after a failed or
+        # interrupted attempt then pays the same address instead of taking
+        # a new one each time.
+        refund_address = str((session.pipeline_json or {}).get("submarine_refund_address") or "")
+        if not refund_address:
+            from app.services.lnd_service import lnd_service
 
-        try:
-            addr_result, addr_err = await lnd_service.new_address(address_type="p2tr")
-        except Exception as exc:  # noqa: BLE001
-            return None, f"submarine refund: could not derive change address: {exc}"
-        refund_address = ""
-        if isinstance(addr_result, dict):
-            refund_address = str(addr_result.get("address") or "")
-        elif addr_result is not None:
-            refund_address = str(getattr(addr_result, "address", "") or "")
-        if addr_err or not refund_address:
-            return None, f"submarine refund: could not derive change address: {addr_err or 'no address'}"
+            try:
+                addr_result, addr_err = await lnd_service.new_address(address_type="p2tr")
+            except Exception as exc:  # noqa: BLE001
+                return None, f"submarine refund: could not derive change address: {exc}"
+            if isinstance(addr_result, dict):
+                refund_address = str(addr_result.get("address") or "")
+            elif addr_result is not None:
+                refund_address = str(getattr(addr_result, "address", "") or "")
+            if addr_err or not refund_address:
+                return None, f"submarine refund: could not derive change address: {addr_err or 'no address'}"
+            session.pipeline_json = {**(session.pipeline_json or {}), "submarine_refund_address": refund_address}
+            await _commit_and_relock(session)
 
         fee_rate, _fee_err = await get_anonymize_economy_feerate()
         common: dict[str, Any] = {

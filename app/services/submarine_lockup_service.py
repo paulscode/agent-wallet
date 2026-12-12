@@ -454,14 +454,21 @@ async def _mark_refunded(
 
 def _refund_entries(swap: BoltzSwap, lockup_txid: Optional[str]) -> list[dict[str, Any]]:
     """The row's refund records for the output of ``lockup_txid`` (all of
-    them when ``None``). A record without ``lockup_txid`` counts for every
-    output: which one it spent is not known."""
+    them when ``None``).
+
+    A record without ``lockup_txid`` (made by 0.4.x) refunded the swap's own
+    lockup, the one the provider knew: it counts for the swap's
+    ``lockup_txid`` only, so it does not block refunding a second deposit
+    to the same address. When the row has no ``lockup_txid`` either, which
+    output it spent is not known, and it counts for every output.
+    """
+    own = (swap.lockup_txid or "").strip().lower()
     out = []
     for entry in swap.status_history or []:
         if not isinstance(entry, dict) or not entry.get("refund_txid"):
             continue
-        recorded = entry.get("lockup_txid")
-        if lockup_txid is None or not recorded or str(recorded).lower() == lockup_txid.lower():
+        recorded = str(entry.get("lockup_txid") or "").strip().lower() or own
+        if lockup_txid is None or not recorded or recorded == lockup_txid.lower():
             out.append(entry)
     return out
 
@@ -517,31 +524,72 @@ async def _earlier_refund_problem(swap: BoltzSwap, lockup_txid: Optional[str] = 
     return f"a refund ({txid}) is already waiting to confirm; it is not sent twice"
 
 
+# LND's answers for a payment hash it holds no invoice for
+# (``invoices.ErrInvoiceNotFound`` and ``ErrNoInvoicesCreated``).
+_LND_INVOICE_NOT_FOUND = ("unable to locate invoice", "there are no existing invoices")
+_INVOICE_UNREADABLE = "the swap's Lightning invoice cannot be read"
+
+
+def _now() -> float:
+    return time.time()
+
+
+async def our_invoice_paid_state(invoice: str) -> tuple[str, Optional[str]]:
+    """Whether the counterparty paid our own swap invoice, from our LND.
+
+    Returns ``("paid", None)`` when LND shows it settled or accepted (a held
+    payment), ``("unpaid", None)`` when it shows it open or cancelled, and
+    ``("unknown", reason)`` when LND cannot say (the caller then fails
+    closed).
+
+    LND never deletes a settled invoice (only cancelled ones, and
+    ``gc-canceled-invoices-on-startup`` does that by itself once they
+    expire), so an invoice LND does not know whose BOLT11 expiry has passed
+    was never paid: it is ``"unpaid"``. Any other lookup error, and "not
+    found" before the expiry, stays ``"unknown"``.
+    """
+    from app.core.bolt11 import expiry_unix_from_bolt11, payment_hash_from_bolt11
+    from app.services.lnd_service import lnd_service
+
+    invoice = (invoice or "").strip()
+    payment_hash = payment_hash_from_bolt11(invoice) if invoice else None
+    if not payment_hash:
+        return "unknown", _INVOICE_UNREADABLE
+    info, err = await lnd_service.lookup_invoice(payment_hash)
+    if err is not None or info is None:
+        text = (err or "").lower()
+        if any(marker in text for marker in _LND_INVOICE_NOT_FOUND):
+            expires_at = expiry_unix_from_bolt11(invoice)
+            if expires_at is not None and _now() > expires_at:
+                return "unpaid", None
+            return "unknown", f"LND does not know the invoice and it has not expired yet: {err}"
+        return "unknown", f"invoice lookup: {err or 'no answer'}"
+    state = str(info.get("state") or "").upper()
+    if info.get("settled") or state in ("SETTLED", "ACCEPTED"):
+        return "paid", None
+    return "unpaid", None
+
+
 async def _provider_paid_problem(swap: BoltzSwap) -> Optional[str]:
     """Why a script-path refund must not run, or ``None``.
 
     The provider claims the lockup by paying our invoice. If LND shows the
     swap's invoice settled (or accepted, a held payment), the provider has
     paid and the lockup is the provider's: refunding it by the script path
-    would take funds we were paid for. Fails closed when LND cannot say.
+    would take funds we were paid for. Fails closed when LND cannot say
+    (see :func:`our_invoice_paid_state` for an invoice LND no longer has).
     """
-    from app.core.bolt11 import payment_hash_from_bolt11
-    from app.services.lnd_service import lnd_service
-
-    invoice = (swap.boltz_invoice or "").strip()
-    payment_hash = payment_hash_from_bolt11(invoice) if invoice else None
-    if not payment_hash:
-        return "the swap's Lightning invoice cannot be read, so whether the provider paid it cannot be checked"
-    info, err = await lnd_service.lookup_invoice(payment_hash)
-    if err is not None or info is None:
-        logger.warning("Swap lockup refund %s: invoice lookup: %s", swap.boltz_swap_id, err)
-        return "LND could not say whether the swap's Lightning invoice was paid; try again shortly"
-    state = str(info.get("state") or "").upper()
-    if info.get("settled") or state in ("SETTLED", "ACCEPTED"):
+    state, reason = await our_invoice_paid_state(swap.boltz_invoice or "")
+    if state == "paid":
         return (
             "the swap provider paid this swap's Lightning invoice, so the funds in the lockup are the "
             "provider's and are not refunded"
         )
+    if state == "unknown":
+        logger.warning("Swap lockup refund %s: %s", swap.boltz_swap_id, reason)
+        if reason == _INVOICE_UNREADABLE:
+            return "the swap's Lightning invoice cannot be read, so whether the provider paid it cannot be checked"
+        return "LND could not say whether the swap's Lightning invoice was paid; try again shortly"
     return None
 
 

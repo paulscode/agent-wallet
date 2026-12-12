@@ -677,3 +677,101 @@ def test_banner_shows_error_pending_refund_and_plural(tmp_path) -> None:
     assert out["otherCanRefund"] is True
     assert out["posted"] == ["/swap-lockups/s/refund?lockup_txid=" + "b" * 64]
     assert out["otherAfter"] is False
+
+
+# ── a vanished, expired invoice; a 0.4.x refund record (0.5.0 review) ──
+
+_NOT_FOUND = "LND error (404): unable to locate invoice"
+
+
+@pytest.mark.asyncio
+async def test_script_path_refund_when_lnd_no_longer_has_the_expired_invoice(db_session, chain, monkeypatch):
+    """LND never deletes a settled invoice, so an invoice it does not know
+    whose expiry has passed was never paid: the script-path refund runs
+    (it was refused forever before)."""
+    swap = await _funded_row(db_session, chain, timeout=850_000)
+    boltz, calls = _refund_mocks(monkeypatch, coop=(None, None, "provider gone"), invoice_err=_NOT_FOUND)
+    boltz._tip_height_for_check = AsyncMock(return_value=850_001)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert (txid, err) == ("ee" * 32, None)
+    assert [c["mode"] for c in calls] == ["cooperative", "unilateral"]
+
+
+@pytest.mark.asyncio
+async def test_script_path_refused_when_the_missing_invoice_has_not_expired(db_session, chain, monkeypatch):
+    from app.core.bolt11 import expiry_unix_from_bolt11
+
+    swap = await _funded_row(db_session, chain, timeout=850_000)
+    boltz, calls = _refund_mocks(monkeypatch, coop=(None, None, "provider gone"), invoice_err=_NOT_FOUND)
+    boltz._tip_height_for_check = AsyncMock(return_value=850_001)
+    monkeypatch.setattr(sls, "_now", lambda: float(expiry_unix_from_bolt11(BIND_INVOICE) - 1))
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert txid is None and "LND could not say" in err
+    assert [c["mode"] for c in calls] == ["cooperative"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("err", ["Connection failed: refused", "LND error (500): internal", "LND error (403): denied"])
+async def test_any_other_invoice_lookup_error_stays_unknown(monkeypatch, err) -> None:
+    """Only LND's "no such invoice" on an expired invoice counts as unpaid;
+    every other error fails closed, even for an expired invoice."""
+    lnd = SimpleNamespace(lookup_invoice=AsyncMock(return_value=(None, err)))
+    monkeypatch.setattr("app.services.lnd_service.lnd_service", lnd)
+    state, reason = await sls.our_invoice_paid_state(BIND_INVOICE)
+    assert state == "unknown" and err in (reason or "")
+
+
+def test_bolt11_expiry_is_the_timestamp_plus_the_expiry_field() -> None:
+    from app.core.bolt11 import expiry_unix_from_bolt11
+
+    sig, checksum = "q" * 104, "q" * 6
+    # BOLT11's own example timestamp ("pvjluez", 1496314658) with x=60.
+    assert expiry_unix_from_bolt11("lnbc1pvjluez" + "xqzpu" + sig + checksum) == 1496314658 + 60
+    assert expiry_unix_from_bolt11("lnbc1pvjluez" + sig + checksum) == 1496314658 + 3600
+    assert expiry_unix_from_bolt11("not an invoice") is None
+
+
+@pytest.mark.asyncio
+async def test_a_0_4_refund_record_only_covers_the_swaps_own_lockup(db_session, chain, monkeypatch):
+    """A refund recorded by 0.4.x has no ``lockup_txid``: it refunded the
+    swap's own lockup. It must not block refunding a second deposit."""
+    swap = await _funded_row(db_session, chain)
+    own, second = "aa" * 32, "bb" * 32
+    swap.lockup_txid = own
+    swap.status_history = [{"status": "refunded", "refund_txid": "99" * 32, "kind": "submarine"}]
+    await db_session.commit()
+    chain.utxos = {
+        "bcrt1pfunded": [
+            {"txid": own, "vout": 0, "value_sats": 1000},
+            {"txid": second, "vout": 0, "value_sats": 250},
+        ]
+    }
+    chain.txs["99" * 32] = False  # the old refund waits in the mempool
+    items = {i["lockup_txid"]: i for i in (await sls.list_funded_lockups(db_session, max_age_s=0))["items"]}
+    assert items[own]["refund_pending"] is True
+    assert items[second]["refund_pending"] is False
+
+    _, calls = _refund_mocks(monkeypatch)
+    again, err = await sls.refund_lockup(db_session, swap.id, own)
+    assert again is None and "already waiting to confirm" in err
+    txid, err = await sls.refund_lockup(db_session, swap.id, second)
+    assert (txid, err) == ("ff" * 32, None)
+    assert calls[0]["lockup_tx_hex"] == "02" + second
+
+
+@pytest.mark.asyncio
+async def test_a_0_4_refund_record_on_a_row_without_its_lockup_txid_covers_every_output(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain)
+    swap.lockup_txid = None
+    swap.status_history = [{"status": "refunded", "refund_txid": "99" * 32, "kind": "submarine"}]
+    await db_session.commit()
+    chain.utxos = {"bcrt1pfunded": [{"txid": "bb" * 32, "vout": 0, "value_sats": 250}]}
+    chain.txs["99" * 32] = True
+    _, calls = _refund_mocks(monkeypatch)
+    txid, err = await sls.refund_lockup(db_session, swap.id, "bb" * 32)
+    assert txid is None and "already refunded" in err
+    assert calls == []
