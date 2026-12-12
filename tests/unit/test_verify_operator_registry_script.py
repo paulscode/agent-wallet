@@ -61,3 +61,18 @@ def test_verifies_with_a_throwaway_key(tmp_path) -> None:
     reg.write_text(text, encoding="utf-8")
     other = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     assert _run("--registry", str(reg), "--signature", str(sig), "--fingerprint", other).returncode == 1
+
+
+def test_every_failure_exits_non_zero(tmp_path) -> None:
+    """F9 (review): a failed check must not exit 0. A missing signature,
+    a missing or empty registry and a signature from no trusted key all
+    exit 1."""
+    text = (_ROOT / "app/services/anonymize/operators.json").read_text(encoding="utf-8")
+    reg = tmp_path / "operators.json"
+    reg.write_text(text, encoding="utf-8")
+    assert _run("--registry", str(reg), "--signature", str(tmp_path / "missing.sig")).returncode == 1
+    assert _run("--registry", str(tmp_path / "missing.json")).returncode == 1
+    (tmp_path / "empty.json").write_text("", encoding="utf-8")
+    assert _run("--registry", str(tmp_path / "empty.json")).returncode == 1
+    (tmp_path / "zero.sig").write_bytes(b"\x00" * 64)
+    assert _run("--registry", str(reg), "--signature", str(tmp_path / "zero.sig")).returncode == 1
