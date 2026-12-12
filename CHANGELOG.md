@@ -45,17 +45,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Funds in a swap lockup.** At startup and every 10 minutes the wallet
+- **Funds in a swap lockup.** At startup (in the background, so a slow
+  chain backend does not hold up startup) and every 10 minutes the wallet
   checks, through its own chain backend, whether a submarine swap's lockup
-  address still holds funds. Each one gets a dashboard banner ("N sats are
-  in a swap lockup, refundable from block N") with **Refund to wallet**,
-  which refunds to a new wallet address: right away if the swap provider
-  co-signs, otherwise once that block is reached. A lockup that is spent
-  drops out by itself. `scripts/recover_submarine_swap.py list` and
-  `refund <swap-id>` do the same from the command line. A refund runs
-  once: another is refused while the first is waiting to confirm or has
-  confirmed, and the refund is recorded before it is broadcast, so a retry
-  after a crash sends the same refund again rather than a different one.
+  address still holds funds. Each unspent output gets a dashboard banner
+  ("N sats are in a swap lockup, refundable from block N") with **Refund
+  to wallet**, which refunds that output to a new wallet address: right
+  away if the swap provider co-signs, otherwise once that block is
+  reached. A second deposit to the same address is its own banner and
+  its own refund, since a refund spends one lockup transaction. A lockup
+  that is spent drops out by itself. A refund still waiting to confirm
+  shows as pending (also after a reload), and the banner says when the
+  chain backend could not be asked about a lockup.
+  `scripts/recover_submarine_swap.py list` and
+  `refund <swap-id> [<lockup-txid>]` do the same from the command line. A
+  refund of an output runs once: another is refused while the first is
+  waiting to confirm or has confirmed, and the refund is recorded before
+  it is broadcast, so a retry after a crash sends the same refund again
+  rather than a different one.
   A lockup the chain backend once reported empty is checked again after
   six hours. The refund without the provider is refused when your LND
   shows the swap's invoice paid, since the lockup is then the provider's.
@@ -90,9 +97,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (testnet, regtest, your own backend) is kept as `LEGACY_BOLTZ_API_URL`,
   and so are your own `BOLTZ_ONION_URL`, `BOLTZ_REVERSE_ONION_URL` and
   `BOLTZ_SUBMARINE_ONION_URL` (as `LEGACY_BOLTZ_*`), so the database
-  upgrade records those addresses on the swaps made with them. Reconfigure
+  upgrade records those addresses on the swaps made with them. Your old
+  onion is recorded on the wallet's own swaps only if they went through
+  Tor (`BOLTZ_USE_TOR` not false and `LND_TOR_PROXY` set, as 0.4.21
+  needed both); otherwise they get the clearnet address. Reconfigure
   in `start.sh` keeps `SWAP_PROVIDERS_OVERRIDE`, the fee ceilings and these
-  `LEGACY_BOLTZ_*` lines.
+  `LEGACY_BOLTZ_*` lines. An override that contains a `'` is written back
+  double-quoted (with `\` and `"` escaped) instead of unquoted, where a
+  ` #` in it would have cut it short. A provider that does not answer is
+  given 10 seconds and then left out for a minute, so one dead provider
+  no longer stalls every quote and swap.
 - **Swap fees: ceilings, and the swap service never charges more than you
   were shown.** A provider
   whose percentage fee is above `SWAP_MAX_FEE_PERCENT` (default 1.5%) or
@@ -117,7 +131,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`max_total_fee_sats`). A quote that fails is asked for again every
   15 seconds while the dialog is open, and a "retry" link next to the
   error asks at once. When no provider qualifies, the swap is refused
-  with the reason (the limits, or the fee shown). `SWAP_MAX_FEE_PERCENT`
+  with the reason (the limits, or the fee shown). A swap refused because
+  the created swap costs more than the fee shown says "The swap fee
+  changed since it was shown. Check the fee again." (and the next try
+  asks for a fresh quote), and one refused because the chain tip could
+  not be read says so, instead of "Swap service error". The channel
+  bootstrap and seed swaps, which nobody sees a fee for, are bound to
+  1.5 times the planner's own estimate for the amount (the highest
+  percentage fee among the providers plus both on-chain legs at the high
+  feerate, at least 1,500 sats for those), never above the ceilings, so
+  a provider declaring a large miner fee cannot take a big share of a
+  small drain. When the swap limits cannot be loaded, the swap dialogs
+  ask again every 15 seconds (with a "retry" link) instead of staying
+  blocked until reopened, and no fee quote is asked for an amount outside
+  the limits. `SWAP_MAX_FEE_PERCENT`
   must be above 0 and at most 10, and `SWAP_MAX_MINER_FEE_SATS` 0 to
   200,000, or the wallet does not start. An amount that falls between two
   providers' ranges is refused with each provider's range.
@@ -181,6 +208,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ANONYMIZE_MULTI_OUTPUT_ENABLED` is set, and Anonymize refuses to start
   with it set: nothing pays out the extra outputs yet. The dashboard never
   used these routes.
+- **A swap is claimed only once its lockup has a confirmation.** The
+  cooperative claim hands the swap provider our preimage, which settles
+  our Lightning payment; on a lockup still in the mempool a provider could
+  then replace (RBF) its lockup. The wallet's claim (withdrawals, "Add
+  receive capacity", channel bootstrap) and Anonymize's now wait until the
+  wallet's chain backend shows the lockup output in a block. The swap
+  stays in its claiming step meanwhile, without an error. The fallback
+  claim without the provider does not wait. Reverse swaps are accepted
+  only with at least 24 blocks to their timeout, which leaves room for it.
+- **Channel bootstrap: "no swap service is answering".** While no swap
+  service answers, a bootstrap round (or the next round) says so after a
+  while, instead of saying the wait can happen when fees are low.
+- **`start.sh` Start removes leftover containers** of services the stack
+  no longer has (the old Liquid `elementsd` and `electrs-liquid`), with
+  `--remove-orphans`. When `liquid=9052` was the only entry in
+  `ANONYMIZE_TOR_SOCKS_PORTS`, the upgrade removes the line instead of
+  leaving it empty (which would turn the listeners off).
+- **`scripts/check_liquid_sessions.py`** says the database is already
+  upgraded when run after the upgrade, instead of "safe to upgrade".
 
 ## [0.4.21] - 2026-12-12
 

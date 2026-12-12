@@ -53,8 +53,9 @@ accept.
 For a new swap the wallet walks the services that are enabled for new
 swaps and support the direction (`reverse` for Lightning to on-chain,
 `submarine` for on-chain to Lightning), in registry order. It skips a
-service that does not answer, and a service whose live limits do not
-fit the amount, and uses the first one left. If none fits, the swap is
+service that does not answer (each gets 10 seconds; one that did not
+answer is left out for a minute before it is asked again), and a service
+whose live limits do not fit the amount, and uses the first one left. If none fits, the swap is
 refused with a message that gives the limit, for example "Amount
 12,000,000 sats is above the largest swap the swap services accept
 right now (10,000,000 sats)." An amount that falls between two
@@ -81,6 +82,11 @@ ceilings. Two rules keep the fee within what you agreed to:
   only within that bound), and refuses a created swap whose invoice less
   on-chain amount is above it, before paying. When no service qualifies,
   the swap is refused with the reason (the limits, or the fee shown).
+  Swaps nobody sees a fee for (the channel bootstrap's drains and seed
+  swaps) carry a bound too: 1.5 times the planner's estimate for the
+  amount (the highest percentage fee among the services that answer,
+  plus both on-chain legs at the high feerate, at least 1,500 sats for
+  those), never above the ceilings.
 
 The dashboard reads the limits from `GET /dashboard/api/cold-storage/fees`:
 `min` is the smallest minimum and `max` the largest maximum across the
