@@ -277,10 +277,12 @@ class MempoolFeeService(MempoolHttpBackend):
             return await super().get_address_utxos(address)
         return await self._dispatch("get_address_utxos", address)
 
-    async def get_address_txids(self, address: str) -> tuple[Optional[list[str]], Optional[str]]:
+    async def get_outspend(
+        self, txid: str, vout: int, address: Optional[str] = None
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         if self._electrum is None:
-            return await super().get_address_txids(address)
-        return await self._dispatch("get_address_txids", address)
+            return await super().get_outspend(txid, vout, address)
+        return await self._dispatch("get_outspend", txid, vout, address)
 
     async def get_mempool_stats(
         self,

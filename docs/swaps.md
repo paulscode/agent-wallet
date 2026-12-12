@@ -263,10 +263,14 @@ transitions through these states. Every transition is appended to
 The swap service's own status never ends a swap on its own. When it
 reports the payment settled and no claim of the wallet is on record, the
 wallet checks the lockup on its chain backend: unspent, it claims it
-(by the usual rules, unless the preimage is already out); spent, it
-finds the spending transaction in the lockup address's history. If that
-pays the destination it is the wallet's own claim, which it records and
-completes (also after the claim's output was spent onward). If it pays
+(by the usual rules, unless the preimage is already out; a lockup
+re-broadcast under a new txid is found at the lockup address); spent, it
+asks its chain backend which transaction spent the lockup output. If
+that pays the destination it is the wallet's own claim, which it records
+(also after the claim's output was spent onward), and the swap completes
+once that claim has 3 confirmations. A recorded claim is checked the
+same way whatever the service reports: one that left the mempool while
+the lockup is confirmed and unspent is made again by the script path. If it pays
 elsewhere and LND shows the payment succeeded, the swap fails with "The
 swap service took your Lightning payment ..." and a
 `swap_provider_kept_payment` alert. If it cannot be found, the wallet

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from app.models.boltz_swap import BoltzSwap, SwapStatus
+from app.services.boltz_service import _MIN_BLOCKS_FIRST_REVEAL as MIN_BLOCKS_FIRST_REVEAL
 from app.services.boltz_service import PROVIDER_KEPT_PAYMENT_MARK, BoltzSwapService
 
 # ─── Thresholds ───────────────────────────────────────────────────────
@@ -437,25 +438,42 @@ def _classify_status(
         # urgent and override the generic "claim retry available"
         # copy.
         if blocks_until_timeout is not None:
+            # Reached only while the preimage was never sent (the state
+            # above covers a swap that may have shown it): a first claim in
+            # the last blocks, or past the timeout, could lose to the
+            # service's refund after showing it the preimage, so neither the
+            # wallet nor these hints offer one there.
+            timeout_meta: dict[str, object] = {
+                "blocks_until_timeout": blocks_until_timeout,
+                "timeout_block_height": timeout_height,
+                "current_block_height": btc_tip_height,
+                "recovery_count": swap.recovery_count or 0,
+            }
             if blocks_until_timeout <= 0:
                 return RecoveryHint(
                     state=STATE_TIMEOUT_PASSED,
-                    severity=SEVERITY_CRITICAL,
+                    severity=SEVERITY_WARNING,
                     headline="Lockup timeout passed",
                     detail=(
-                        "The lockup timeout has been reached, so the swap service can now "
-                        "take the lockup back through its refund path. Claim now: "
-                        "the unilateral claim spends the lockup with your preimage "
-                        "and does not need the service, and can still succeed if the "
-                        "service has not refunded yet."
+                        "The lockup timeout has been reached and this wallet never sent the "
+                        "preimage, so it does not claim: the swap service can take its lockup "
+                        "back, and your Lightning payment then comes back. If LND shows the "
+                        "payment succeeded, the wallet claims the lockup by itself."
                     ),
-                    actions=(ACTION_UNILATERAL_CLAIM, ACTION_COOPERATIVE_CLAIM),
-                    metadata={
-                        "blocks_until_timeout": blocks_until_timeout,
-                        "timeout_block_height": timeout_height,
-                        "current_block_height": btc_tip_height,
-                        "recovery_count": swap.recovery_count or 0,
-                    },
+                    metadata=timeout_meta,
+                )
+            if blocks_until_timeout < MIN_BLOCKS_FIRST_REVEAL:
+                return RecoveryHint(
+                    state=STATE_TIMEOUT_IMMINENT,
+                    severity=SEVERITY_WARNING,
+                    headline=f"Timeout imminent ({blocks_until_timeout} blocks)",
+                    detail=(
+                        f"Fewer than {MIN_BLOCKS_FIRST_REVEAL} blocks are left and this wallet "
+                        "never sent the preimage, so it does not claim: a claim this late could "
+                        "lose to the swap service's refund after showing it the preimage. Your "
+                        "Lightning payment comes back instead."
+                    ),
+                    metadata=timeout_meta,
                 )
             if blocks_until_timeout <= TIMEOUT_IMMINENT_BLOCKS:
                 return RecoveryHint(
@@ -466,17 +484,11 @@ def _classify_status(
                         "The lockup expires very soon. This close to the timeout the "
                         "wallet does not ask the swap service to co-sign: it claims "
                         "without the service (script path), which you can also start "
-                        "now. In the last 2 blocks it makes no first claim, and your "
-                        "payment comes back. After the timeout the service can take "
-                        "the lockup back."
+                        f"now. With fewer than {MIN_BLOCKS_FIRST_REVEAL} blocks left it "
+                        "makes no first claim, and your payment comes back."
                     ),
-                    actions=(ACTION_UNILATERAL_CLAIM, ACTION_COOPERATIVE_CLAIM),
-                    metadata={
-                        "blocks_until_timeout": blocks_until_timeout,
-                        "timeout_block_height": timeout_height,
-                        "current_block_height": btc_tip_height,
-                        "recovery_count": swap.recovery_count or 0,
-                    },
+                    actions=(ACTION_UNILATERAL_CLAIM,),
+                    metadata=timeout_meta,
                 )
             if blocks_until_timeout <= TIMEOUT_WARNING_BLOCKS:
                 return RecoveryHint(

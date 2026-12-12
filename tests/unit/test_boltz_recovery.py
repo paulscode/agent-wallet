@@ -156,19 +156,20 @@ class TestClaimedPhase:
 
 
 class TestClaimingPhase:
-    def test_timeout_passed_offers_unilateral(self):
+    def test_timeout_passed_offers_no_first_claim(self):
+        """Past the timeout with the preimage never sent, no claim is
+        offered: the payment comes back instead."""
         swap = _make_swap(status=SwapStatus.CLAIMING, timeout_block_height=800_000)
         hint = classify_recovery_state(swap, btc_tip_height=800_001, now=_now())
         assert hint.state == STATE_TIMEOUT_PASSED
-        assert hint.severity == SEVERITY_CRITICAL
-        assert ACTION_UNILATERAL_CLAIM in hint.actions
+        assert hint.actions == ()
+        assert "comes back" in hint.detail
 
     def test_timeout_imminent_critical(self):
         swap = _make_swap(status=SwapStatus.CLAIMING, timeout_block_height=800_005)
         hint = classify_recovery_state(swap, btc_tip_height=800_000, now=_now())
         assert hint.state == STATE_TIMEOUT_IMMINENT
         assert hint.severity == SEVERITY_CRITICAL
-        assert ACTION_COOPERATIVE_CLAIM in hint.actions
         # The claim leaf has no timelock: before the timeout is when the
         # unilateral claim is safe, so it is offered alongside the retry.
         assert ACTION_UNILATERAL_CLAIM in hint.actions

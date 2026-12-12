@@ -26,7 +26,7 @@ from app.services.chain.electrum_protocol import address_to_script_pubkey
 pytestmark = [pytest.mark.asyncio, pytest.mark.real_chain_lookups]
 
 TIMEOUT = 850_000
-LOCKUP_ADDR = "bcrt1plockup"
+LOCKUP_ADDR = "bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0"
 DEST = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
 PAY_HASH = "ab" * 32
 
@@ -50,7 +50,8 @@ def _tx(prev_txid_hex: str, value: int, spk: str = "51") -> str:
 
 
 DEST_SPK = address_to_script_pubkey(DEST, "regtest").hex()
-LOCKUP_HEX = _tx("11" * 32, 99_000)
+LOCKUP_SPK = "0014" + "22" * 20
+LOCKUP_HEX = _tx("11" * 32, 99_000, LOCKUP_SPK)
 LOCKUP_TXID = compute_txid_from_hex(LOCKUP_HEX)
 OUR_CLAIM_HEX = _tx(LOCKUP_TXID, 98_000, DEST_SPK)
 OUR_CLAIM_TXID = compute_txid_from_hex(OUR_CLAIM_HEX)
@@ -104,17 +105,28 @@ class _Chain:
                 (OTHER_TXID, OTHER_HEX),
             )
         }
-        self.history: dict[str, list[str]] = {}
+        # Outpoint -> the transaction spending it (block or mempool).
+        self.spends: dict[tuple[str, int], str] = {}
+        self.confs: dict[str, int] = {}
         self.down = False
+        self.outspend_down = False
 
     def lockup_spent_by(self, txid: str) -> None:
         self.utxos.pop(LOCKUP_ADDR, None)
-        self.history[LOCKUP_ADDR] = [LOCKUP_TXID, txid]
+        self.spends[(LOCKUP_TXID, 0)] = txid
 
-    async def get_address_txids(self, address: str):
+    async def get_outspend(self, txid: str, vout: int, address=None):
+        if self.down or self.outspend_down:
+            return None, "electrum down"
+        spender = self.spends.get((txid, vout))
+        return {"spent": spender is not None, "txid": spender}, None
+
+    async def get_transaction_confirmations(self, txid: str):
         if self.down:
             return None, "electrum down"
-        return list(self.history.get(address, [])), None
+        if txid not in self.txs:
+            return None, "not found"
+        return {"txid": txid, "confirmations": self.confs.get(txid, 0)}, None
 
     def lockup_unspent(self, *, confirmed: bool = True, value: int = 99_000) -> None:
         self.utxos[LOCKUP_ADDR] = [{"txid": LOCKUP_TXID, "vout": 0, "value_sats": value, "confirmed": confirmed}]
@@ -155,8 +167,10 @@ def chain(monkeypatch):
     svc = MagicMock()
     svc.get_address_utxos = fake.get_address_utxos
     svc.get_transaction_hex = fake.get_transaction_hex
-    svc.get_address_txids = fake.get_address_txids
+    svc.get_outspend = fake.get_outspend
+    svc.get_transaction_confirmations = fake.get_transaction_confirmations
     svc.optional_verify_tx = fake.optional_verify_tx
+    svc.optional_confirmations = AsyncMock(return_value=None)
     monkeypatch.setattr("app.services.mempool_fee_service.mempool_fee_service", svc)
     return fake
 
@@ -318,15 +332,18 @@ async def test_settled_with_the_lockup_unspent_claims_it(db_session, chain, monk
     assert swap.status == SwapStatus.CLAIMED and swap.claim_txid == OUR_CLAIM_TXID
 
 
-async def test_settled_with_the_lockup_spent_by_our_claim_completes(db_session, chain, monkeypatch):
-    chain.utxos[DEST] = [{"txid": OUR_CLAIM_TXID, "vout": 0, "value_sats": 98_000, "confirmed": False}]
+@pytest.mark.parametrize(("confs", "status"), [(0, SwapStatus.CLAIMED), (3, SwapStatus.COMPLETED)])
+async def test_settled_with_the_lockup_spent_by_our_claim_records_it(db_session, chain, monkeypatch, confs, status):
+    """Found claim: recorded; complete only once buried (3 confirmations)."""
+    chain.lockup_spent_by(OUR_CLAIM_TXID)
+    chain.confs[OUR_CLAIM_TXID] = confs
     _lnd(monkeypatch, "SUCCEEDED")
     swap = await _persist(db_session, _swap(lockup_txid=LOCKUP_TXID))
     svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
     with patch.object(svc, "_run_node_script", _Node()):
         swap, err = await svc.advance_swap(db_session, swap)
     assert err is None
-    assert swap.status == SwapStatus.COMPLETED and swap.claim_txid == OUR_CLAIM_TXID
+    assert swap.status == status and swap.claim_txid == OUR_CLAIM_TXID
 
 
 async def test_settled_with_the_lockup_spent_by_something_else_fails_with_an_alert(db_session, chain, monkeypatch):
@@ -505,7 +522,8 @@ async def test_settled_finds_our_claim_after_its_output_was_spent_onward(db_sess
     """Our claim broadcast but its txid was lost, and the destination output
     has since been spent: the lockup's history shows our claim."""
     chain.lockup_spent_by(OUR_CLAIM_TXID)
-    chain.history[DEST] = [OUR_CLAIM_TXID, ONWARD_TXID]
+    chain.spends[(OUR_CLAIM_TXID, 0)] = ONWARD_TXID
+    chain.confs[OUR_CLAIM_TXID] = 3
     _lnd(monkeypatch, "SUCCEEDED")
     alert = AsyncMock()
     monkeypatch.setattr("app.services.alert_service.send_alert", alert)
@@ -537,8 +555,11 @@ async def test_provider_silent_and_our_lost_claim_spent_the_lockup_completes(db_
     node = _Node()
     with patch.object(svc, "_run_node_script", node):
         swap, err = await svc.advance_swap(db_session, swap)
-    assert node.modes == []
-    assert swap.status == SwapStatus.COMPLETED and swap.claim_txid == OUR_CLAIM_TXID
+        assert node.modes == []
+        assert swap.status == SwapStatus.CLAIMED and swap.claim_txid == OUR_CLAIM_TXID
+        chain.confs[OUR_CLAIM_TXID] = 3
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.COMPLETED
 
 
 @pytest.mark.parametrize(("left", "revealed", "claims"), [(2, False, False), (3, False, True), (1, True, True)])
@@ -553,3 +574,175 @@ async def test_no_first_reveal_in_the_last_blocks(db_session, chain, monkeypatch
         swap, err = await svc.advance_swap(db_session, swap)
     assert node.modes == (["unilateral"] if claims else [])
     assert (swap.claim_txid == OUR_CLAIM_TXID) is claims
+
+
+# ── CLAIMED swaps, stale lockups, the manual claim ───────────────────
+
+VANISHED_TXID = "ab" * 32
+
+
+def _claimed(**kw: Any) -> BoltzSwap:
+    from datetime import datetime, timedelta, timezone
+
+    swap = _swap(status=SwapStatus.CLAIMED, lockup_txid=LOCKUP_TXID, **kw)
+    swap.claim_broadcast_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    return swap
+
+
+@pytest.mark.parametrize("provider_status", ["swap.expired", "transaction.refunded"])
+async def test_an_unconfirmed_claim_past_the_timeout_stays_claimed(db_session, chain, monkeypatch, provider_status):
+    """Our claim spends the lockup but is unconfirmed past the timeout: the
+    provider's refund could still replace it, so no COMPLETED yet."""
+    chain.lockup_spent_by(OUR_CLAIM_TXID)
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _claimed(claim_txid=OUR_CLAIM_TXID))
+    svc = _service(tip=TIMEOUT + 2, provider_status=provider_status)
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.CLAIMED and swap.claim_txid == OUR_CLAIM_TXID
+    chain.confs[OUR_CLAIM_TXID] = 3
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.COMPLETED
+
+
+async def test_a_recorded_claim_that_is_not_the_actual_spender_does_not_count(db_session, chain, monkeypatch):
+    """Our recorded claim is fetchable and spends the lockup to us, but the
+    provider's refund replaced it: the actual spender decides."""
+    chain.lockup_spent_by(REFUND_TXID)
+    chain.confs[OUR_CLAIM_TXID] = 5  # a stale view of the replaced claim
+    _lnd(monkeypatch, "SUCCEEDED")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _claimed(claim_txid=OUR_CLAIM_TXID))
+    svc = _service(tip=TIMEOUT + 2, provider_status="swap.expired")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.FAILED
+    assert swap.error_message.startswith(PROVIDER_KEPT_PAYMENT_MARK)
+    alert.assert_awaited_once()
+
+
+@pytest.mark.parametrize("provider_status", ["transaction.refunded", "swap.expired", "transaction.confirmed"])
+async def test_a_vanished_claim_is_made_again(db_session, chain, monkeypatch, provider_status):
+    """Our claim left the mempool (not in our backend's view) while the
+    lockup is confirmed and unspent: cleared and claimed again by the
+    script path, whatever the provider reports."""
+    chain.lockup_unspent()
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _claimed(claim_txid=VANISHED_TXID))
+    svc = _service(tip=TIMEOUT - 20, provider_status=provider_status)
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert node.modes == ["unilateral"]
+    assert swap.status == SwapStatus.CLAIMED and swap.claim_txid == OUR_CLAIM_TXID
+    assert any(e.get("event") == "claim_vanished" for e in swap.status_history)
+
+
+async def test_a_just_broadcast_claim_is_given_time_to_show_up(db_session, chain, monkeypatch):
+    from datetime import datetime, timezone
+
+    chain.lockup_unspent()
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = _claimed(claim_txid=VANISHED_TXID)
+    swap.claim_broadcast_at = datetime.now(timezone.utc)
+    swap = await _persist(db_session, swap)
+    svc = _service(tip=TIMEOUT - 20, provider_status="transaction.confirmed")
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert node.modes == [] and swap.claim_txid == VANISHED_TXID
+
+
+@pytest.mark.parametrize(
+    ("left", "payment", "claims"),
+    [(2, "IN_FLIGHT", False), (-1, "IN_FLIGHT", False), (2, "SUCCEEDED", True), (3, "IN_FLIGHT", True)],
+)
+async def test_the_manual_claim_makes_no_first_reveal_in_the_last_blocks(
+    db_session, chain, monkeypatch, left, payment, claims
+):
+    chain.lockup_unspent()
+    _lnd(monkeypatch, payment)
+    swap = await _persist(db_session, _swap())
+    svc = _service(tip=TIMEOUT - left)
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        txid, err = await svc.retry_unilateral_claim(db_session, swap, btc_tip_height=TIMEOUT - left)
+    assert (txid == OUR_CLAIM_TXID) is claims
+    if not claims:
+        assert node.modes == [] and "first claim" in err
+
+
+@pytest.mark.parametrize("left", [2, 0, -5])
+async def test_the_recovery_panel_offers_no_first_claim_in_the_last_blocks(left):
+    from app.services.boltz_recovery import ACTION_UNILATERAL_CLAIM, classify_recovery_state
+
+    hint = classify_recovery_state(_swap(), btc_tip_height=TIMEOUT - left)
+    assert ACTION_UNILATERAL_CLAIM not in hint.actions
+    assert "payment" in hint.detail and "comes back" in hint.detail
+    hint = classify_recovery_state(_swap(), btc_tip_height=TIMEOUT - 4)
+    assert hint.actions == (ACTION_UNILATERAL_CLAIM,)
+
+
+async def test_a_stale_lockup_txid_is_refreshed_and_claimed(db_session, chain, monkeypatch):
+    """The recorded lockup txid is gone (reorg, or a re-broadcast lockup);
+    the lockup at the address under its new txid is claimed."""
+    chain.lockup_unspent()
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _swap(lockup_txid="cd" * 32))
+    svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.lockup_txid == LOCKUP_TXID
+    assert node.modes == ["unilateral"] and swap.claim_txid == OUR_CLAIM_TXID
+
+
+async def test_a_tx_spending_another_output_of_the_lockup_tx_is_not_our_claim(db_session, chain, monkeypatch):
+    """With the outspend lookup down, a destination output whose transaction
+    spends a different output of the lockup transaction does not count."""
+    crafted = _tx(LOCKUP_TXID, 1_000, DEST_SPK)
+    # Input vout sits after version (8 hex), count (2) and prev txid (64).
+    crafted = crafted[:74] + (1).to_bytes(4, "little").hex() + crafted[82:]
+    crafted_txid = compute_txid_from_hex(crafted)
+    chain.txs[crafted_txid] = crafted
+    chain.utxos[DEST] = [{"txid": crafted_txid, "vout": 0, "value_sats": 1_000, "confirmed": True}]
+    chain.outspend_down = True
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _swap(lockup_txid=LOCKUP_TXID))
+    svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.claim_txid is None and swap.status == SwapStatus.CLAIMING and err
+
+
+async def test_settled_with_no_lockup_on_record_is_flagged_for_review(db_session, chain, monkeypatch):
+    _lnd(monkeypatch, "SUCCEEDED")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _swap(status=SwapStatus.INVOICE_PAID))
+    svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
+    svc.get_lockup_transaction = AsyncMock(return_value=(None, "gone"))  # type: ignore[method-assign]
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.FAILED and swap.error_message.startswith("This swap needs review:")
+    alert.assert_awaited_once()
+
+
+async def test_esplora_outspend_and_electrum_history_scan():
+    from app.services.chain.electrum import ElectrumChainBackend
+    from app.services.chain.mempool_http import MempoolHttpBackend
+
+    http = MempoolHttpBackend.__new__(MempoolHttpBackend)
+    http._request = AsyncMock(return_value=({"spent": True, "txid": OUR_CLAIM_TXID}, None))  # type: ignore[method-assign]
+    assert await http.get_outspend(LOCKUP_TXID, 0) == ({"spent": True, "txid": OUR_CLAIM_TXID}, None)
+    http._request.assert_awaited_once_with(f"/api/tx/{LOCKUP_TXID}/outspend/0")
+
+    el = ElectrumChainBackend.__new__(ElectrumChainBackend)
+    el._network = "regtest"
+
+    async def _rpc(method, params=None):
+        if method == "blockchain.scripthash.get_history":
+            return [{"tx_hash": LOCKUP_TXID}, {"tx_hash": OTHER_TXID}, {"tx_hash": OUR_CLAIM_TXID}], None
+        vins = {OTHER_TXID: [{"txid": LOCKUP_TXID, "vout": 1}], OUR_CLAIM_TXID: [{"txid": LOCKUP_TXID, "vout": 0}]}
+        return {"vin": vins[params[0]]}, None
+
+    el._request_or_error = _rpc  # type: ignore[method-assign]
+    assert await el.get_outspend(LOCKUP_TXID, 0, LOCKUP_ADDR) == ({"spent": True, "txid": OUR_CLAIM_TXID}, None)
+    assert await el.get_outspend(LOCKUP_TXID, 2, LOCKUP_ADDR) == ({"spent": False, "txid": None}, None)

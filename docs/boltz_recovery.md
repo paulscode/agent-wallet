@@ -134,8 +134,12 @@ The on-chain timeout block is approaching or has passed.
     the swap is still in an intermediate state at this point, the
     automatic loop is likely struggling.
   - `timeout_passed`: the cooperative paths no longer work. The
-    banner offers **Unilateral refund** (submarine) or
-    **Unilateral claim** (reverse). See §4.
+    banner offers **Unilateral refund** (submarine). For a reverse swap
+    whose preimage was never sent it offers no claim, in the last 2
+    blocks either: a first claim that late could lose to the provider's
+    refund after showing it the preimage, so the payment comes back
+    instead (the manual claim is refused unless LND shows the payment
+    succeeded). See §4.
 - **Funds:** Safe — the refund and claim scripts target your own
   wallet address.
 

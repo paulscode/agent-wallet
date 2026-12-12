@@ -2403,6 +2403,9 @@ class TestRetryUnilateralClaim:
                 new_callable=AsyncMock,
                 return_value=("uni_txid", None),
             ),
+            # Past the timeout a first claim runs only once our payment
+            # succeeded (the preimage is out then).
+            patch.object(svc, "_our_payment_status", new_callable=AsyncMock, return_value=("SUCCEEDED", None)),
         ):
             txid, err = await svc.retry_unilateral_claim(
                 db_session,
@@ -2461,16 +2464,20 @@ class TestRetryUnilateralClaim:
         mock_claim.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_claims_without_tip_or_timeout(self, db_session):
-        """The tip and the timeout only feed the post-timeout warning, so
-        neither being unknown blocks the claim."""
+    async def test_claims_without_tip_or_timeout_only_once_paid(self, db_session):
+        """With no tip or timeout to tell the blocks left, a first claim
+        runs only once our payment succeeded."""
         svc = BoltzSwapService()
         swap = self._make_swap(timeout_block_height=None)
         db_session.add(swap)
         await db_session.commit()
         lockup, claim = self._claim_patches(svc)
         with lockup, claim:
-            txid, err = await svc.retry_unilateral_claim(db_session, swap, btc_tip_height=None)
+            with patch.object(svc, "_our_payment_status", new_callable=AsyncMock, return_value=("IN_FLIGHT", None)):
+                txid, err = await svc.retry_unilateral_claim(db_session, swap, btc_tip_height=None)
+            assert txid is None and "first claim" in err
+            with patch.object(svc, "_our_payment_status", new_callable=AsyncMock, return_value=("SUCCEEDED", None)):
+                txid, err = await svc.retry_unilateral_claim(db_session, swap, btc_tip_height=None)
         assert err is None
         assert txid == "uni_txid"
 

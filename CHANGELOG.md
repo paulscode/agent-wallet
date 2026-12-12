@@ -276,24 +276,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     144) left before the swap's timeout. Closer than that the wallet
     claims by the script path (preimage and its own key, no service).
     With fewer than 3 blocks left (or past the timeout) and the preimage
-    never sent, it does not claim, and the payment comes back.
+    never sent, it does not claim, and the payment comes back; the manual
+    "Unilateral claim" is refused there too (unless LND shows the payment
+    succeeded) and the recovery panel no longer offers it.
   - The wallet records the cooperative claim request before sending it.
     If that does not give it its claim, the script-path claim runs at
     once and on every later check while the lockup is unspent, whatever
     the service reports and also when it stops answering, and the manual
     "Retry cooperative claim" does the same.
   - "Settled" from the service completes a swap only when the wallet's
-    own claim spent the lockup. A claim whose txid was not saved is
-    found from the lockup address's history on the wallet's chain
-    backend, also after its output was spent onward, and completes the
-    swap (also while the service does not answer). An unspent lockup is
-    claimed, by the usual rules unless the preimage is already out. A
-    lockup spent by a transaction that does not pay your destination,
-    with your payment succeeded, fails the swap with "The swap service
-    took your Lightning payment ..." and a new
-    `swap_provider_kept_payment` alert (in the default
-    `ALERT_WEBHOOK_EVENTS`; add it to yours). When the spender cannot be
-    found, the wallet waits and checks again.
+    own claim spent the lockup. The wallet asks its chain backend which
+    transaction spent the lockup output (the outspend of that txid and
+    output), so a claim whose txid was not saved is found, also after
+    its output was spent onward and while the service does not answer,
+    and a recorded claim that was replaced does not count. A claim found
+    this way completes the swap once it has 3 confirmations. An unspent
+    lockup is claimed, by the usual rules unless the preimage is already
+    out; a lockup re-broadcast under a new txid (or after a reorg) is
+    found at the lockup address and claimed. A lockup spent by a
+    transaction that does not pay your destination, with your payment
+    succeeded, fails the swap with "The swap service took your Lightning
+    payment ..." and a new `swap_provider_kept_payment` alert (in the
+    default `ALERT_WEBHOOK_EVENTS`; add it to yours). When the spender
+    cannot be found, the wallet waits and checks again; with no record
+    of the lockup at all and the payment succeeded, the swap fails with
+    "This swap needs review: ..." and the same alert.
+  - A claim of the wallet's (swap at "claimed") is checked against the
+    chain whatever the service reports: the swap completes once the claim
+    has 3 confirmations, and a claim that left the mempool while the
+    lockup is confirmed and unspent is made again by the script path.
   - "Refunded" from the service, and "failed" or "expired" for a swap
     whose lockup the wallet saw, are checked against your LND (the
     payment by its hash): failed means your payment came back, and the

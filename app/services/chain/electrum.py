@@ -1035,9 +1035,17 @@ class ElectrumChainBackend:
             "spent_txo_count": None,
         }, None
 
-    async def get_address_txids(self, address: str) -> tuple[Optional[list[str]], Optional[str]]:
-        """Txids of the transactions touching ``address`` (its history), or
-        ``(None, error)``."""
+    async def get_outspend(
+        self, txid: str, vout: int, address: Optional[str] = None
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        """Whether output ``txid:vout`` (paying ``address``) is spent:
+        ``{"spent": bool, "txid": spender or None}``, or ``(None, error)``.
+
+        Electrum has no outspend call before protocol 1.6, so this reads the
+        address's whole history (Electrum does not truncate it) and looks
+        for the transaction with that outpoint among its inputs."""
+        if not address:
+            return None, "electrum: outspend needs the output's address"
         try:
             sh = address_to_scripthash(address, self._network)
         except ValueError as e:
@@ -1045,7 +1053,17 @@ class ElectrumChainBackend:
         history, err = await self._request_or_error("blockchain.scripthash.get_history", [sh])
         if err is not None or not isinstance(history, list):
             return None, err or "electrum: malformed get_history response"
-        return [str(h["tx_hash"]) for h in history if isinstance(h, dict) and h.get("tx_hash")], None
+        want = (txid.lower(), int(vout))
+        for h in history:
+            if not isinstance(h, dict) or not h.get("tx_hash") or str(h["tx_hash"]).lower() == want[0]:
+                continue
+            tx, terr = await self._request_or_error("blockchain.transaction.get", [h["tx_hash"], True])
+            if terr is not None or not isinstance(tx, dict):
+                return None, terr or "electrum: malformed transaction response"
+            for vin in tx.get("vin") or []:
+                if isinstance(vin, dict) and (str(vin.get("txid") or "").lower(), vin.get("vout")) == want:
+                    return {"spent": True, "txid": str(h["tx_hash"])}, None
+        return {"spent": False, "txid": None}, None
 
     async def get_address_utxos(self, address: str) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
         try:
