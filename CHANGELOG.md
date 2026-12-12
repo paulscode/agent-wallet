@@ -54,7 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drops out by itself. `scripts/recover_submarine_swap.py list` and
   `refund <swap-id>` do the same from the command line. A refund runs
   once: another is refused while the first is waiting to confirm or has
-  confirmed. The refund without the provider is refused when your LND
+  confirmed, and the refund is recorded before it is broadcast, so a retry
+  after a crash sends the same refund again rather than a different one.
+  A lockup the chain backend once reported empty is checked again after
+  six hours. The refund without the provider is refused when your LND
   shows the swap's invoice paid, since the lockup is then the provider's.
 
 ### Changed
@@ -85,14 +88,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `start.sh` removes them from an existing `.env` and says so. A
   `BOLTZ_API_URL` that pointed somewhere other than Boltz's mainnet API
   (testnet, regtest, your own backend) is kept as `LEGACY_BOLTZ_API_URL`,
-  so the database upgrade records that address on the swaps made with it.
-- **Swap fees stay within what you were shown.** The fee shown is the
-  first answering provider's. The wallet moves on to another provider only
-  if that provider's percentage fee and miner fees are no higher, and it
-  never uses a provider whose fee is above `SWAP_MAX_FEE_PERCENT` (default
-  1.5%). When no provider qualifies, the swap is refused with that reason.
-  An amount that falls between two providers' ranges is refused with each
-  provider's range.
+  and so are your own `BOLTZ_ONION_URL`, `BOLTZ_REVERSE_ONION_URL` and
+  `BOLTZ_SUBMARINE_ONION_URL` (as `LEGACY_BOLTZ_*`), so the database
+  upgrade records those addresses on the swaps made with them. Reconfigure
+  in `start.sh` keeps `SWAP_PROVIDERS_OVERRIDE`, the fee ceilings and these
+  `LEGACY_BOLTZ_*` lines.
+- **Swap fees: ceilings, and never more than you were shown.** A provider
+  whose percentage fee is above `SWAP_MAX_FEE_PERCENT` (default 1.5%) or
+  whose miner fees are above the new `SWAP_MAX_MINER_FEE_SATS` (default
+  25,000 sats) is never used, and a swap whose total fee is above
+  `SWAP_MAX_FEE_PERCENT` of the amount plus `SWAP_MAX_MINER_FEE_SATS` is
+  refused before it is paid. That covers swaps nobody sees a fee for, such
+  as the channel bootstrap's. Every number a provider sends must be a
+  finite, non-negative number. The provider for an amount is the first
+  enabled one whose live limits fit it and whose fees pass the ceilings.
+  The swap dialogs (Cold Storage, Add receive capacity, Open inbound) ask
+  for a quote for the amount typed, show that provider and its total fee,
+  and send that total with the swap: the wallet then fails over only to a
+  provider charging no more, and refuses a created swap that would cost
+  more, before paying. The REST API has the same quote
+  (`GET /v1/cold-storage/fees?amount_sats=N`) and bound
+  (`max_total_fee_sats`). When no provider qualifies, the swap is refused
+  with the reason (the limits, or the fee shown). `SWAP_MAX_FEE_PERCENT`
+  must be above 0 and at most 10, and `SWAP_MAX_MINER_FEE_SATS` 0 to
+  200,000, or the wallet does not start. An amount that falls between two
+  providers' ranges is refused with each provider's range.
+- **Anonymize can no longer stop the wallet.** When an Anonymize startup
+  check fails (for example the provider list does not pass its signature
+  check, or `SWAP_PROVIDERS_OVERRIDE` is malformed), the wallet used to
+  refuse to start altogether, taking swap recovery, the swap lockup banner
+  and refunds with it. Now Anonymize alone stays off: the log says why at
+  critical level, its dashboard endpoints answer 503 with the reason, and
+  the Anonymize tab shows it. Everything else keeps running.
+- **Unpaid old Boltz swaps are cancelled, not paid.** A wallet swap that
+  was created but not yet paid at a provider that no longer takes new
+  swaps (a Boltz swap left waiting when you update) is marked cancelled
+  with a message saying nothing was paid. Swaps already paid are still
+  driven and claimed as before.
 - **Testnet, signet and regtest use only `SWAP_PROVIDERS_OVERRIDE`.** The
   signed provider list names mainnet services, so on any other network it
   offers none for new swaps. An override entry may give just a clearnet
@@ -116,8 +148,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   defaults; bins you set yourself are kept, with a note.
 - **Anonymize sessions from 0.4.x pick a new operator when theirs is
   gone.** A session bound to Boltz or Eldamar that has no swap yet for that
-  leg moves to an enabled operator (never the one its other leg uses), and
-  the log says so. A leg whose swap exists stays where it is. An
+  leg moves to an enabled operator (never the one its other leg uses),
+  picked at random among those whose live limits are known and fit its
+  amount, and the log says so. When none fits, the session waits in
+  reconciliation ("No swap service fits this amount") and is retried
+  instead of trying forever. A session step that fails the same way again
+  and again also goes to reconciliation; steps that watch, claim or
+  refund a funded swap keep retrying. A leg whose swap exists stays where it is. An
   `ANONYMIZE_*_OPERATOR*` setting that names an operator no longer enabled
   is ignored with a warning instead of stopping the wallet, and a reverse
   operator picked at random is never the one pinned to the submarine leg.
