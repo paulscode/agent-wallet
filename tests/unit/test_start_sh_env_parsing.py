@@ -372,3 +372,47 @@ def test_start_sh_upgrade_drops_old_liquid_tor_listener(before: str, after: str,
     seed = "ANONYMIZE_LIQUID_SEED_FERNET=" + "A" * 43 + "="
     out = _run_upgrade_env(f"X=1\nANONYMIZE_TOR_SOCKS_PORTS={before}\n{seed}\n", tmp_path)
     assert out == f"X=1\nANONYMIZE_TOR_SOCKS_PORTS={after}\n{seed}\n"
+
+
+# ── dotenv_quote: values written back by Reconfigure ────────────────
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="bash not available")
+@pytest.mark.parametrize(
+    "value",
+    [
+        '[{"operator_id":"mine","clearnet_fallback":"http://10.0.0.2:9001/v2"}]',
+        # A ' forces double quotes; " #" must not start a comment, and \ and
+        # " must come back as they were.
+        '[{"operator_id":"mine","display_name":"Paul\'s # node \\"x\\" \\\\ y",'
+        '"clearnet_fallback":"http://10.0.0.2:9001/v2"}]',
+        "it's",
+    ],
+)
+def test_dotenv_quote_round_trips_through_python_dotenv_and_start_sh(value: str, tmp_path: Path) -> None:
+    from dotenv import dotenv_values
+
+    harness = f"""\
+{_extract_bash_function("dotenv_quote")}
+dotenv_quote "$1"
+"""
+    quoted = subprocess.run(
+        ["bash", "-c", harness, "_", value], capture_output=True, text=True, check=True, timeout=15
+    ).stdout.rstrip("\n")
+    assert quoted[0] == ("'" if "'" not in value else '"')
+    env_text = f"SWAP_PROVIDERS_OVERRIDE={quoted}\nNEXT=1\n"
+    env_path = tmp_path / ".env"
+    env_path.write_text(env_text, encoding="utf-8")
+    assert dotenv_values(env_path) == {"SWAP_PROVIDERS_OVERRIDE": value, "NEXT": "1"}
+
+    # start.sh reads it back the same way (the next Reconfigure).
+    reread = f"""\
+ENV_FILE="{env_path}"
+{_extract_bash_function("load_env")}
+{_extract_bash_function("get_env")}
+{_extract_bash_function("get_env_unescaped")}
+load_env
+get_env_unescaped SWAP_PROVIDERS_OVERRIDE
+"""
+    out = subprocess.run(["bash", "-c", reread], capture_output=True, text=True, check=True, timeout=15).stdout
+    assert out.rstrip("\n") == value

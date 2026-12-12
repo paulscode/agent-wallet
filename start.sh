@@ -203,6 +203,22 @@ get_env_unescaped() {
     printf '%s\n' "$val"
 }
 
+# ── Quote a value for .env ───────────────────────────────────────────
+# Single quotes (nothing inside is unescaped or expanded) unless the value
+# has a ' itself. Then double quotes with \ and " escaped, which
+# python-dotenv reads back as they were; unquoted, a " #" in the value
+# would start a comment and cut it short.
+dotenv_quote() {
+    local val="$1"
+    if [[ "$val" != *"'"* ]]; then
+        printf "'%s'\n" "$val"
+        return
+    fi
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    printf '"%s"\n' "$val"
+}
+
 # ══════════════════════════════════════════════════════════════════════
 # Setup: venv + dependencies
 # ══════════════════════════════════════════════════════════════════════
@@ -1116,12 +1132,10 @@ ${_legacy_key}=${_legacy_val}"
     _swap_max_fee="$(get_env SWAP_MAX_FEE_PERCENT "")"
     _swap_max_miner="$(get_env SWAP_MAX_MINER_FEE_SATS "")"
     if [[ -n "$_swap_override" ]]; then
-        if [[ "$_swap_override" == *"'"* ]]; then
-            warn "SWAP_PROVIDERS_OVERRIDE contains a single quote; written unquoted, check .env"
-            swap_settings_block="SWAP_PROVIDERS_OVERRIDE=${_swap_override}"
-        else
-            swap_settings_block="SWAP_PROVIDERS_OVERRIDE='${_swap_override}'"
+        if [[ "$_swap_override" == *"'"* && "$_swap_override" == *'${'* ]]; then
+            warn "SWAP_PROVIDERS_OVERRIDE contains ' and \${; it is written double-quoted, where \${ is expanded: check .env"
         fi
+        swap_settings_block="SWAP_PROVIDERS_OVERRIDE=$(dotenv_quote "$_swap_override")"
     fi
     if [[ -n "$_swap_max_fee" ]]; then
         swap_settings_block="${swap_settings_block:+${swap_settings_block}
