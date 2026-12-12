@@ -114,8 +114,9 @@ os.environ["BOLT12_SETTLEMENT_SUBSCRIBER_ENABLED"] = "false"
 os.environ["BOLT12_HTLC_EVENT_SUBSCRIBER_ENABLED"] = "false"
 # Swap providers: the suite runs on the committed registry's content as an
 # override, so it does not depend on ``operators.json`` verifying against
-# its signature (it does not, between a registry change and the release
-# signing). Tests of the signed path clear this.
+# its signature. The shipped file is signed and verifies, but between a
+# registry change and its re-signing it would not. Tests of the signed path
+# clear this.
 os.environ["SWAP_PROVIDERS_OVERRIDE"] = (
     __import__("pathlib").Path(__file__).resolve().parents[1] / "app/services/anonymize/operators.json"
 ).read_text(encoding="utf-8")

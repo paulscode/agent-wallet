@@ -131,12 +131,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unpaid old Boltz swaps are cancelled, not paid.** A wallet swap that
   was created but not yet paid at a provider that no longer takes new
   swaps (a Boltz swap left waiting when you update) is marked cancelled
-  with a message saying nothing was paid. Only when LND reports the
-  payment failed or never made (looked up by its hash, however old), and
-  only when the verified provider list or `SWAP_PROVIDERS_OVERRIDE` leaves
-  the provider out: while the provider list does not verify, such a swap
-  is left waiting, neither paid nor cancelled. Swaps already paid are
-  still driven and claimed as before.
+  with a message saying nothing was paid. A swap still in the created
+  step is cancelled without asking LND: the wallet records that it is
+  paying before it sends anything, so a created swap has never been
+  paid. A swap recorded as paying is cancelled only when LND reports the
+  payment failed or never made (looked up by its hash, however old). In
+  both cases only when the verified provider list or
+  `SWAP_PROVIDERS_OVERRIDE` leaves the provider out: while the provider
+  list does not verify, such a swap is left waiting, neither paid nor
+  cancelled. Swaps already paid are still driven and claimed as before.
 - **Testnet, signet and regtest use only `SWAP_PROVIDERS_OVERRIDE`.** The
   signed provider list names mainnet services, so on any other network it
   offers none for new swaps. An override entry may give just a clearnet
