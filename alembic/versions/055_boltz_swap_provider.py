@@ -31,7 +31,18 @@ Backfill:
   regtest, a self-hosted backend) made its wallet swaps there, so those
   rows get that URL instead: ``LEGACY_BOLTZ_API_URL`` from the environment
   (``start.sh`` moves a non-default ``BOLTZ_API_URL`` there on upgrade), or
-  ``BOLTZ_API_URL`` if it is still set.
+  ``BOLTZ_API_URL`` if it is still set, or ``LEGACY_BOLTZ_ONION_URL`` (a
+  non-default ``BOLTZ_ONION_URL``).
+* Anonymize rows whose session recorded no operator for that leg were made
+  at the leg's pinned onion: ``LEGACY_BOLTZ_REVERSE_ONION_URL`` /
+  ``LEGACY_BOLTZ_SUBMARINE_ONION_URL`` (``start.sh`` moves non-default
+  ``BOLTZ_REVERSE_ONION_URL`` / ``BOLTZ_SUBMARINE_ONION_URL`` there), else
+  ``LEGACY_BOLTZ_ONION_URL``; they get that URL (with ``boltz-canonical``
+  as the provider id). Without these, Boltz's onion, as before.
+
+No enum column is compared with a literal (``managed_by`` is a plain
+string), so the migration also runs on an empty database in one
+transaction (see 052).
 
 Then ``provider_id`` becomes NOT NULL. The downgrade drops both columns.
 """
@@ -60,14 +71,26 @@ ONION_URLS: dict[str, str] = {
 BOLTZ_CLEARNET_URL = "https://api.boltz.exchange/v2"
 
 
-def wallet_rows_url() -> str:
-    """The URL the wallet's own swaps were made with: the install's old
-    ``BOLTZ_API_URL`` when it set one, else Boltz's mainnet API."""
-    for name in ("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL"):
+def _env_url(*names: str) -> str | None:
+    """The first of ``names`` set in the environment, cleaned up."""
+    for name in names:
         value = (os.environ.get(name) or "").strip().strip("'\"").strip().rstrip("/")
         if value:
             return value
-    return BOLTZ_CLEARNET_URL
+    return None
+
+
+def wallet_rows_url() -> str:
+    """The URL the wallet's own swaps were made with: the install's old
+    ``BOLTZ_API_URL`` (or onion) when it set one, else Boltz's mainnet
+    API."""
+    return _env_url("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL", "LEGACY_BOLTZ_ONION_URL") or BOLTZ_CLEARNET_URL
+
+
+def anonymize_leg_url(leg: str) -> str | None:
+    """The onion a 0.4.x install pinned for Anonymize's ``leg``
+    (``reverse`` or ``submarine``), or ``None`` (Boltz's onion)."""
+    return _env_url(f"LEGACY_BOLTZ_{leg.upper()}_ONION_URL", "LEGACY_BOLTZ_ONION_URL")
 
 
 def upgrade() -> None:
@@ -98,15 +121,38 @@ def upgrade() -> None:
                 WHERE s.pipeline_json->>'submarine_swap_id' = b.boltz_swap_id
                    OR s.submarine_swap_id = b.id
                 LIMIT 1
-            ),
-            'boltz-canonical'
+            )
         )
         WHERE b.managed_by = 'anonymize'
         """
     )
+
+    # Anonymize rows with no operator recorded for their leg: the onion the
+    # install pinned for that leg, when it pinned one.
+    conn = op.get_bind()
+    for leg in ("reverse", "submarine"):
+        url = anonymize_leg_url(leg)
+        if not url:
+            continue
+        conn.execute(
+            sa.text(
+                f"""
+                UPDATE boltz_swaps AS b SET provider_base_url = :url
+                WHERE b.managed_by = 'anonymize'
+                  AND b.provider_id IS NULL
+                  AND b.provider_base_url IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM anonymize_session AS s
+                      WHERE s.pipeline_json->>'{leg}_swap_id' = b.boltz_swap_id
+                         OR s.{leg}_swap_id = b.id
+                  )
+                """
+            ),
+            {"url": url},
+        )
+
     op.execute("UPDATE boltz_swaps SET provider_id = 'boltz-canonical' WHERE provider_id IS NULL")
 
-    conn = op.get_bind()
     for provider_id, url in ONION_URLS.items():
         conn.execute(
             sa.text(

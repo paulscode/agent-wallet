@@ -486,8 +486,12 @@ PYEOF
 #
 # A BOLTZ_API_URL other than the mainnet default (a testnet, regtest or
 # self-hosted backend) is moved to LEGACY_BOLTZ_API_URL rather than
-# dropped: migration 055 reads it to record that URL on the swaps made
-# with it. Nothing else reads LEGACY_BOLTZ_API_URL.
+# dropped, and so are a BOLTZ_ONION_URL other than Boltz's onion
+# (LEGACY_BOLTZ_ONION_URL) and the per-leg Anonymize onions
+# BOLTZ_SUBMARINE_ONION_URL / BOLTZ_REVERSE_ONION_URL
+# (LEGACY_BOLTZ_SUBMARINE_ONION_URL / LEGACY_BOLTZ_REVERSE_ONION_URL):
+# migration 055 reads them to record those URLs on the swaps made with
+# them. Nothing else reads the LEGACY_* keys.
 # ══════════════════════════════════════════════════════════════════════
 _upgrade_env_drop_boltz_urls() {
     [[ -f "$ENV_FILE" ]] || return 0
@@ -505,15 +509,31 @@ DROP = (
     "BOLTZ_REVERSE_API_URL",
     "BOLTZ_REVERSE_ONION_URL",
 )
-DEFAULT_API_URLS = (
-    "https://api.boltz.exchange",
-    "https://api.boltz.exchange/v2",
-    "https://api.boltz.exchange/api/v2",
+# Settings whose non-default value is kept under a LEGACY_ key for
+# migration 055: (key, legacy key, values that are the old defaults).
+KEEP_LIST = (
+    (
+        "BOLTZ_API_URL",
+        "LEGACY_BOLTZ_API_URL",
+        ("https://api.boltz.exchange", "https://api.boltz.exchange/v2", "https://api.boltz.exchange/api/v2"),
+    ),
+    (
+        "BOLTZ_ONION_URL",
+        "LEGACY_BOLTZ_ONION_URL",
+        (
+            "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2",
+            "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/v2",
+            "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion",
+        ),
+    ),
+    ("BOLTZ_SUBMARINE_ONION_URL", "LEGACY_BOLTZ_SUBMARINE_ONION_URL", ()),
+    ("BOLTZ_REVERSE_ONION_URL", "LEGACY_BOLTZ_REVERSE_ONION_URL", ()),
 )
+KEEP = {key: (legacy, defaults) for key, legacy, defaults in KEEP_LIST}
 path = sys.argv[1]
 with open(path, encoding="utf-8") as fh:
     lines = fh.read().splitlines(keepends=True)
-has_legacy = any(line.split("=", 1)[0].strip() == "LEGACY_BOLTZ_API_URL" for line in lines if "=" in line)
+present = {line.split("=", 1)[0].strip() for line in lines if "=" in line}
 out = []
 removed = []
 for line in lines:
@@ -521,11 +541,13 @@ for line in lines:
     if "=" in line and key in DROP:
         value = line.split("=", 1)[1].strip()
         bare = value.strip("'\"").strip().rstrip("/")
-        if key == "BOLTZ_API_URL" and bare and bare not in DEFAULT_API_URLS and not has_legacy:
+        keep = KEEP.get(key)
+        if keep is not None and bare and bare not in keep[1] and keep[0] not in present:
+            legacy_key = keep[0]
             ending = "\n" if line.endswith("\n") else ""
-            out.append(f"LEGACY_BOLTZ_API_URL={bare}{ending}")
-            has_legacy = True
-            removed.append(f"{key}={value} (kept as LEGACY_BOLTZ_API_URL for existing swaps)")
+            out.append(f"{legacy_key}={bare}{ending}")
+            present.add(legacy_key)
+            removed.append(f"{key}={value} (kept as {legacy_key} for existing swaps)")
             continue
         if value:
             removed.append(f"{key}={value}")
@@ -1052,9 +1074,37 @@ ANONYMIZE_LIQUID_SEED_FERNET=${anonymize_liquid_seed_fernet}
     # migration 055.
     legacy_boltz_api_url="$(get_env LEGACY_BOLTZ_API_URL "")"
     legacy_boltz_block=""
-    if [[ -n "$legacy_boltz_api_url" ]]; then
-        legacy_boltz_block="# The Boltz URL this install used before 0.5.0 (read once by migration 055).
-LEGACY_BOLTZ_API_URL=${legacy_boltz_api_url}"
+    local _legacy_key _legacy_val
+    for _legacy_key in LEGACY_BOLTZ_API_URL LEGACY_BOLTZ_ONION_URL LEGACY_BOLTZ_SUBMARINE_ONION_URL LEGACY_BOLTZ_REVERSE_ONION_URL; do
+        _legacy_val="$(get_env "$_legacy_key" "")"
+        [[ -n "$_legacy_val" ]] || continue
+        if [[ -z "$legacy_boltz_block" ]]; then
+            legacy_boltz_block="# Boltz URLs this install used before 0.5.0 (read once by migration 055)."
+        fi
+        legacy_boltz_block="${legacy_boltz_block}
+${_legacy_key}=${_legacy_val}"
+    done
+    # Swap provider settings an operator set by hand: kept as they are.
+    swap_settings_block=""
+    local _swap_override _swap_max_fee _swap_max_miner
+    _swap_override="$(get_env SWAP_PROVIDERS_OVERRIDE "")"
+    _swap_max_fee="$(get_env SWAP_MAX_FEE_PERCENT "")"
+    _swap_max_miner="$(get_env SWAP_MAX_MINER_FEE_SATS "")"
+    if [[ -n "$_swap_override" ]]; then
+        if [[ "$_swap_override" == *"'"* ]]; then
+            warn "SWAP_PROVIDERS_OVERRIDE contains a single quote; written unquoted, check .env"
+            swap_settings_block="SWAP_PROVIDERS_OVERRIDE=${_swap_override}"
+        else
+            swap_settings_block="SWAP_PROVIDERS_OVERRIDE='${_swap_override}'"
+        fi
+    fi
+    if [[ -n "$_swap_max_fee" ]]; then
+        swap_settings_block="${swap_settings_block:+${swap_settings_block}
+}SWAP_MAX_FEE_PERCENT=${_swap_max_fee}"
+    fi
+    if [[ -n "$_swap_max_miner" ]]; then
+        swap_settings_block="${swap_settings_block:+${swap_settings_block}
+}SWAP_MAX_MINER_FEE_SATS=${_swap_max_miner}"
     fi
     cors_origins="$(get_env CORS_ORIGINS "")"
     enable_sign_address_api="$(get_env ENABLE_SIGN_ADDRESS_API "true")"
@@ -1466,6 +1516,7 @@ RATE_LIMIT_FAIL_POLICY=${rate_limit_fail_policy}
 # replaces it; see docs/swaps.md.
 BOLTZ_USE_TOR=${boltz_use_tor}
 BOLTZ_FALLBACK_CLEARNET=${boltz_fallback_clearnet}
+${swap_settings_block}
 ${legacy_boltz_block}
 
 # ── Network ──

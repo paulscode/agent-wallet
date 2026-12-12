@@ -127,9 +127,17 @@ def test_start_sh_upgrade_removes_old_boltz_urls(tmp_path) -> None:
         + "\n_upgrade_env_drop_boltz_urls\n"
     )
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
-    assert env.read_text() == "SECRET_KEY=x\nBOLTZ_USE_TOR=true\nANONYMIZE_REVERSE_OPERATOR=\n"
+    # Non-default onions are kept for migration 055 (F6); the default
+    # API URL and empty values are just dropped.
+    assert env.read_text() == (
+        "SECRET_KEY=x\n"
+        "LEGACY_BOLTZ_ONION_URL=http://boltzzz.onion/api/v2\n"
+        "BOLTZ_USE_TOR=true\n"
+        "LEGACY_BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2\n"
+        "ANONYMIZE_REVERSE_OPERATOR=\n"
+    )
     assert "SWAP_PROVIDERS_OVERRIDE" in out
-    assert "BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2" in out
+    assert "BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2 (kept as LEGACY_BOLTZ_REVERSE_ONION_URL" in out
     # Run again: nothing left to do, no note.
     out2 = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
     assert out2 == ""
@@ -164,7 +172,9 @@ def test_start_sh_upgrade_keeps_non_default_boltz_url_for_migration_055(tmp_path
         "SECRET_KEY=x\nBOLTZ_API_URL=http://boltz-regtest:9001/v2/\nBOLTZ_ONION_URL=http://b.onion/v2\nY=2\n",
         tmp_path,
     )
-    assert after == "SECRET_KEY=x\nLEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2\nY=2\n"
+    assert after == (
+        "SECRET_KEY=x\nLEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2\nLEGACY_BOLTZ_ONION_URL=http://b.onion/v2\nY=2\n"
+    )
     assert "LEGACY_BOLTZ_API_URL" in out
     for default in (
         "https://api.boltz.exchange/v2",
@@ -202,6 +212,21 @@ def test_migration_055_uses_legacy_boltz_url(monkeypatch) -> None:
     from app.core.config import Settings
 
     assert "legacy_boltz_api_url" not in Settings.model_fields
+
+    # F6: the per-leg Anonymize onions a 0.4.x install pinned, for
+    # Anonymize rows whose session recorded no operator.
+    for name in ("LEGACY_BOLTZ_REVERSE_ONION_URL", "LEGACY_BOLTZ_SUBMARINE_ONION_URL", "LEGACY_BOLTZ_ONION_URL"):
+        monkeypatch.delenv(name, raising=False)
+    assert mod.anonymize_leg_url("reverse") is None
+    monkeypatch.setenv("LEGACY_BOLTZ_ONION_URL", "http://custom.onion/api/v2/")
+    assert mod.anonymize_leg_url("submarine") == "http://custom.onion/api/v2"
+    monkeypatch.setenv("LEGACY_BOLTZ_REVERSE_ONION_URL", "'http://rev.onion/v2'")
+    assert mod.anonymize_leg_url("reverse") == "http://rev.onion/v2"
+    assert mod.anonymize_leg_url("submarine") == "http://custom.onion/api/v2"
+    # No enum column is compared with a literal (052's fresh-install bug).
+    import re
+
+    assert not re.search(r"\b(status|direction)\s*(=|IN)\s*'", src)
 
 
 def test_start_sh_upgrade_rewrites_old_default_bins(tmp_path) -> None:
@@ -507,3 +532,84 @@ def test_start_sh_pins_v1_maintainer_fingerprint() -> None:
     the v1 maintainer fingerprint."""
     text = _START_SH.read_text(encoding="utf-8")
     assert _V1_MAINTAINER_FP in text
+
+
+def test_start_sh_upgrade_keeps_custom_anonymize_onions(tmp_path) -> None:
+    """F6: per-leg Anonymize onions a 0.4.x Docker install set move to
+    LEGACY_* keys for migration 055; Boltz's own onion (the old default)
+    and empty values are dropped; an existing LEGACY_ key is not
+    overwritten."""
+    boltz_onion = "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2"
+    after, out = _run_start_sh_step(
+        "_upgrade_env_drop_boltz_urls",
+        f"BOLTZ_ONION_URL={boltz_onion}\n"
+        "BOLTZ_SUBMARINE_ONION_URL='http://sub.onion/v2/'\n"
+        "BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2\n"
+        "BOLTZ_SUBMARINE_API_URL=https://sub.example/v2\n"
+        "Y=2\n",
+        tmp_path,
+    )
+    assert after == (
+        "LEGACY_BOLTZ_SUBMARINE_ONION_URL=http://sub.onion/v2\nLEGACY_BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2\nY=2\n"
+    )
+    assert "kept as LEGACY_BOLTZ_SUBMARINE_ONION_URL" in out
+    after, _ = _run_start_sh_step(
+        "_upgrade_env_drop_boltz_urls",
+        "LEGACY_BOLTZ_REVERSE_ONION_URL=http://first.onion/v2\nBOLTZ_REVERSE_ONION_URL=http://second.onion/v2\n",
+        tmp_path,
+    )
+    assert after == "LEGACY_BOLTZ_REVERSE_ONION_URL=http://first.onion/v2\n"
+
+
+def _reconfigure_blocks(env: dict[str, str]) -> str:
+    """Run the part of ``run_config`` that builds the swap and legacy
+    blocks of the rewritten .env, with ``ENV_*`` as load_env sets them,
+    and return the lines it would write."""
+    import subprocess
+
+    text = _START_SH.read_text(encoding="utf-8")
+    start = text.index('    legacy_boltz_api_url="$(get_env LEGACY_BOLTZ_API_URL "")"')
+    end = text.index("    cors_origins=", start)
+    get_env_start = text.index("get_env() {")
+    get_env_end = text.index("\n}\n", get_env_start) + 3
+    script = (
+        'warn() { echo "WARN $*" >&2; }\n'
+        + text[get_env_start:get_env_end]
+        + "f() {\n"
+        + text[start:end]
+        + '\nprintf "%s\\n%s\\n" "${swap_settings_block}" "${legacy_boltz_block}"\n}\nf\n'
+    )
+    proc_env = {"PATH": "/usr/bin:/bin", **{f"ENV_{k}": v for k, v in env.items()}}
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True, env=proc_env).stdout
+
+
+def test_start_sh_reconfigure_keeps_swap_settings(tmp_path) -> None:
+    """F5: Reconfigure rewrites .env from its template; the swap provider
+    override, both fee ceilings and every LEGACY_* URL are carried over,
+    and the override still parses as JSON from the written file."""
+    import json
+
+    from dotenv import dotenv_values
+
+    override = '[{"operator_id":"local","display_name":"Local Boltz","clearnet_fallback":"http://boltz:9001/v2"}]'
+    out = _reconfigure_blocks(
+        {
+            "SWAP_PROVIDERS_OVERRIDE": override,
+            "SWAP_MAX_FEE_PERCENT": "0.9",
+            "SWAP_MAX_MINER_FEE_SATS": "12000",
+            "LEGACY_BOLTZ_API_URL": "http://boltz-regtest:9001/v2",
+            "LEGACY_BOLTZ_REVERSE_ONION_URL": "http://rev.onion/v2",
+        }
+    )
+    env = tmp_path / ".env"
+    env.write_text(out)
+    values = dotenv_values(env)
+    assert json.loads(values["SWAP_PROVIDERS_OVERRIDE"]) == json.loads(override)
+    assert values["SWAP_MAX_FEE_PERCENT"] == "0.9"
+    assert values["SWAP_MAX_MINER_FEE_SATS"] == "12000"
+    assert values["LEGACY_BOLTZ_API_URL"] == "http://boltz-regtest:9001/v2"
+    assert values["LEGACY_BOLTZ_REVERSE_ONION_URL"] == "http://rev.onion/v2"
+    # Nothing set: nothing written.
+    assert _reconfigure_blocks({}).strip() == ""
+    text = _START_SH.read_text(encoding="utf-8")
+    assert "${swap_settings_block}\n${legacy_boltz_block}" in text
