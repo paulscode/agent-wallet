@@ -302,3 +302,120 @@ async def test_self_broadcast_skips_when_deadline_not_passed(
 
     await anon_service._self_broadcast_tick_run()
     assert calls == []
+
+
+# ── self_broadcast_tick: the claim never reached the chain ──────────
+#
+# The observer moves a session to CONFIRMING as soon as the claim is
+# stored, and ``claim_txid`` is derived from the hex before any
+# broadcast. So neither the status nor ``claim_txid`` says the claim is
+# on chain; the sweep asks the chain backend.
+
+
+async def _confirming_row_with_unsent_claim(factory, *, attempted_at=None):
+    past_deadline = datetime.now(timezone.utc) - timedelta(hours=1)
+    async with factory() as db:
+        row = _session_row(
+            status=AnonymizeStatus.CONFIRMING.value,
+            claim_tx_hex="deadbeef",
+            claim_txid="ef" * 32,
+            broadcast_deadline_unix_s=int(past_deadline.timestamp()),
+            claim_broadcast_at_ts=past_deadline,
+        )
+        row.self_broadcast_attempted_at_ts = attempted_at
+        db.add(row)
+        await store_clock_skew_state(db, ClockSkewState(skew_ms=0, measured_at_unix_s=0.0))
+        await db.commit()
+        return row.id
+
+
+def _stub_chain(monkeypatch, *, seen=None, err=None):
+    sent: list[str] = []
+
+    async def _confs(txid, **_):
+        if err is not None:
+            return None, err
+        return {"txid": txid, "seen": seen, "confirmed": False, "confirmations": 0, "block_height": None}, None
+
+    async def _broadcast(tx_hex, **_):
+        sent.append(tx_hex)
+        return "ef" * 32, None
+
+    monkeypatch.setattr(chain_egress, "get_anonymize_tx_confirmations", _confs)
+    monkeypatch.setattr(chain_egress, "anonymize_broadcast_tx", _broadcast)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_sends_confirming_claim_the_chain_does_not_know(db_engine, monkeypatch) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    sid = await _confirming_row_with_unsent_claim(factory)
+    sent = _stub_chain(monkeypatch, seen=False)
+
+    await anon_service._self_broadcast_tick_run()
+
+    assert sent == ["deadbeef"]
+    async with factory() as db:
+        row = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == sid))).scalar_one()
+        assert row.self_broadcast_attempted_at_ts is not None
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_leaves_a_claim_the_chain_knows(db_engine, monkeypatch) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    await _confirming_row_with_unsent_claim(factory)
+    sent = _stub_chain(monkeypatch, seen=True)
+
+    await anon_service._self_broadcast_tick_run()
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_waits_when_the_chain_cannot_be_asked(db_engine, monkeypatch) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    await _confirming_row_with_unsent_claim(factory)
+    sent = _stub_chain(monkeypatch, err="backend unreachable")
+
+    await anon_service._self_broadcast_tick_run()
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_retries_only_after_the_retry_interval(db_engine, monkeypatch) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    recent = datetime.now(timezone.utc) - timedelta(seconds=30)
+    await _confirming_row_with_unsent_claim(factory, attempted_at=recent)
+    sent = _stub_chain(monkeypatch, seen=False)
+
+    await anon_service._self_broadcast_tick_run()
+    assert sent == []
+
+    async with factory() as db:
+        row = (await db.execute(select(AnonymizeSession))).scalar_one()
+        row.self_broadcast_attempted_at_ts = datetime.now(timezone.utc) - timedelta(hours=1)
+        await db.commit()
+
+    await anon_service._self_broadcast_tick_run()
+    assert sent == ["deadbeef"]
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_skips_a_confirmed_claim(db_engine, monkeypatch) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    sid = await _confirming_row_with_unsent_claim(factory)
+    async with factory() as db:
+        row = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == sid))).scalar_one()
+        row.claim_tx_confirmations = 2
+        await db.commit()
+    sent = _stub_chain(monkeypatch, seen=False)
+
+    await anon_service._self_broadcast_tick_run()
+
+    assert sent == []

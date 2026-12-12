@@ -847,3 +847,69 @@ async def test_operator_broadcast_failure_is_left_to_the_grace_sweep(
     assert out.kind == "claim_broadcast"
     assert s.broadcast_deadline_unix_s is not None
     deps.chain_broadcast_tx.assert_not_awaited()
+
+
+# ── Claim durability around the broadcast jitter ──────────────────────
+
+
+def _claim_ready_session():
+    return _session(
+        pj={
+            "exit": {"destination_address": "bcrt1qtest"},
+            "reverse_swap_id": "swap-dur",
+            "reverse_swap_invoice": "lnbcrt1dur",
+            "reverse_payment_chunks_k_requested": 1,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_claim_is_committed_before_the_jitter_wait(db_session, monkeypatch) -> None:
+    """The operator has the preimage once the claim is signed; a restart
+    during the jitter wait must not roll the signed claim back. The
+    fallback deadline lies after the wait, so the sweep cannot send the
+    claim while the hop is still holding it back."""
+    from app.services.anonymize.hops import reverse as reverse_mod
+
+    events: list[str] = []
+    real_commit = db_session.commit
+
+    async def _commit():
+        events.append("commit")
+        await real_commit()
+
+    async def _sleep(seconds):
+        events.append(f"sleep:{seconds:.0f}")
+
+    monkeypatch.setattr(db_session, "commit", _commit)
+    monkeypatch.setattr(reverse_mod.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(settings, "anonymize_claim_broadcast_jitter_s", 100)
+    monkeypatch.setattr(settings, "anonymize_boltz_broadcast_grace_s", 60)
+    monkeypatch.setattr(reverse_mod._secrets.SystemRandom, "uniform", lambda self, a, b: 90.0)
+
+    s = _claim_ready_session()
+    db_session.add(s)
+    await db_session.flush()
+    out = await execute_reverse_hop_step(db_session, s, _mock_deps())
+
+    assert out.kind == "claim_broadcast"
+    assert events[:2] == ["commit", "sleep:90"]
+    signed_at = int(s.claim_broadcast_at_ts.timestamp())
+    assert s.broadcast_deadline_unix_s in range(signed_at + 150, signed_at + 152)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_claim_is_not_signed_again(db_session) -> None:
+    """A tick that signed a claim but did not finish leaves the claim to
+    the self-broadcast sweep instead of signing a second, different one."""
+    s = _claim_ready_session()
+    s.claim_tx_hex = _VALID_CLAIM_TX_HEX
+    db_session.add(s)
+    await db_session.flush()
+    deps = _mock_deps()
+
+    out = await execute_reverse_hop_step(db_session, s, deps)
+
+    assert out.kind == "noop"
+    assert out.detail == "claim_signed_awaiting_broadcast"
+    deps.run_claim_subprocess.assert_not_awaited()

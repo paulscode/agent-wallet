@@ -89,6 +89,7 @@ async def test_get_tx_confirmations_returns_zero_for_404(
     assert err is None
     assert data == {
         "txid": "ab" * 32,
+        "seen": False,
         "confirmed": False,
         "confirmations": 0,
         "block_height": None,
@@ -112,6 +113,8 @@ async def test_get_tx_confirmations_returns_zero_for_unconfirmed(
     data, err = await chain_egress.get_anonymize_tx_confirmations("ab" * 32)
     assert err is None
     assert data["confirmations"] == 0
+    # In the mempool: the backend knows it, so the claim fallback leaves it.
+    assert data["seen"] is True
 
 
 @pytest.mark.asyncio

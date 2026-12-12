@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   randomized delay, ignoring `ANONYMIZE_BROADCAST_VIA=self`. The script now
   only signs; the hop broadcasts after its checks, through the operator or
   its own chain connection.
+- **An Anonymize claim the operator does not take is still sent.** The
+  fallback that broadcasts a claim through Anonymize's own chain connection
+  never ran: the session counted as "on chain" as soon as its claim was
+  signed. A claim the operator refused or never received stayed unsent while
+  the operator already had the payment, and the coins would have gone back
+  to the operator at the swap's timeout. The fallback now asks the chain
+  whether it knows the claim and sends it if not, retrying every ten
+  minutes. The signed claim is also saved before the randomized broadcast
+  delay instead of after it, so a restart during that delay no longer loses
+  it.
 - **Claims and refunds pay a current fee rate** instead of a fixed 2 sat/vB.
   Wallet claims and refunds use the wallet's fee estimate; Anonymize uses the
   operator's checked claim rate and its own estimate for refunds.

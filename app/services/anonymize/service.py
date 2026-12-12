@@ -996,82 +996,125 @@ async def _chain_poll_tick_run() -> None:
 async def _self_broadcast_tick_run() -> None:
     """Self-broadcast fallback recurring tick.
 
-    For every session in ``EXITING`` whose ``broadcast_deadline_unix_s``
-    has passed without the claim TX being observed on chain:
+    For every session in ``EXITING`` or ``CONFIRMING`` that holds a
+    signed claim with no confirmation yet, once ``broadcast_deadline_unix_s``
+    (claim signed + broadcast jitter + grace) has passed:
 
-    1. Read :func:`broadcast.decide_self_broadcast_action` against
-       the persisted state.
-    2. On ``"self_broadcast"``, persist
-       ``self_broadcast_attempted_at_ts`` *before* posting the
-       cached ``claim_tx_hex`` through
-       :func:`chain_egress.anonymize_broadcast_tx` (
-       crash-consistency — the timestamp must hit the DB before
-       the chain backend sees the hex).
-    3. Record the returned txid on the row so the chain-poll
-       tick can take over confirmation tracking.
+    1. Ask :func:`broadcast.decide_self_broadcast_action` whether the
+       deadline and the clock-skew gate allow a broadcast.
+    2. Ask the anonymize chain backend whether it knows the claim tx
+       (mempool or block). If it does, nothing to do. If the backend
+       cannot be asked, try again next tick.
+    3. Otherwise persist ``self_broadcast_attempted_at_ts`` *before*
+       posting the stored ``claim_tx_hex`` through
+       :func:`chain_egress.anonymize_broadcast_tx`, and record the txid.
+
+    The claim's preimage is already with the operator when the claim is
+    signed, so an unbroadcast claim loses the swap at its timeout. The
+    observer moves a session to ``CONFIRMING`` as soon as the claim is
+    stored, before any broadcast, which is why both states are swept and
+    why "seen" comes from the chain, not from ``claim_txid`` (derived from
+    the hex before the broadcast). Re-sending the same signed tx is safe;
+    it is repeated at most every ``_SELF_BROADCAST_RETRY_S`` while the
+    chain does not know it. Rows another worker holds are skipped.
     """
     import logging
     import time as _time
     from datetime import datetime as _dt
     from datetime import timezone as _tz
 
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
 
     from app.core.database import get_session_maker
     from app.models.anonymize_session import AnonymizeSession, AnonymizeStatus
 
+    from . import chain_egress
     from .broadcast import BroadcastState, decide_self_broadcast_action
-    from .chain_egress import anonymize_broadcast_tx
     from .clock import load_clock_skew_state
     from .metadata import ANONYMIZE_LOGGER_NAME
+    from .txpolicy import compute_txid_from_hex
 
     logger = logging.getLogger(ANONYMIZE_LOGGER_NAME)
+    poll_s = int(settings.anonymize_boltz_poll_interval_s)
+    retry_s = max(_SELF_BROADCAST_RETRY_S, 10 * poll_s)
 
     async with get_session_maker()() as db:
         stmt = (
             select(AnonymizeSession)
-            .where(AnonymizeSession.status == AnonymizeStatus.EXITING.value)
+            .where(AnonymizeSession.status.in_([AnonymizeStatus.EXITING.value, AnonymizeStatus.CONFIRMING.value]))
             .where(AnonymizeSession.deleted_at.is_(None))
             .where(AnonymizeSession.claim_tx_hex.is_not(None))
+            .where(
+                or_(
+                    AnonymizeSession.claim_tx_confirmations.is_(None),
+                    AnonymizeSession.claim_tx_confirmations == 0,
+                )
+            )
+            .with_for_update(skip_locked=True)
         )
         rows = (await db.execute(stmt)).scalars().all()
         if not rows:
             return
 
         clock_state = await load_clock_skew_state(db)
+        now = _time.time()
 
         for sess in rows:
             broadcast_at_ts = sess.claim_broadcast_at_ts
             deadline = sess.broadcast_deadline_unix_s
             if deadline is None and broadcast_at_ts is not None:
+                if broadcast_at_ts.tzinfo is None:
+                    broadcast_at_ts = broadcast_at_ts.replace(tzinfo=_tz.utc)
                 deadline = int(broadcast_at_ts.timestamp())
-            # ``BroadcastState`` wants a Unix timestamp (float); the
-            # column persists a tz-aware ``datetime`` — convert so the
-            # decision helper's float arithmetic doesn't blow up.
-            attempted_at = sess.self_broadcast_attempted_at_ts
             state = BroadcastState(
                 broadcast_deadline_unix_s=int(deadline) if deadline else None,
-                self_broadcast_attempted_at_ts=(attempted_at.timestamp() if attempted_at is not None else None),
-                claim_tx_observed_on_chain=bool(sess.claim_txid),
-                poll_interval_s=int(settings.anonymize_boltz_poll_interval_s),
+                self_broadcast_attempted_at_ts=None,
+                claim_tx_observed_on_chain=False,
+                poll_interval_s=poll_s,
             )
             decision = decide_self_broadcast_action(
                 state,
                 clock_state=clock_state,
-                now_unix_s=_time.time(),
+                now_unix_s=now,
             )
             if decision != "self_broadcast":
                 continue
 
-            # Record attempt timestamp BEFORE egress so a
-            # crash mid-broadcast doesn't fire it twice on restart.
-            sess.self_broadcast_attempted_at_ts = _dt.now(_tz.utc)
-            await db.commit()
+            attempted_at = sess.self_broadcast_attempted_at_ts
+            if attempted_at is not None:
+                if attempted_at.tzinfo is None:  # stored UTC; SQLite drops the zone
+                    attempted_at = attempted_at.replace(tzinfo=_tz.utc)
+                if now - attempted_at.timestamp() < retry_s:
+                    continue
 
             # The query filters ``claim_tx_hex IS NOT NULL`` so the hex
             # is always present on these rows.
             assert sess.claim_tx_hex is not None  # WHERE claim_tx_hex IS NOT NULL
-            txid, broadcast_err = await anonymize_broadcast_tx(
+            txid = sess.claim_txid
+            if not txid:
+                try:
+                    txid = compute_txid_from_hex(sess.claim_tx_hex)
+                except Exception:  # noqa: BLE001 — unparseable hex: let the backend judge it
+                    txid = None
+            if txid:
+                data, err = await chain_egress.get_anonymize_tx_confirmations(txid)
+                if err is not None or data is None:
+                    logger.warning(
+                        "anonymize self-broadcast: session=%s cannot check tx %s (%s); retrying next tick",
+                        sess.id,
+                        txid,
+                        err,
+                    )
+                    continue
+                if data.get("seen", True):
+                    continue
+
+            # Record attempt timestamp BEFORE egress so a crash
+            # mid-broadcast is visible on restart.
+            sess.self_broadcast_attempted_at_ts = _dt.now(_tz.utc)
+            await db.commit()
+
+            sent_txid, broadcast_err = await chain_egress.anonymize_broadcast_tx(
                 sess.claim_tx_hex,
             )
             if broadcast_err is not None:
@@ -1082,13 +1125,18 @@ async def _self_broadcast_tick_run() -> None:
                 )
                 continue
 
-            sess.claim_txid = txid
+            sess.claim_txid = sent_txid
             await db.commit()
             logger.info(
                 "anonymize self-broadcast: session=%s txid=%s",
                 sess.id,
-                txid,
+                sent_txid,
             )
+
+
+# Minimum spacing between self-broadcast attempts of one claim while the
+# chain backend still does not know it.
+_SELF_BROADCAST_RETRY_S = 600
 
 
 async def _quote_cache_refresh_run() -> None:

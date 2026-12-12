@@ -80,8 +80,10 @@ async def get_anonymize_tx_confirmations(
     """Read confirmation depth for ``txid`` through the
     dedicated anonymize chain client.
 
-    Returns ``({txid, confirmed, confirmations, block_height}, None)``
-    on success or ``(None, error)`` on failure. The shape matches the
+    Returns ``({txid, seen, confirmed, confirmations, block_height}, None)``
+    on success or ``(None, error)`` on failure. ``seen`` is False only
+    when the backend does not know the tx at all (HTTP 404): not in its
+    mempool and not in a block. The shape matches the
     wallet's ``get_transaction_confirmations`` so the per-session
     reverse-exit observer can consume either client transparently.
 
@@ -112,6 +114,7 @@ async def get_anonymize_tx_confirmations(
             if tx_resp.status_code == 404:
                 return {
                     "txid": canonical_txid,
+                    "seen": False,
                     "confirmed": False,
                     "confirmations": 0,
                     "block_height": None,
@@ -127,6 +130,7 @@ async def get_anonymize_tx_confirmations(
     if not status.get("confirmed"):
         return {
             "txid": canonical_txid,
+            "seen": True,
             "confirmed": False,
             "confirmations": 0,
             "block_height": None,
@@ -156,6 +160,7 @@ async def get_anonymize_tx_confirmations(
     confs = max(0, tip_height - int(block_height) + 1)
     return {
         "txid": canonical_txid,
+        "seen": True,
         "confirmed": True,
         "confirmations": confs,
         "block_height": int(block_height),

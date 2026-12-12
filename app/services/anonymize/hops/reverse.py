@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -594,6 +595,13 @@ async def _poll_and_claim(
         idempotency_key=claim_key.idempotency_key,
     ):
         return HopStepOutcome(kind="noop", detail="claim_already_completed")
+    if session.claim_tx_hex:
+        # A claim was signed and committed, but the tick that signed it
+        # did not finish (a restart during the broadcast jitter). Its
+        # preimage is already with the operator. Do not sign a second,
+        # different claim: the self-broadcast sweep sends the stored one
+        # once its deadline passes.
+        return HopStepOutcome(kind="noop", detail="claim_signed_awaiting_broadcast")
 
     await record_hop_attempt_started(
         db,
@@ -777,25 +785,32 @@ async def _poll_and_claim(
         # Defensive: a non-policy-conformant hex would have been
         # caught above; this fallback simply leaves claim_txid unset.
         pass
-    # Record the broadcast deadline so the fallback
-    # tick can decide whether enough time has elapsed.
-    grace_s = int(settings.anonymize_boltz_broadcast_grace_s)
-    session.broadcast_deadline_unix_s = int(session.claim_broadcast_at_ts.timestamp() + grace_s)
-    await db.flush()
-
-    # Randomized broadcast jitter. Sleeps a uniform-random
-    # window in ``[0, ANONYMIZE_CLAIM_BROADCAST_JITTER_S)`` before
-    # firing the broadcast call so a passive observer can't pin the
-    # broadcast moment to a known protocol step.
+    # Randomized broadcast jitter: a uniform-random wait in
+    # ``[0, ANONYMIZE_CLAIM_BROADCAST_JITTER_S)`` before the broadcast,
+    # so a passive observer can't pin the broadcast moment to a known
+    # protocol step. Drawn now so the fallback deadline lies after it:
+    # the self-broadcast sweep must not send the claim during the wait.
     jitter_cap = int(settings.anonymize_claim_broadcast_jitter_s)
-    if jitter_cap > 0:
-        jitter_s = _secrets.SystemRandom().uniform(0.0, float(jitter_cap))
+    jitter_s = _secrets.SystemRandom().uniform(0.0, float(jitter_cap)) if jitter_cap > 0 else 0.0
+    grace_s = int(settings.anonymize_boltz_broadcast_grace_s)
+    session.broadcast_deadline_unix_s = int(session.claim_broadcast_at_ts.timestamp() + jitter_s + grace_s)
+    await db.flush()
+    # Commit the signed claim before waiting. The cooperative claim has
+    # already given the operator our preimage, so from here the claim tx
+    # is the only thing that gets the coins; a restart during the wait
+    # must not roll it back. Then take the row lock again for the rest of
+    # the tick.
+    await db.commit()
+    await db.execute(select(AnonymizeSession.id).where(AnonymizeSession.id == session.id).with_for_update())
+
+    if jitter_s > 0:
         await asyncio.sleep(jitter_s)
 
     broadcast_via_boltz = str(settings.anonymize_broadcast_via).lower() == "boltz"
     if broadcast_via_boltz and deps.boltz_broadcast_tx is not None:
-        # A failure here is not fatal: the claim is persisted, and the
-        # grace-window sweep self-broadcasts it if it does not show up.
+        # A failure here is not fatal: the claim is committed, and the
+        # self-broadcast sweep sends it through Anonymize's own chain
+        # connection if the chain still does not know it after the deadline.
         _result, boltz_err = await deps.boltz_broadcast_tx(claim_tx_hex, session=session)
         if boltz_err is not None:
             logger.warning(

@@ -14,8 +14,15 @@ wallet's processor: paying outside Anonymize's payment policy and claiming
 through the wallet's Boltz and LND. ``managed_by`` marks those rows; the
 processor and recovery skip them.
 
-Backfill: rows an Anonymize session references are "anonymize"; other rows
-created as submarine swaps (status_history kind "submarine") are "submarine".
+Backfill: Anonymize's rows are "anonymize". A session records its swaps by
+Boltz id in ``pipeline_json`` (``reverse_swap_id`` / ``submarine_swap_id``);
+the UUID columns of the same names are never written by the hops, but are
+matched too. Sessions past retention may have lost those keys, so rows
+Anonymize's egress wrote are also matched by what it always writes and the
+wallet never does: ``fee_percentage = '0'`` with ``miner_fee_sats = 0`` (the
+wallet records Boltz's quoted fees, and Boltz's miner fees are never zero).
+Other rows created as submarine swaps (status_history kind "submarine") are
+"submarine".
 """
 
 from __future__ import annotations
@@ -37,11 +44,19 @@ def upgrade() -> None:
     op.execute(
         """
         UPDATE boltz_swaps SET managed_by = 'anonymize'
-        WHERE id IN (
+        WHERE boltz_swap_id IN (
+            SELECT pipeline_json->>'reverse_swap_id' FROM anonymize_session
+            WHERE pipeline_json->>'reverse_swap_id' IS NOT NULL
+            UNION
+            SELECT pipeline_json->>'submarine_swap_id' FROM anonymize_session
+            WHERE pipeline_json->>'submarine_swap_id' IS NOT NULL
+        )
+        OR id IN (
             SELECT submarine_swap_id FROM anonymize_session WHERE submarine_swap_id IS NOT NULL
             UNION
             SELECT reverse_swap_id FROM anonymize_session WHERE reverse_swap_id IS NOT NULL
         )
+        OR (fee_percentage = '0' AND miner_fee_sats = 0)
         """
     )
     op.execute(
