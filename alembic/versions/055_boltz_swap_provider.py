@@ -27,12 +27,18 @@ Backfill:
   works with or without Tor (its onion was not answering when this was
   written). An operator id not in the list keeps a NULL URL, and the wallet
   then looks the provider up in the registry.
+* An install that pointed ``BOLTZ_API_URL`` somewhere else (testnet,
+  regtest, a self-hosted backend) made its wallet swaps there, so those
+  rows get that URL instead: ``LEGACY_BOLTZ_API_URL`` from the environment
+  (``start.sh`` moves a non-default ``BOLTZ_API_URL`` there on upgrade), or
+  ``BOLTZ_API_URL`` if it is still set.
 
 Then ``provider_id`` becomes NOT NULL. The downgrade drops both columns.
 """
 
 from __future__ import annotations
 
+import os
 from typing import Sequence, Union
 
 import sqlalchemy as sa
@@ -52,6 +58,16 @@ ONION_URLS: dict[str, str] = {
     "eldamar": "http://mnyazp2duhs3jewqzw7g6vv44g73ijiujdmk5z6js72fn3epybup2yqd.onion/v2",
 }
 BOLTZ_CLEARNET_URL = "https://api.boltz.exchange/v2"
+
+
+def wallet_rows_url() -> str:
+    """The URL the wallet's own swaps were made with: the install's old
+    ``BOLTZ_API_URL`` when it set one, else Boltz's mainnet API."""
+    for name in ("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL"):
+        value = (os.environ.get(name) or "").strip().strip("'\"").strip().rstrip("/")
+        if value:
+            return value
+    return BOLTZ_CLEARNET_URL
 
 
 def upgrade() -> None:
@@ -104,7 +120,7 @@ def upgrade() -> None:
             "UPDATE boltz_swaps SET provider_base_url = :url "
             "WHERE provider_id = 'boltz-canonical' AND provider_base_url IS NULL"
         ),
-        {"url": BOLTZ_CLEARNET_URL},
+        {"url": wallet_rows_url()},
     )
 
     op.alter_column("boltz_swaps", "provider_id", existing_type=sa.String(length=64), nullable=False)

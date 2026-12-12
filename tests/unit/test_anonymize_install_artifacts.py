@@ -135,6 +135,103 @@ def test_start_sh_upgrade_removes_old_boltz_urls(tmp_path) -> None:
     assert out2 == ""
 
 
+def _run_start_sh_step(func: str, env_text: str, tmp_path) -> tuple[str, str]:
+    import subprocess
+
+    env = tmp_path / ".env"
+    env.write_text(env_text)
+    env.chmod(0o600)
+    text = _START_SH.read_text(encoding="utf-8")
+    start = text.index(f"{func}() {{")
+    end = text.index("\n}\n", start) + 3
+    script = (
+        'info() { echo "INFO $*"; }\nwarn() { echo "WARN $*"; }\nDIM=; RESET=\n'
+        + f"ENV_FILE={env}\n"
+        + text[start:end]
+        + f"\n{func}\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+    assert (env.stat().st_mode & 0o777) == 0o600
+    return env.read_text(), out
+
+
+def test_start_sh_upgrade_keeps_non_default_boltz_url_for_migration_055(tmp_path) -> None:
+    """P4: a BOLTZ_API_URL other than the mainnet default (testnet,
+    regtest, self-hosted) moves to LEGACY_BOLTZ_API_URL so migration 055
+    records it on the wallet's old swaps; the default is just dropped."""
+    after, out = _run_start_sh_step(
+        "_upgrade_env_drop_boltz_urls",
+        "SECRET_KEY=x\nBOLTZ_API_URL=http://boltz-regtest:9001/v2/\nBOLTZ_ONION_URL=http://b.onion/v2\nY=2\n",
+        tmp_path,
+    )
+    assert after == "SECRET_KEY=x\nLEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2\nY=2\n"
+    assert "LEGACY_BOLTZ_API_URL" in out
+    for default in (
+        "https://api.boltz.exchange/v2",
+        "https://api.boltz.exchange/v2/",
+        '"https://api.boltz.exchange/v2"',
+    ):
+        after, _ = _run_start_sh_step("_upgrade_env_drop_boltz_urls", f"BOLTZ_API_URL={default}\nY=2\n", tmp_path)
+        assert after == "Y=2\n"
+    # Reconfigure keeps it: the wizard writes it back when set.
+    text = _START_SH.read_text(encoding="utf-8")
+    assert 'legacy_boltz_api_url="$(get_env LEGACY_BOLTZ_API_URL "")"' in text
+    assert "${legacy_boltz_block}" in text
+
+
+def test_migration_055_uses_legacy_boltz_url(monkeypatch) -> None:
+    """P4: 055 backfills wallet rows with LEGACY_BOLTZ_API_URL (or a
+    BOLTZ_API_URL still set), else Boltz's mainnet API."""
+    import importlib.util
+
+    path = _REPO / "alembic/versions/055_boltz_swap_provider.py"
+    spec = importlib.util.spec_from_file_location("m055_legacy", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.delenv("LEGACY_BOLTZ_API_URL", raising=False)
+    monkeypatch.delenv("BOLTZ_API_URL", raising=False)
+    assert mod.wallet_rows_url() == mod.BOLTZ_CLEARNET_URL
+    monkeypatch.setenv("BOLTZ_API_URL", "https://testnet.boltz.exchange/api/v2/")
+    assert mod.wallet_rows_url() == "https://testnet.boltz.exchange/api/v2"
+    monkeypatch.setenv("LEGACY_BOLTZ_API_URL", "http://boltz-regtest:9001/v2")
+    assert mod.wallet_rows_url() == "http://boltz-regtest:9001/v2"
+    src = path.read_text(encoding="utf-8")
+    assert '{"url": wallet_rows_url()}' in src
+    # Nothing at runtime reads it, so Settings does not declare it.
+    from app.core.config import Settings
+
+    assert "legacy_boltz_api_url" not in Settings.model_fields
+
+
+def test_start_sh_upgrade_rewrites_old_default_bins(tmp_path) -> None:
+    """A3: the exact 0.4.x default bins and minimum become the 0.5.0
+    defaults; customised values are kept and named in a warning."""
+    old = "10000,25000,50000,100000,250000,500000,1000000,2500000,5000000,10000000"
+    after, out = _run_start_sh_step(
+        "_upgrade_env_anonymize_bins",
+        f"X=1\nANONYMIZE_AMOUNT_BINS_SAT={old}\nANONYMIZE_MIN_SAT=50000\n",
+        tmp_path,
+    )
+    assert after == "X=1\nANONYMIZE_AMOUNT_BINS_SAT=100000,250000,500000,1000000,2000000\nANONYMIZE_MIN_SAT=100000\n"
+    assert "INFO" in out
+    after, out = _run_start_sh_step(
+        "_upgrade_env_anonymize_bins",
+        'ANONYMIZE_AMOUNT_BINS_SAT="50000,100000,250000,500000,1000000,2000000,5000000"\n',
+        tmp_path,
+    )
+    assert after == "ANONYMIZE_AMOUNT_BINS_SAT=100000,250000,500000,1000000,2000000\n"
+    custom = "X=1\nANONYMIZE_AMOUNT_BINS_SAT=100000,300000\nANONYMIZE_MIN_SAT=75000\n"
+    after, out = _run_start_sh_step("_upgrade_env_anonymize_bins", custom, tmp_path)
+    assert after == custom
+    assert "WARN" in out and "100000,300000" in out and "75000" in out
+    # Already on the new defaults: silent.
+    new = "ANONYMIZE_AMOUNT_BINS_SAT=100000,250000,500000,1000000,2000000\nANONYMIZE_MIN_SAT=100000\n"
+    after, out = _run_start_sh_step("_upgrade_env_anonymize_bins", new, tmp_path)
+    assert after == new and out == ""
+    assert "_upgrade_env_anonymize_bins\n" in _START_SH.read_text(encoding="utf-8")
+
+
 def test_start_sh_references_operator_diversity_docs() -> None:
     """The wizard tells the user where to read about the threat
     model + the diligence checklist for evaluating an operator."""

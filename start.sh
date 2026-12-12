@@ -483,6 +483,11 @@ PYEOF
 # operators.json), or from SWAP_PROVIDERS_OVERRIDE, so these lines are
 # removed. Each swap remembers its own provider, so existing swaps are not
 # affected. A note is printed when something was removed.
+#
+# A BOLTZ_API_URL other than the mainnet default (a testnet, regtest or
+# self-hosted backend) is moved to LEGACY_BOLTZ_API_URL rather than
+# dropped: migration 055 reads it to record that URL on the swaps made
+# with it. Nothing else reads LEGACY_BOLTZ_API_URL.
 # ══════════════════════════════════════════════════════════════════════
 _upgrade_env_drop_boltz_urls() {
     [[ -f "$ENV_FILE" ]] || return 0
@@ -500,15 +505,28 @@ DROP = (
     "BOLTZ_REVERSE_API_URL",
     "BOLTZ_REVERSE_ONION_URL",
 )
+DEFAULT_API_URLS = (
+    "https://api.boltz.exchange",
+    "https://api.boltz.exchange/v2",
+    "https://api.boltz.exchange/api/v2",
+)
 path = sys.argv[1]
 with open(path, encoding="utf-8") as fh:
     lines = fh.read().splitlines(keepends=True)
+has_legacy = any(line.split("=", 1)[0].strip() == "LEGACY_BOLTZ_API_URL" for line in lines if "=" in line)
 out = []
 removed = []
 for line in lines:
     key = line.split("=", 1)[0].strip()
     if "=" in line and key in DROP:
         value = line.split("=", 1)[1].strip()
+        bare = value.strip("'\"").strip().rstrip("/")
+        if key == "BOLTZ_API_URL" and bare and bare not in DEFAULT_API_URLS and not has_legacy:
+            ending = "\n" if line.endswith("\n") else ""
+            out.append(f"LEGACY_BOLTZ_API_URL={bare}{ending}")
+            has_legacy = True
+            removed.append(f"{key}={value} (kept as LEGACY_BOLTZ_API_URL for existing swaps)")
+            continue
         if value:
             removed.append(f"{key}={value}")
         continue
@@ -530,6 +548,79 @@ PYEOF
             echo -e "    ${DIM}${_line}${RESET}"
         done <<< "$removed"
     fi
+}
+
+# ══════════════════════════════════════════════════════════════════════
+# Upgrade: the 0.4.x Anonymize amount bins and minimum
+#
+# Up to 0.4.x this script wrote ANONYMIZE_AMOUNT_BINS_SAT (bins from 10k to
+# 10M) and ANONYMIZE_MIN_SAT=50000 into .env. 0.5.0's swap providers take
+# 100k to 2M on both legs, so those exact old defaults are rewritten to the
+# new ones. A value someone changed is left alone, with a note.
+# ══════════════════════════════════════════════════════════════════════
+_upgrade_env_anonymize_bins() {
+    [[ -f "$ENV_FILE" ]] || return 0
+    grep -Eq '^(ANONYMIZE_AMOUNT_BINS_SAT|ANONYMIZE_MIN_SAT)=' "$ENV_FILE" || return 0
+    local report
+    report="$(python3 - "$ENV_FILE" << 'PYEOF'
+import os
+import sys
+
+OLD_BINS = (
+    "10000,25000,50000,100000,250000,500000,1000000,2500000,5000000,10000000",
+    "50000,100000,250000,500000,1000000,2000000,5000000",
+)
+NEW_BINS = "100000,250000,500000,1000000,2000000"
+OLD_MIN = "50000"
+NEW_MIN = "100000"
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines(keepends=True)
+out = []
+notes = []
+changed = False
+for line in lines:
+    key = line.split("=", 1)[0].strip() if "=" in line else ""
+    if key in ("ANONYMIZE_AMOUNT_BINS_SAT", "ANONYMIZE_MIN_SAT"):
+        body = line.split("=", 1)[1]
+        ending = "\n" if body.endswith("\n") else ""
+        value = body.strip().strip("'\"").replace(" ", "")
+        if key == "ANONYMIZE_AMOUNT_BINS_SAT":
+            if value in OLD_BINS:
+                line = f"{key}={NEW_BINS}{ending}"
+                notes.append(f"REWROTE {key}: {value} -> {NEW_BINS}")
+                changed = True
+            elif value and value != NEW_BINS:
+                notes.append(f"KEPT {key}={value}")
+        else:
+            if value == OLD_MIN:
+                line = f"{key}={NEW_MIN}{ending}"
+                notes.append(f"REWROTE {key}: {value} -> {NEW_MIN}")
+                changed = True
+            elif value and value != NEW_MIN:
+                notes.append(f"KEPT {key}={value}")
+    out.append(line)
+if changed:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(out)
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+print("\n".join(notes))
+PYEOF
+)"
+    [[ -n "$report" ]] || return 0
+    while IFS= read -r _line; do
+        case "$_line" in
+            REWROTE*)
+                info "Anonymize: ${_line#REWROTE } (the 0.4.x default; the swap services take 100,000 to 2,000,000 sats)"
+                ;;
+            KEPT*)
+                warn "Anonymize: kept your own ${_line#KEPT }. Bins outside what the swap services accept"
+                warn "  (100,000 to 2,000,000 sats on both legs today) are not offered."
+                ;;
+        esac
+    done <<< "$report"
 }
 
 # ══════════════════════════════════════════════════════════════════════
@@ -957,6 +1048,14 @@ ANONYMIZE_LIQUID_SEED_FERNET=${anonymize_liquid_seed_fernet}
     lnd_velocity_window="$(get_env LND_VELOCITY_WINDOW_SECONDS "900")"
     boltz_use_tor="$(get_env BOLTZ_USE_TOR "true")"
     boltz_fallback_clearnet="$(get_env BOLTZ_FALLBACK_CLEARNET "false")"
+    # Kept from an upgrade (see _upgrade_env_drop_boltz_urls); read only by
+    # migration 055.
+    legacy_boltz_api_url="$(get_env LEGACY_BOLTZ_API_URL "")"
+    legacy_boltz_block=""
+    if [[ -n "$legacy_boltz_api_url" ]]; then
+        legacy_boltz_block="# The Boltz URL this install used before 0.5.0 (read once by migration 055).
+LEGACY_BOLTZ_API_URL=${legacy_boltz_api_url}"
+    fi
     cors_origins="$(get_env CORS_ORIGINS "")"
     enable_sign_address_api="$(get_env ENABLE_SIGN_ADDRESS_API "true")"
     enable_sign_node_api="$(get_env ENABLE_SIGN_NODE_API "true")"
@@ -1367,6 +1466,7 @@ RATE_LIMIT_FAIL_POLICY=${rate_limit_fail_policy}
 # replaces it; see docs/swaps.md.
 BOLTZ_USE_TOR=${boltz_use_tor}
 BOLTZ_FALLBACK_CLEARNET=${boltz_fallback_clearnet}
+${legacy_boltz_block}
 
 # ── Network ──
 BITCOIN_NETWORK=${bitcoin_network}
@@ -1812,6 +1912,7 @@ main() {
     if [[ -f "$ENV_FILE" ]]; then
         _upgrade_env_drop_liquid_listener
         _upgrade_env_drop_boltz_urls
+        _upgrade_env_anonymize_bins
         load_env
         echo ""
         info "Existing .env found"
