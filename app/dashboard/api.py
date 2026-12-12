@@ -5547,6 +5547,17 @@ async def dash_anonymize_create_session(
     bound_submarine_op = bound.get("submarine_operator_id")
     bound_reverse_op = bound.get("reverse_operator_id")
     bound_selection_source = str(bound.get("selection_source") or "")
+    # Single operator for both legs (the user consented after the
+    # submarine chain ran out): the quote binds the same operator to both.
+    # ``ck_anonymize_session_distinct_operator_ids`` (migration 025) keeps
+    # the two columns distinct, and as that migration intends the
+    # submarine column stays NULL for such a session; the submarine leg
+    # reads its operator from ``pipeline_json`` (see
+    # ``hop_dispatcher._session_operator_id``).
+    column_submarine_op = bound_submarine_op
+    if bound_submarine_op and bound_submarine_op == bound_reverse_op:
+        column_submarine_op = None
+        pipeline_obj["submarine_operator_id"] = bound_submarine_op
 
     sess = AnonymizeSession(
         id=uuid4(),
@@ -5561,7 +5572,7 @@ async def dash_anonymize_create_session(
         pipeline_schema_version=int(pipeline_obj.get("schema_version", 10)),
         destination_address_blake2b_keyed=reuse_hash,
         destination_reuse_key_generation=reuse_generation,
-        submarine_operator_id=bound_submarine_op,
+        submarine_operator_id=column_submarine_op,
         reverse_operator_id=bound_reverse_op,
     )
     # Single-use: a quote token authorizes exactly one create. Consumed

@@ -855,3 +855,59 @@ async def test_create_with_bolt11_default_does_not_emit_offer(
     from app.services.anonymize.service import get_anonymize_service
 
     await get_anonymize_service().stop()
+
+
+@pytest.mark.asyncio
+async def test_create_single_operator_consent_session(
+    db_engine,
+    db_session,
+    _quote_keyset,
+    monkeypatch,
+) -> None:
+    """A2: the single-operator consent quote binds the same operator to
+    both legs. The insert used to violate
+    ``ck_anonymize_session_distinct_operator_ids`` (500, quote token
+    burned). As migration 025 intends, the submarine column stays NULL and
+    the submarine leg resolves its operator from pipeline_json."""
+    from uuid import UUID
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    import app.services.anonymize.quote_token as qt
+    from app.services.anonymize.hop_dispatcher import _session_operator_id
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    settings.anonymize_enabled = True
+    token = await _get_quote_token(cookie="solo")
+
+    real_decode = qt.decode_quote_token
+
+    def _single_operator(*args, **kwargs):
+        bound = dict(real_decode(*args, **kwargs))
+        bound["submarine_operator_id"] = "op-solo"
+        bound["reverse_operator_id"] = "op-solo"
+        bound["selection_source"] = "single_operator_after_chain_exhausted"
+        return bound
+
+    monkeypatch.setattr(qt, "decode_quote_token", _single_operator)
+    out = await dash_anonymize_create_session(
+        _mock_request(body={"quote_token": token}, cookie="solo"),
+        db=db_session,
+    )
+    assert isinstance(out, dict), out
+    assert out["status"] == AnonymizeStatus.CREATED.value
+
+    async with factory() as fresh:
+        sess = (
+            await fresh.execute(select(AnonymizeSession).where(AnonymizeSession.id == UUID(out["id"])))
+        ).scalar_one()
+        assert sess.submarine_operator_id is None
+        assert sess.reverse_operator_id == "op-solo"
+        assert _session_operator_id(sess, "submarine") == "op-solo"
+        assert _session_operator_id(sess, "reverse") == "op-solo"
+
+    from app.services.anonymize.service import get_anonymize_service
+
+    await get_anonymize_service().stop()
