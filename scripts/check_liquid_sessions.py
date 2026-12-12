@@ -18,7 +18,8 @@ first:
 The Liquid step never ran, so all of these are expected to be empty or
 harmless. Read-only: it runs in a read-only transaction and changes
 nothing. Works before and after the upgrade (dropped columns and tables are
-reported as absent). Exits 0 when nothing needs a look, 1 when something
+reported as absent, and after the upgrade it says so instead of "safe to
+upgrade"). Exits 0 when nothing needs a look, 1 when something
 was found.
 """
 
@@ -45,6 +46,11 @@ class LiquidReport:
     swap_state_sessions: list[tuple[str, str]] = field(default_factory=list)
     blinding_seed_count: int | None = None
     residual_output_count: int | None = None
+
+    @property
+    def already_upgraded(self) -> bool:
+        """Migration 053 has run: the column and table it drops are gone."""
+        return self.blinding_seed_count is None and self.residual_output_count is None
 
     @property
     def needs_attention(self) -> bool:
@@ -139,11 +145,17 @@ def render(report: LiquidReport) -> str:
     else:
         lines.append(f"liquid_residual_outputs rows: {report.residual_output_count}")
     lines.append("")
-    lines.append(
-        "Something above needs a look before upgrading."
-        if report.needs_attention
-        else "Nothing to act on: safe to upgrade."
-    )
+    if report.already_upgraded:
+        lines.append(
+            "This database is already upgraded (migration 053 has run)"
+            + (": the sessions above are as the upgrade left them." if report.needs_attention else ".")
+        )
+    else:
+        lines.append(
+            "Something above needs a look before upgrading."
+            if report.needs_attention
+            else "Nothing to act on: safe to upgrade."
+        )
     return "\n".join(lines)
 
 

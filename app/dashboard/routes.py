@@ -61,7 +61,7 @@ def _resolve_mempool_public_url() -> str:
     1. ``MEMPOOL_PUBLIC_URL`` if explicitly configured.
     2. ``LND_MEMPOOL_URL`` when it's a URL a user's browser can actually
        follow — i.e. not a ``.onion`` and not an orchestrator-internal
-       host (a docker/StartOS service name like ``mempool-rdts.embassy``
+       host (a docker/StartOS service name like ``mempool.embassy``
        or a loopback address resolves only on the server, never in the
        user's browser).
     3. ``https://mempool.space`` as a final fallback.
