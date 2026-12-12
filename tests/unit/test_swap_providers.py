@@ -940,3 +940,27 @@ def test_wallet_uses_tor_defined_once() -> None:
     from app.services import boltz_service, swap_providers
 
     assert boltz_service.wallet_uses_tor is swap_providers.wallet_uses_tor
+
+
+@pytest.mark.asyncio
+async def test_created_swap_above_the_fee_shown_and_unknown_tip_get_public_messages(
+    monkeypatch, two_providers, db_session
+) -> None:
+    """A created swap that costs more than shown, and a swap timeout that
+    could not be checked, tell the user what to do instead of the generic
+    "Swap service error"."""
+    from app.services.boltz_service import PUBLIC_FEE_CHANGED, PUBLIC_TIP_UNKNOWN, public_swap_error
+
+    svc = _service(_Router())
+
+    async def _above_shown(db, endpoint, pair_info, **kw):
+        return None, f"{endpoint.display_name} reverse swap would cost 3,000 sats, above the 2,000 sats shown; refusing"
+
+    with patch.object(svc, "_create_reverse_swap_at", side_effect=_above_shown):
+        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest", max_total_fee_sats=5_000)
+    assert swap is None and err.startswith("Swap creation failed at every swap service")
+    assert public_swap_error(err) == PUBLIC_FEE_CHANGED
+
+    err = "Swap creation failed at every swap service (A: A reverse lockup address failed verification: timeout_unchecked_tip_unknown)"
+    assert public_swap_error(err) == PUBLIC_TIP_UNKNOWN
+    assert public_swap_error("Swap creation failed at every swap service (A: boom)") is None

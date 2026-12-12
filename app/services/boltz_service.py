@@ -101,6 +101,13 @@ _PAIR_INFO_FAILURE_TTL_S = 60.0
 _LOCKUP_UNCONFIRMED = "waiting for the lockup to confirm"
 
 
+# In ``_create_reverse_swap_at``'s refusal of a created swap that costs more
+# than the fee shown; ``public_swap_error`` keys on it.
+_FEE_ABOVE_SHOWN_MARK = "sats shown; refusing"
+PUBLIC_FEE_CHANGED = "The swap fee changed since it was shown. Check the fee again."
+PUBLIC_TIP_UNKNOWN = "Could not check the chain tip. Try again."
+
+
 def public_swap_error(error: Optional[str]) -> Optional[str]:
     """The part of a swap-creation error that is safe and useful to show a
     user as is (our own limit and availability messages), else ``None``.
@@ -114,6 +121,13 @@ def public_swap_error(error: Optional[str]) -> Optional[str]:
     if error.startswith("No swap service"):
         head = error.split(" (", 1)[0].rstrip(".")
         return head + "."
+    # The created swap costs more than the fee the user was shown (at every
+    # provider tried): the quote is out of date.
+    if _FEE_ABOVE_SHOWN_MARK in error:
+        return PUBLIC_FEE_CHANGED
+    # The swap timeout could not be checked against the chain tip.
+    if "timeout_unchecked_tip_unknown" in error:
+        return PUBLIC_TIP_UNKNOWN
     return None
 
 
@@ -1145,7 +1159,7 @@ class BoltzSwapService:
         if max_total_fee_sats is not None and charged > int(max_total_fee_sats):
             return None, (
                 f"{name} reverse swap would cost {charged:,} sats, above the {int(max_total_fee_sats):,} "
-                "sats shown; refusing"
+                + _FEE_ABOVE_SHOWN_MARK
             )
 
         # Fairness band: the on-chain amount the provider will lock up must
