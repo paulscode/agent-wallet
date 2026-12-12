@@ -419,3 +419,39 @@ async def test_self_broadcast_skips_a_confirmed_claim(db_engine, monkeypatch) ->
     await anon_service._self_broadcast_tick_run()
 
     assert sent == []
+
+
+@pytest.mark.parametrize(
+    "status, signed_ago, expect_sent",
+    [
+        # The wedge detector moved it on while the chain backend was down.
+        (AnonymizeStatus.AWAITING_RECONCILIATION.value, timedelta(hours=5), True),
+        (AnonymizeStatus.FAILED.value, timedelta(hours=8), True),
+        (AnonymizeStatus.COMPLETED.value, timedelta(hours=2), False),
+        # Long past any swap timeout: the lockup is refunded by now.
+        (AnonymizeStatus.FAILED.value, timedelta(days=15), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_self_broadcast_covers_every_unfinished_state(
+    db_engine, monkeypatch, status, signed_ago, expect_sent
+) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    signed_at = datetime.now(timezone.utc) - signed_ago
+    async with factory() as db:
+        row = _session_row(
+            status=status,
+            claim_tx_hex="deadbeef",
+            claim_txid="ef" * 32,
+            broadcast_deadline_unix_s=int(signed_at.timestamp()) + 120,
+            claim_broadcast_at_ts=signed_at,
+        )
+        db.add(row)
+        await store_clock_skew_state(db, ClockSkewState(skew_ms=0, measured_at_unix_s=0.0))
+        await db.commit()
+    sent = _stub_chain(monkeypatch, seen=False)
+
+    await anon_service._self_broadcast_tick_run()
+
+    assert sent == (["deadbeef"] if expect_sent else [])

@@ -20,7 +20,10 @@ the UUID columns of the same names are never written by the hops, but are
 matched too. Sessions past retention may have lost those keys, so rows
 Anonymize's egress wrote are also matched by what it always writes and the
 wallet never does: ``fee_percentage = '0'`` with ``miner_fee_sats = 0`` (the
-wallet records Boltz's quoted fees, and Boltz's miner fees are never zero).
+wallet records Boltz's quoted fees, and Boltz's miner fees are never zero),
+in status "created", which Anonymize never moves. A wallet swap that matched
+anyway (a zero-fee test Boltz) would be one nobody paid, so marking it cannot
+strand funds.
 Other rows created as submarine swaps (status_history kind "submarine") are
 "submarine".
 """
@@ -56,7 +59,7 @@ def upgrade() -> None:
             UNION
             SELECT reverse_swap_id FROM anonymize_session WHERE reverse_swap_id IS NOT NULL
         )
-        OR (fee_percentage = '0' AND miner_fee_sats = 0)
+        OR (fee_percentage = '0' AND miner_fee_sats = 0 AND status = 'created')
         """
     )
     op.execute(

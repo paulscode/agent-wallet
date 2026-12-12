@@ -996,9 +996,10 @@ async def _chain_poll_tick_run() -> None:
 async def _self_broadcast_tick_run() -> None:
     """Self-broadcast fallback recurring tick.
 
-    For every session in ``EXITING`` or ``CONFIRMING`` that holds a
-    signed claim with no confirmation yet, once ``broadcast_deadline_unix_s``
-    (claim signed + broadcast jitter + grace) has passed:
+    For every session that holds a signed claim with no confirmation yet
+    and is not completed, once ``broadcast_deadline_unix_s`` (claim signed
+    + broadcast jitter + grace) has passed and for
+    ``_SELF_BROADCAST_WINDOW_S`` after signing:
 
     1. Ask :func:`broadcast.decide_self_broadcast_action` whether the
        deadline and the clock-skew gate allow a broadcast.
@@ -1010,17 +1011,20 @@ async def _self_broadcast_tick_run() -> None:
        :func:`chain_egress.anonymize_broadcast_tx`, and record the txid.
 
     The claim's preimage is already with the operator when the claim is
-    signed, so an unbroadcast claim loses the swap at its timeout. The
-    observer moves a session to ``CONFIRMING`` as soon as the claim is
-    stored, before any broadcast, which is why both states are swept and
-    why "seen" comes from the chain, not from ``claim_txid`` (derived from
-    the hex before the broadcast). Re-sending the same signed tx is safe;
+    signed, so an unbroadcast claim loses the swap at its timeout, whatever
+    the session's state: the observer moves it to ``CONFIRMING`` as soon as
+    the claim is stored, before any broadcast, and the wedge detector can
+    move it on to reconciliation or ``FAILED`` while the chain backend is
+    down. So every non-completed state is swept, and "seen" comes from the
+    chain, not from ``claim_txid`` (derived from the hex before the
+    broadcast). The window ends long after any swap timeout. Re-sending the same signed tx is safe;
     it is repeated at most every ``_SELF_BROADCAST_RETRY_S`` while the
     chain does not know it. Rows another worker holds are skipped.
     """
     import logging
     import time as _time
     from datetime import datetime as _dt
+    from datetime import timedelta as _timedelta
     from datetime import timezone as _tz
 
     from sqlalchemy import or_, select
@@ -1041,7 +1045,18 @@ async def _self_broadcast_tick_run() -> None:
     async with get_session_maker()() as db:
         stmt = (
             select(AnonymizeSession)
-            .where(AnonymizeSession.status.in_([AnonymizeStatus.EXITING.value, AnonymizeStatus.CONFIRMING.value]))
+            .where(
+                AnonymizeSession.status.not_in(
+                    [
+                        AnonymizeStatus.COMPLETED.value,
+                        AnonymizeStatus.COMPLETED_WITH_REORG_UNCERTAINTY.value,
+                    ]
+                )
+            )
+            .where(
+                AnonymizeSession.claim_broadcast_at_ts
+                >= _dt.now(_tz.utc) - _timedelta(seconds=_SELF_BROADCAST_WINDOW_S)
+            )
             .where(AnonymizeSession.deleted_at.is_(None))
             .where(AnonymizeSession.claim_tx_hex.is_not(None))
             .where(
@@ -1137,6 +1152,10 @@ async def _self_broadcast_tick_run() -> None:
 # Minimum spacing between self-broadcast attempts of one claim while the
 # chain backend still does not know it.
 _SELF_BROADCAST_RETRY_S = 600
+# How long after signing the sweep keeps trying. A reverse swap's timeout is
+# about a day (the wallet refuses fewer than 24 blocks); past it the lockup
+# is refunded and the claim can no longer confirm.
+_SELF_BROADCAST_WINDOW_S = 14 * 24 * 3600
 
 
 async def _quote_cache_refresh_run() -> None:
