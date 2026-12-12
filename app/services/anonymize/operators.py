@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
-"""Multi-operator registry loader + signature verification + pair sampler.
+"""Swap provider registry loader + signature verification + pair sampler.
 
-The LN-source path uses a single-entry registry (the configured
-Boltz reverse operator). The operator-pair sampler becomes meaningful
-only on the on-chain self-source path when ``BOLTZ_SUBMARINE_API_URL``
-is configured and the registry has ≥3 audited entries.
+One registry lists the swap providers (all running the Boltz backend,
+API v2) for both the wallet's own swaps and Anonymize. Each entry says
+whether it is enabled for new swaps and which directions it supports
+(``reverse``: Lightning to chain, ``submarine``: chain to Lightning).
 
 Curated registry shipped in repo at
-``app/services/anonymize/operators.json``. — the registry is
-loaded only when its detached signature ``operators.sig`` verifies
-against the pinned release-key fingerprint.
+``app/services/anonymize/operators.json``; it is trusted only when its
+detached signature ``operators.sig`` verifies against the pinned
+release-key fingerprint. ``SWAP_PROVIDERS_OVERRIDE`` replaces it (see
+:func:`load_registry_state`).
 
 ``make_create_swap_request()`` is the single Boltz request
 builder so CI tests can assert no extra fields / no internal IDs leak.
@@ -32,17 +33,35 @@ from app.core.config import settings
 from .http import EgressFingerprintError
 from .metadata import ANONYMIZE_FORBIDDEN_EGRESS_FIELDS
 
+SWAP_DIRECTIONS: tuple[str, ...] = ("reverse", "submarine")
+
 
 @dataclass(frozen=True)
 class OperatorEntry:
-    """One row of ``operators.json`` (schema)."""
+    """One row of ``operators.json`` (schema).
+
+    ``display_name``, ``enabled_for_new_swaps`` and ``directions`` were
+    added with the multi-provider wallet (0.5.0). An entry without them
+    reads as its id, enabled, both directions.
+    """
 
     operator_id: str
     onion: str
     public_key_hex: str
     attested_min_24h_volume_satoshis: int = 0
-    clearnet_fallback: str | None = None  # informational only
+    clearnet_fallback: str | None = None
     last_audit_date: str | None = None
+    display_name: str = ""
+    enabled_for_new_swaps: bool = True
+    directions: tuple[str, ...] = SWAP_DIRECTIONS
+
+    @property
+    def name(self) -> str:
+        """The name shown to users."""
+        return self.display_name or self.operator_id
+
+    def supports(self, direction: str) -> bool:
+        return direction in self.directions
 
 
 # documented Boltz create-swap fields. The set is conservative
@@ -170,14 +189,28 @@ def load_operator_registry(
         if not isinstance(item, dict):
             raise RegistryLoadError(f"{p}[{i}]: entry is not an object")
         try:
+            enabled = item.get("enabled_for_new_swaps", True)
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled_for_new_swaps must be true or false")
+            raw_directions = item.get("directions", list(SWAP_DIRECTIONS))
+            if not isinstance(raw_directions, list) or not all(d in SWAP_DIRECTIONS for d in raw_directions):
+                raise ValueError(f"directions must be a list drawn from {list(SWAP_DIRECTIONS)}")
+            display_name = item.get("display_name") or ""
+            if not isinstance(display_name, str):
+                raise ValueError("display_name must be a string")
             entry = OperatorEntry(
                 operator_id=item["operator_id"],
                 onion=item["onion"],
                 public_key_hex=item["public_key_hex"],
                 attested_min_24h_volume_satoshis=int(item.get("attested_min_24h_volume_satoshis", 0)),
-                clearnet_fallback=item.get("clearnet_fallback"),
+                clearnet_fallback=item.get("clearnet_fallback") or None,
                 last_audit_date=item.get("last_audit_date"),
+                display_name=display_name.strip(),
+                enabled_for_new_swaps=enabled,
+                directions=tuple(d for d in SWAP_DIRECTIONS if d in raw_directions),
             )
+            if not isinstance(entry.operator_id, str) or not entry.operator_id.strip():
+                raise ValueError("operator_id must be a non-empty string")
         except (KeyError, TypeError, ValueError) as exc:
             raise RegistryLoadError(f"{p}[{i}]: malformed entry ({exc})") from exc
         if entry.operator_id in seen_ids:
@@ -267,96 +300,28 @@ def canonicalize_operator_url(raw: str) -> str:
 
 
 def resolve_operator_url_from_registry(operator_id: str | None) -> str | None:
-    """Return the onion
-    URL for ``operator_id`` from the loaded signed registry, or
-    ``None`` when the operator isn't in the registry.
+    """Return the onion URL for ``operator_id`` from the current registry
+    (see :func:`load_registry_state`), or ``None`` when the operator is
+    not in it.
 
-    Used by :mod:`hop_dispatcher` to route per-session swap egress to
-    the URL of the operator the chain selector actually picked.
-    Without this, the chain selection would be decorative — the swap
-    would always egress through ``BOLTZ_SUBMARINE_ONION_URL`` /
-    ``BOLTZ_REVERSE_ONION_URL`` regardless of which operator the
-    selector chose, defeating the distinct-operator splitting
-    that the chain is supposed to enforce.
+    Used by :mod:`hop_dispatcher` to route a session's swap egress to the
+    operator its quote picked, when no swap row (with its own recorded
+    URL) exists yet.
     """
     if not operator_id:
         return None
-    try:
-        registry = load_signed_operator_registry()
-    except Exception:  # noqa: BLE001
-        return None
-    for entry in registry:
-        if entry.operator_id == operator_id:
-            return entry.onion
-    return None
+    entry = load_registry_state().by_id(operator_id)
+    return entry.onion if entry is not None else None
 
 
-def resolve_submarine_leg_url(prefer_onion: bool = True) -> str:
-    """Return the Boltz URL the submarine leg should target.
-
-    Falls back to the shared ``boltz_*_url`` when the leg-specific
-    setting is empty (single-operator deployment).
-    """
-    if prefer_onion:
-        if settings.boltz_submarine_onion_url:
-            return settings.boltz_submarine_onion_url
-        return settings.boltz_onion_url
-    if settings.boltz_submarine_api_url:
-        return settings.boltz_submarine_api_url
-    return settings.boltz_api_url
-
-
-def resolve_reverse_leg_url(prefer_onion: bool = True) -> str:
-    """Return the Boltz URL the reverse leg should target.
-
-    Falls back to the shared ``boltz_*_url`` when the leg-specific
-    setting is empty (single-operator deployment).
-    """
-    if prefer_onion:
-        if settings.boltz_reverse_onion_url:
-            return settings.boltz_reverse_onion_url
-        return settings.boltz_onion_url
-    if settings.boltz_reverse_api_url:
-        return settings.boltz_reverse_api_url
-    return settings.boltz_api_url
-
-
-def assert_distinct_leg_urls_configured() -> None:
-    """Refuse on-chain sources unless the two Boltz legs
-    point at distinct hosts after onion-canonicalization.
-
-    Raises :class:`ValueError` when both legs resolve to the same
-    canonical hostname. The caller (admission gate / startup) maps
-    the error onto a structured response (``distinct_operators=False``
-    in the pipeline env so the scorer hard-caps the session, or a
-    startup gate refusal).
-
-    Lightning-only deployments that never use on-chain sources can leave
-    both leg URLs unset (both resolve to the shared ``boltz_*_url``);
-    this helper does NOT raise in that case unless the caller has
-    explicitly asserted that on-chain sources are enabled — that's
-    the caller's job. Here we only compare what's configured.
-    """
-    sub = canonicalize_operator_url(resolve_submarine_leg_url(prefer_onion=True))
-    rev = canonicalize_operator_url(resolve_reverse_leg_url(prefer_onion=True))
-    if sub and sub == rev:
-        raise ValueError(
-            f"submarine and reverse Boltz legs resolve to the same "
-            f"hostname {sub!r}; configure BOLTZ_SUBMARINE_ONION_URL "
-            "and BOLTZ_REVERSE_ONION_URL to distinct operator URLs "
-            "before enabling on-chain anonymize sources."
-        )
-
-
-def has_distinct_legs_configured() -> bool:
-    """True iff at least one leg-specific URL is set AND the two legs
-    resolve to distinct hostnames. On-chain sources gate on
-    this being True via the ``distinct_operators`` env flag."""
-    sub = canonicalize_operator_url(resolve_submarine_leg_url(prefer_onion=True))
-    rev = canonicalize_operator_url(resolve_reverse_leg_url(prefer_onion=True))
-    if not sub or not rev:
-        return False
-    return sub != rev
+def distinct_operators_available(state: "RegistryState | None" = None) -> bool:
+    """True iff an on-chain session can put its two legs at different
+    operators: some enabled submarine operator and a different enabled
+    reverse operator."""
+    st = state if state is not None else load_registry_state()
+    subs = st.enabled("submarine")
+    revs = st.enabled("reverse")
+    return any(s.operator_id != r.operator_id for s in subs for r in revs)
 
 
 def assert_operators_distinct(
@@ -953,29 +918,120 @@ def load_operator_registry_dispatching(
     )
 
 
-def assert_url_pair_distinct(submarine_url: str, reverse_url: str) -> None:
-    """URL-level pre-check before registry lookup.
+# ── Registry state (signed file, override, or unverified) ─────────
 
-    Used at startup when the operator has configured
-    ``BOLTZ_SUBMARINE_API_URL`` and ``BOLTZ_REVERSE_API_URL`` directly
-    (single-operator deployments without the curated registry). The
-    canonical-hostname comparison catches the common mis-config where
-    both URLs point at the same backend.
+RegistrySource = Literal["signed", "override", "unverified", "empty", "invalid"]
+
+
+@dataclass(frozen=True)
+class RegistryState:
+    """The provider registry as the wallet and Anonymize see it.
+
+    ``source``:
+
+    * ``signed``: ``operators.json`` verified against the release key.
+    * ``override``: ``SWAP_PROVIDERS_OVERRIDE`` is set and parsed; the
+      signed file is not read.
+    * ``unverified``: the file parsed but its signature did not verify.
+      Anonymize still uses it, capped at ``weak``; the wallet makes no
+      new swaps.
+    * ``empty``: no entries.
+    * ``invalid``: the file or the override could not be parsed.
     """
-    sub_host = canonicalize_operator_url(submarine_url)
-    rev_host = canonicalize_operator_url(reverse_url)
-    if not sub_host or not rev_host:
-        # If either is empty, we can't say they're distinct *or* equal
-        # at the URL layer. Single-operator deployments have
-        # both URLs configured the same way, so an empty-URL pre-check
-        # is fine; the real enforcement lives at registry-entry layer.
-        return
-    if sub_host == rev_host:
-        raise ValueError(
-            "BOLTZ_SUBMARINE_API_URL and BOLTZ_REVERSE_API_URL share "
-            f"hostname {sub_host!r}; on-chain pipelines require distinct "
-            "operators"
-        )
+
+    entries: tuple[OperatorEntry, ...]
+    source: RegistrySource
+    error: str | None = None
+
+    @property
+    def verified(self) -> bool:
+        return self.source in ("signed", "override")
+
+    def by_id(self, operator_id: str | None) -> OperatorEntry | None:
+        if not operator_id:
+            return None
+        for entry in self.entries:
+            if entry.operator_id == operator_id:
+                return entry
+        return None
+
+    def enabled(self, direction: str | None = None) -> list[OperatorEntry]:
+        """Entries enabled for new swaps, in registry order, optionally
+        only those supporting ``direction``."""
+        return [e for e in self.entries if e.enabled_for_new_swaps and (direction is None or e.supports(direction))]
+
+
+_REGISTRY_STATE_CACHE: dict[tuple[Any, ...], RegistryState] = {}
+
+
+def _mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _registry_state_cache_key() -> tuple[Any, ...]:
+    override = (settings.swap_providers_override or "").strip()
+    if override:
+        return ("override", override)
+    reg = Path(settings.anonymize_boltz_operator_registry_path)
+    sig = Path(settings.anonymize_registry_sig_path)
+    sig_asc = sig.with_suffix(sig.suffix + ".asc")
+    return (
+        "file",
+        str(reg),
+        _mtime(reg),
+        str(sig),
+        _mtime(sig),
+        _mtime(sig_asc),
+        tuple(settings.anonymize_registry_release_key_fingerprints_list),
+        bool(settings.anonymize_registry_require_threshold_sig),
+        int(settings.anonymize_registry_threshold_k),
+        tuple(settings.anonymize_registry_threshold_sig_paths_list),
+    )
+
+
+def _compute_registry_state() -> RegistryState:
+    override = (settings.swap_providers_override or "").strip()
+    if override:
+        try:
+            entries = load_operator_registry("SWAP_PROVIDERS_OVERRIDE", text=override)
+        except RegistryLoadError as exc:
+            return RegistryState((), "invalid", str(exc))
+        return RegistryState(tuple(entries), "override" if entries else "empty")
+    try:
+        entries = load_signed_operator_registry()
+    except RegistrySignatureError as exc:
+        try:
+            unverified = load_operator_registry()
+        except RegistryLoadError as load_exc:
+            return RegistryState((), "invalid", str(load_exc))
+        return RegistryState(tuple(unverified), "unverified", str(exc))
+    except RegistryLoadError as exc:
+        return RegistryState((), "invalid", str(exc))
+    return RegistryState(tuple(entries), "signed" if entries else "empty")
+
+
+def load_registry_state() -> RegistryState:
+    """The current provider registry. Never raises.
+
+    Cached per (override, file paths, file mtimes, trusted keys), so a
+    signature check runs once per change rather than on every call.
+    """
+    key = _registry_state_cache_key()
+    cached = _REGISTRY_STATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    state = _compute_registry_state()
+    _REGISTRY_STATE_CACHE.clear()
+    _REGISTRY_STATE_CACHE[key] = state
+    return state
+
+
+def reset_registry_state_cache() -> None:
+    """Forget the cached registry state (tests, or after a config change)."""
+    _REGISTRY_STATE_CACHE.clear()
 
 
 # The
@@ -1002,10 +1058,9 @@ __all__ = [
     "make_create_swap_request",
     "canonicalize_operator_url",
     "assert_operators_distinct",
-    "assert_url_pair_distinct",
     "resolve_operator_url_from_registry",
-    "resolve_submarine_leg_url",
-    "resolve_reverse_leg_url",
-    "assert_distinct_leg_urls_configured",
-    "has_distinct_legs_configured",
+    "distinct_operators_available",
+    "RegistryState",
+    "load_registry_state",
+    "SWAP_DIRECTIONS",
 ]

@@ -185,19 +185,14 @@ class Settings(BaseSettings):
     # endpoints return.
     outbound_max_response_bytes: int = 1_000_000
 
-    # ── Boltz Exchange ──
-    boltz_api_url: str = "https://api.boltz.exchange/v2"
-    boltz_onion_url: str = "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2"
-    # Distinct-operator splitting. When non-empty
-    # these override the shared ``boltz_api_url`` / ``boltz_onion_url``
-    # for the two anonymize-stack legs so a single-operator
-    # compromise can't see both sides of the swap. Leaving them
-    # empty falls back to the shared URL (single-operator
-    # deployment).
-    boltz_submarine_api_url: str = ""
-    boltz_submarine_onion_url: str = ""
-    boltz_reverse_api_url: str = ""
-    boltz_reverse_onion_url: str = ""
+    # ── Swap services (Boltz-compatible providers) ──
+    # Which providers the wallet and Anonymize use comes from the signed
+    # registry ``app/services/anonymize/operators.json`` (see
+    # ``app/services/swap_providers.py``). ``SWAP_PROVIDERS_OVERRIDE`` is a
+    # JSON list in the registry's own format; when set it is used instead
+    # of the signed file (logged at startup). For installs that run their
+    # own provider, and for development before a registry change is signed.
+    swap_providers_override: str = ""
     boltz_use_tor: bool = True
     boltz_fallback_clearnet: bool = False
     # Max MPP parts for the Boltz swap LN payment. >1 lets LND split the
@@ -795,7 +790,7 @@ class Settings(BaseSettings):
     # feature runs in a privacy-strict configuration; operators tune via
     # environment variables (case-insensitive, ``ANONYMIZE_*``).
     anonymize_enabled: bool = False
-    anonymize_min_sat: int = 50_000
+    anonymize_min_sat: int = 100_000
     anonymize_max_sat: int = 10_000_000
     # Ceiling on the combined percentage + miner fee the wallet tolerates
     # on the egress reverse-swap leg. The on-chain amount the operator
@@ -827,12 +822,9 @@ class Settings(BaseSettings):
     # Comma-separated 33-byte hex pubkeys.
     anonymize_peer_blocklist: str = ""
 
-    # distinct-operator splitting for on-chain pipelines.
-    # (``boltz_submarine_api_url`` / ``boltz_reverse_api_url`` are
-    # declared above in the BOLT 12 Gateway / anonymize-stack section.)
-
-    # amount binning. JSON list-of-int or comma-separated.
-    anonymize_amount_bins_sat: str = "50000,100000,250000,500000,1000000,2000000,5000000"
+    # amount binning. JSON list-of-int or comma-separated. A bin is only
+    # offered when the enabled swap providers' live limits fit it.
+    anonymize_amount_bins_sat: str = "100000,250000,500000,1000000,2000000"
     # reverse-leg MPP K range.
     anonymize_reverse_mpp_chunks: int = 3  # legacy; coerced to range
     anonymize_reverse_mpp_chunks_range_min: int = 2

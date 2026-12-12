@@ -489,7 +489,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
             )
             raise RuntimeError(f"Database unreachable at startup: {e}") from e
 
-    # Recover any pending Boltz swaps from previous run.
+    # Say where the swap providers come from (signed registry, the
+    # SWAP_PROVIDERS_OVERRIDE, or neither). Never raises.
+    try:
+        from app.services.swap_providers import log_registry_state_at_startup
+
+        log_registry_state_at_startup()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not read the swap provider registry: %s", e)
+
+    # Recover any pending swaps from the previous run. Each swap goes to its
+    # own provider; one that does not answer only fails its own swaps.
     #
     # We run the recovery *synchronously* in lifespan with a
     # bounded budget so we don't depend on Celery being up: a
@@ -504,10 +514,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
 
         try:
             await _asyncio.wait_for(_run_recover_swaps(), timeout=60.0)
-            logger.info("Boltz swap recovery completed at startup.")
+            logger.info("Swap recovery completed at startup.")
         except _asyncio.TimeoutError:
             logger.warning(
-                "Boltz swap recovery exceeded 60s startup budget — "
+                "Swap recovery exceeded 60s startup budget; "
                 "remaining swaps will be picked up by the periodic "
                 "recovery task."
             )
@@ -520,7 +530,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
         from app.tasks.boltz_tasks import recover_boltz_swaps
 
         recover_boltz_swaps.delay()
-        logger.info("Scheduled Boltz swap recovery task.")
+        logger.info("Scheduled swap recovery task.")
     except Exception as e:
         logger.warning("Could not schedule swap recovery (Celery may not be running): %s", e)
 
@@ -1473,7 +1483,7 @@ async def metrics(request: Request) -> str:
                         )
                     )
                 ).scalar() or 0
-                lines.append("# HELP agent_wallet_pending_swaps Boltz swaps awaiting completion.")
+                lines.append("# HELP agent_wallet_pending_swaps Swaps awaiting completion.")
                 lines.append("# TYPE agent_wallet_pending_swaps gauge")
                 lines.append(f"agent_wallet_pending_swaps {int(pending_swaps)}")
             except Exception:  # noqa: BLE001

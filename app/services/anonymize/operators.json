@@ -1,26 +1,35 @@
 [
   {
-    "operator_id": "boltz-canonical",
-    "onion": "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2",
+    "operator_id": "satsrouting",
+    "display_name": "SATS Routing",
+    "onion": "http://w2mqd2fcbgiop7oyxoes2ozmdnvgon22oipj7vzh2rquepf7cxauauad.onion/v2",
     "public_key_hex": "",
-    "attested_min_24h_volume_satoshis": 200000000,
-    "clearnet_fallback": "https://api.boltz.exchange/v2",
-    "last_audit_date": "2026-05-19"
+    "attested_min_24h_volume_satoshis": 2000000,
+    "clearnet_fallback": "https://satsrouting.exchange/v2",
+    "last_audit_date": "2026-12-12",
+    "enabled_for_new_swaps": true,
+    "directions": ["reverse", "submarine"]
   },
   {
     "operator_id": "middleway",
+    "display_name": "Middle Way",
     "onion": "http://middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2",
     "public_key_hex": "",
     "attested_min_24h_volume_satoshis": 2000000,
     "clearnet_fallback": "https://api.middle-way.space/v2",
-    "last_audit_date": "2026-05-19"
+    "last_audit_date": "2026-05-19",
+    "enabled_for_new_swaps": true,
+    "directions": ["reverse", "submarine"]
   },
   {
-    "operator_id": "eldamar",
-    "onion": "http://mnyazp2duhs3jewqzw7g6vv44g73ijiujdmk5z6js72fn3epybup2yqd.onion/v2",
+    "operator_id": "boltz-canonical",
+    "display_name": "Boltz",
+    "onion": "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2",
     "public_key_hex": "",
-    "attested_min_24h_volume_satoshis": 1000000,
-    "clearnet_fallback": "https://boltz-api.eldamar.icu/v2",
-    "last_audit_date": "2026-05-19"
+    "attested_min_24h_volume_satoshis": 200000000,
+    "clearnet_fallback": "https://api.boltz.exchange/v2",
+    "last_audit_date": "2026-05-19",
+    "enabled_for_new_swaps": false,
+    "directions": ["reverse", "submarine"]
   }
 ]
