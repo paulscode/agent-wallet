@@ -431,5 +431,7 @@ def test_start_sh_plain_start_removes_orphan_containers() -> None:
     """Start (up -d) also stops containers of services the stack no longer
     has, such as the old Liquid ones."""
     text = _START_SH.read_text(encoding="utf-8")
-    ups = [ln for ln in text.splitlines() if "docker compose" in ln and " up " in ln and not ln.strip().startswith("info")]
+    ups = [
+        ln for ln in text.splitlines() if "docker compose" in ln and " up " in ln and not ln.strip().startswith("info")
+    ]
     assert ups and all("--remove-orphans" in ln for ln in ups)

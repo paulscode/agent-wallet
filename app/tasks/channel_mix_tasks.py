@@ -643,9 +643,7 @@ def _bootstrap_flag_stuck_if_waiting(run: ChannelMixRun, entry: dict[str, Any], 
         since = since.replace(tzinfo=timezone.utc)
     if (now - since).total_seconds() >= BOOTSTRAP_STUCK_MINUTES * 60:
         if what == "a swap service":
-            run.error_message = f"Round {entry.get('round_index')}: " + _NO_SWAP_SERVICE_NOTE.format(
-                what="its swap"
-            )
+            run.error_message = f"Round {entry.get('round_index')}: " + _NO_SWAP_SERVICE_NOTE.format(what="its swap")
             return
         run.error_message = (
             f"Round {entry.get('round_index')}: {what} is taking longer than "

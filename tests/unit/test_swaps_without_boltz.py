@@ -486,7 +486,11 @@ def _lockup_txid() -> str:
         ([{"txid": "LOCKUP", "value_sats": 99_000, "confirmed": False}], None, "waiting for the lockup to confirm"),
         ([{"txid": "LOCKUP", "value_sats": 99_000}], None, "waiting for the lockup to confirm"),  # no field: wait
         ([{"txid": "LOCKUP", "value_sats": 70_000, "confirmed": True}], None, "no unspent lockup"),  # short-funded
-        ([{"txid": "ff" * 32, "value_sats": 99_000, "confirmed": True}], None, "no unspent lockup"),  # not the tx we'd spend
+        (
+            [{"txid": "ff" * 32, "value_sats": 99_000, "confirmed": True}],
+            None,
+            "no unspent lockup",
+        ),  # not the tx we'd spend
         ([], None, "no unspent lockup"),  # made up, or already refunded
         (None, "electrum down", "cannot check the lockup"),
     ],

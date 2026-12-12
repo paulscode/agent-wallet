@@ -415,9 +415,7 @@ async def refund_lockup(
         await db.commit()
         logger.warning("Swap lockup refund %s: broadcast of %s failed: %s", swap.boltz_swap_id, txid, send_err)
         return None, "the refund is signed and recorded but could not be broadcast; try again shortly to re-send it"
-    return await _mark_refunded(
-        db, swap, txid=txid, mode=mode, refund_address=refund_address, lockup_txid=target_txid
-    )
+    return await _mark_refunded(db, swap, txid=txid, mode=mode, refund_address=refund_address, lockup_txid=target_txid)
 
 
 async def _mark_refunded(
