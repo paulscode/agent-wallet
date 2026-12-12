@@ -61,7 +61,9 @@ def upgrade() -> None:
             UNION
             SELECT reverse_swap_id FROM anonymize_session WHERE reverse_swap_id IS NOT NULL
         )
-        OR (fee_percentage = '0' AND miner_fee_sats = 0 AND status = 'created')
+        -- status::text: compare as text, not as the enum (see the
+        -- source_kind note below).
+        OR (fee_percentage = '0' AND miner_fee_sats = 0 AND status::text = 'created')
         """
     )
     op.execute(
@@ -87,7 +89,10 @@ def upgrade() -> None:
         WHERE managed_by IS NULL
           AND id IN (
               SELECT boltz_swap_id FROM braiins_deposit_sessions
-              WHERE source_kind = 'ext_lightning' AND boltz_swap_id IS NOT NULL
+              -- As text: on a fresh install every migration runs in one
+              -- transaction, and PostgreSQL refuses an enum value added
+              -- earlier in that transaction (ext_lightning, 030).
+              WHERE source_kind::text = 'ext_lightning' AND boltz_swap_id IS NOT NULL
           )
         """
     )
