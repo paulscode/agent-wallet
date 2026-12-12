@@ -148,12 +148,7 @@ async def record_operator_outlier(
 
 
 async def is_operator_degraded(db: AsyncSession, operator_id: str) -> bool:
-    """True iff the operator is currently flagged ``degraded``.
-
-    The pair sampler consults this predicate via
-    ``operators.sample_operator_pair(... excluded_ids=...)`` to skip
-    degraded operators.
-    """
+    """True iff the operator is currently flagged ``degraded``."""
     row = await get_operator_health(db, operator_id)
     return bool(row and row.degraded)
 

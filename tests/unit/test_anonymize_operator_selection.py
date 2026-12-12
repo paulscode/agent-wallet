@@ -1029,3 +1029,36 @@ def test_bins_outside_default_range_not_offered_without_live_limits(_clean_cache
         assert bin_is_offered(registry, 2_000_000, onchain=onchain)
         assert not bin_is_offered(registry, 5_000_000, onchain=onchain)
         assert not bin_is_offered(registry, 50_000, onchain=onchain)
+
+
+# ── pins honour the direction; no non-fitting reverse fallback ───────
+
+
+def test_reverse_pin_on_submarine_only_operator_is_ignored(monkeypatch, _clean_cache) -> None:
+    """A reverse pin naming an operator that offers only submarine swaps is
+    ignored: the default rule picks a reverse operator that offers it."""
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "subonly")
+    registry = [_op("subonly", directions=("submarine",)), _op("both")]
+    chain = _compute_chain(registry, 250_000)
+    assert chain.reverse.operator_id == "both"
+    assert chain.primary is not None and chain.primary.operator_id == "subonly"
+
+
+def test_submarine_pin_on_reverse_only_operator_is_ignored(monkeypatch, _clean_cache) -> None:
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "a")
+    monkeypatch.setattr(settings, "anonymize_submarine_operator_primary", "revonly")
+    registry = [_op("a"), _op("revonly", directions=("reverse",)), _op("b")]
+    chain = _compute_chain(registry, 250_000)
+    assert chain.primary is not None
+    assert chain.primary.operator_id == "b"
+
+
+def test_default_reverse_never_falls_back_to_one_that_does_not_fit(monkeypatch, _clean_cache) -> None:
+    """When no reverse operator's known limits admit the bin, no chain is
+    built (it used to fall back to a reverse operator that cannot take the
+    swap)."""
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    _put_limits("small", "reverse", 2_000, 2_000_000)
+    _put_limits("tiny", "reverse", 2_000, 1_000_000)
+    with pytest.raises(RuntimeError, match="fits"):
+        _compute_chain([_op("small"), _op("tiny")], 5_000_000)

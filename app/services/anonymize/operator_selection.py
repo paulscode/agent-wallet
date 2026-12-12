@@ -193,12 +193,6 @@ def _capacity_supports_bin(
     return True
 
 
-def _cached_pair_info_max(operator_id: str) -> int | None:
-    """The cached reverse-pair ``maximal`` for ``operator_id``, or None."""
-    limits = _cached_pair_limits(operator_id, "reverse")
-    return limits[1] if limits is not None else None
-
-
 def _cached_pair_limits(operator_id: str, direction: str) -> tuple[int | None, int | None] | None:
     """Read ``payload['BTC']['BTC']['limits']`` (``minimal``, ``maximal``)
     from the quote-cache entry for ``operator_id`` and ``direction``.
@@ -410,6 +404,28 @@ def effective_operator_pin(env_name: str, enabled: list[OperatorEntry]) -> str:
     return ""
 
 
+def _directional_pin(env_name: str, enabled: list[OperatorEntry], direction: str) -> str:
+    """:func:`effective_operator_pin`, and the pinned operator offers
+    ``direction``; a pin naming one that does not is ignored (warned once),
+    so the slot falls back to the default rule."""
+    value = effective_operator_pin(env_name, enabled)
+    if not value:
+        return ""
+    entry = _resolve_by_id(enabled, value)
+    if entry is not None and entry.supports(direction):
+        return value
+    key = (env_name, f"{value}:{direction}")
+    if key not in _WARNED_STALE_PINS:
+        _WARNED_STALE_PINS.add(key)
+        logger.warning(
+            "%s=%s names an operator that does not offer %s swaps; ignoring it (the default rule picks that slot)",
+            env_name,
+            value,
+            direction,
+        )
+    return ""
+
+
 def _compute_chain(
     registry: list[OperatorEntry],
     bin_amount_sat: int | None = None,
@@ -426,10 +442,11 @@ def _compute_chain(
     """
     enabled = [e for e in registry if e.enabled_for_new_swaps]
 
-    # Pins naming an operator that is not enabled are ignored (warned).
-    cfg_reverse = effective_operator_pin("ANONYMIZE_REVERSE_OPERATOR", enabled)
-    cfg_primary = effective_operator_pin("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", enabled)
-    cfg_secondary = effective_operator_pin("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", enabled)
+    # Pins naming an operator that is not enabled, or one that does not
+    # offer the pinned direction, are ignored (warned).
+    cfg_reverse = _directional_pin("ANONYMIZE_REVERSE_OPERATOR", enabled, "reverse")
+    cfg_primary = _directional_pin("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", enabled, "submarine")
+    cfg_secondary = _directional_pin("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", enabled, "submarine")
 
     # Step 1 — reverse pick.
     reverse: OperatorEntry | None
@@ -445,8 +462,9 @@ def _compute_chain(
         if pinned_submarine:
             revs = [e for e in revs if e.operator_id not in pinned_submarine] or revs
         if bin_amount_sat is not None:
-            fitting = [e for e in revs if operator_fits(e, "reverse", bin_amount_sat)]
-            revs = fitting or revs
+            # Only an operator whose live limits admit the bin (cache miss:
+            # assumed to fit); never fall back to one known not to fit.
+            revs = [e for e in revs if operator_fits(e, "reverse", bin_amount_sat)]
 
             def _leaves_submarine(rev: OperatorEntry) -> bool:
                 return any(
@@ -459,7 +477,10 @@ def _compute_chain(
         reverse_source = "default"
 
     if reverse is None:
-        raise RuntimeError("operator-selection: cannot compute reverse leg: no enabled reverse operator")
+        raise RuntimeError(
+            "operator-selection: cannot compute reverse leg: no enabled reverse operator"
+            + (f" fits {bin_amount_sat} sats" if bin_amount_sat is not None else "")
+        )
 
     # Step 2: submarine pick from the other enabled submarine operators.
     non_reverse = [e for e in enabled if e.operator_id != reverse.operator_id and e.supports("submarine")]

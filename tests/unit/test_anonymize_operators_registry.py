@@ -22,10 +22,8 @@ from pathlib import Path
 import pytest
 
 from app.services.anonymize.operators import (
-    OperatorEntry,
     RegistryLoadError,
     load_operator_registry,
-    sample_operator_pair,
 )
 
 _VALID_ENTRY_A = {
@@ -116,44 +114,3 @@ def test_missing_required_field_rejected(tmp_path: Path) -> None:
     p = _write_registry(tmp_path, [missing_pk])
     with pytest.raises(RegistryLoadError, match="malformed entry"):
         load_operator_registry(p)
-
-
-# ── sampler ──────────────────────────────────────────────────────────
-
-
-def _make_entry(suffix: str) -> OperatorEntry:
-    return OperatorEntry(
-        operator_id=f"boltz-{suffix}",
-        onion=f"{suffix}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion",
-        public_key_hex="02" + suffix.ljust(64, "0"),
-    )
-
-
-def test_sampler_returns_none_when_under_two_entries() -> None:
-    assert sample_operator_pair([]) is None
-    assert sample_operator_pair([_make_entry("a")]) is None
-
-
-def test_sampler_picks_distinct_pair() -> None:
-    a, b, c = _make_entry("a"), _make_entry("b"), _make_entry("c")
-    for _ in range(50):
-        pair = sample_operator_pair([a, b, c])
-        assert pair is not None
-        sub, rev = pair
-        assert sub.operator_id != rev.operator_id
-
-
-def test_sampler_excludes_degraded() -> None:
-    a, b, c = _make_entry("a"), _make_entry("b"), _make_entry("c")
-    for _ in range(20):
-        pair = sample_operator_pair([a, b, c], excluded_ids=frozenset({"boltz-c"}))
-        assert pair is not None
-        sub, rev = pair
-        assert sub.operator_id != "boltz-c"
-        assert rev.operator_id != "boltz-c"
-
-
-def test_sampler_returns_none_when_excluded_collapses_to_one() -> None:
-    a, b = _make_entry("a"), _make_entry("b")
-    out = sample_operator_pair([a, b], excluded_ids=frozenset({"boltz-b"}))
-    assert out is None  # only `a` remains, can't form a distinct pair

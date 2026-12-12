@@ -26,7 +26,6 @@ from app.services.anonymize.operators import (
     OperatorEntry,
     RegistrySignatureError,
     count_distinct_verifying_fingerprints,
-    load_operator_registry_dispatching,
     load_threshold_signed_operator_registry,
 )
 
@@ -279,59 +278,6 @@ def test_threshold_loader_returns_empty_when_no_registry(
         threshold_k=1,
     )
     assert out == []
-
-
-# ── load_operator_registry_dispatching ──────────────────────────────
-
-
-def test_dispatching_uses_at_least_one_when_flag_off(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(
-        settings,
-        "anonymize_registry_require_threshold_sig",
-        False,
-    )
-    reg, canonical = _write_registry(tmp_path)
-    sk, fp = _new_release_key()
-    sig = tmp_path / "operators.sig"
-    sig.write_bytes(sk.sign(canonical))
-    out = load_operator_registry_dispatching(
-        registry_path=str(reg),
-        signature_path=str(sig),
-        fingerprints=[fp],
-    )
-    assert len(out) == 1
-
-
-def test_dispatching_uses_threshold_when_flag_on(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(
-        settings,
-        "anonymize_registry_require_threshold_sig",
-        True,
-    )
-    monkeypatch.setattr(settings, "anonymize_registry_threshold_k", 2)
-    monkeypatch.setattr(
-        settings,
-        "anonymize_registry_threshold_sig_paths",
-        "",
-    )
-    reg, canonical = _write_registry(tmp_path)
-    sk, fp = _new_release_key()
-    _, fp2 = _new_release_key()
-    sig = tmp_path / "operators.sig"
-    sig.write_bytes(sk.sign(canonical))
-    with pytest.raises(RegistrySignatureError):
-        # Only 1 signature, threshold 2 → refuse.
-        load_operator_registry_dispatching(
-            registry_path=str(reg),
-            signature_path=str(sig),
-            fingerprints=[fp, fp2],
-        )
 
 
 # ── load_signed_operator_registry itself honors the threshold flag ──

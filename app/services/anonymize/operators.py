@@ -20,15 +20,12 @@ Which operators a session uses is decided elsewhere: on-chain sessions in
 operators, the reverse one at random among those whose limits fit), and
 Lightning-source sessions in :mod:`quote_builder` (the first enabled
 reverse operator, in registry order, whose limits fit the bin).
-``sample_operator_pair()`` is a uniform pair sampler kept for tests and
-tooling; session selection does not use it.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -296,37 +293,6 @@ def load_operator_registry(
     return out
 
 
-def sample_operator_pair(
-    registry: list[OperatorEntry],
-    *,
-    excluded_ids: frozenset[str] = frozenset(),
-) -> tuple[OperatorEntry, OperatorEntry] | None:
-    """Sample ``(submarine, reverse)`` ordered pair.
-
-    Returns ``None`` when fewer than 2 eligible operators are
-    available — single-operator deployments have a single-entry
-    registry, so this path is the common case. The orchestrator falls
-    back to
-    the legacy single-operator flow on ``None``.
-
-    The sample uses ``secrets.SystemRandom`` so that:
-    1. Operator pair selection is unpredictable to anyone not running
-       our process (denies a "predict the next pair after a
-       restart" attack).
-    2. The selection is uniform over the ordered-pair space, not just
-       over each operator independently.
-    """
-    eligible = [op for op in registry if op.operator_id not in excluded_ids]
-    if len(eligible) < 2:
-        return None
-    rng = secrets.SystemRandom()
-    submarine = rng.choice(eligible)
-    # Reverse must differ from submarine (distinct-host invariant).
-    reverse_candidates = [op for op in eligible if op.operator_id != submarine.operator_id]
-    reverse = rng.choice(reverse_candidates)
-    return submarine, reverse
-
-
 def canonicalize_operator_url(raw: str) -> str:
     """onion-canonicalization for operator-distinctness comparison.
 
@@ -374,33 +340,6 @@ def distinct_operators_available(state: "RegistryState | None" = None) -> bool:
     subs = st.enabled("submarine")
     revs = st.enabled("reverse")
     return any(s.operator_id != r.operator_id for s in subs for r in revs)
-
-
-def assert_operators_distinct(
-    submarine: OperatorEntry,
-    reverse: OperatorEntry,
-) -> None:
-    """Refuse a session whose two legs share an operator.
-
-    Two operators are "distinct" when:
-    1. Their ``operator_id`` differs (registry-level).
-    2. Their ``public_key_hex`` differs (signature-key-level — even
-       a malicious operator that publishes two ``operator_id`` rows
-       pointing at the same backend cannot share a signing key).
-    3. Their canonicalized onion hostnames differ.
-
-    Raises :class:`ValueError` on any collision. The orchestrator
-    routes the offending session to ``failed`` rather than admitting
-    a single-operator on-chain pipeline.
-    """
-    if submarine.operator_id == reverse.operator_id:
-        raise ValueError(f"submarine and reverse operators share operator_id {submarine.operator_id!r}")
-    if submarine.public_key_hex == reverse.public_key_hex:
-        raise ValueError("submarine and reverse operators share public_key_hex")
-    sub_host = canonicalize_operator_url(submarine.onion)
-    rev_host = canonicalize_operator_url(reverse.onion)
-    if sub_host and sub_host == rev_host:
-        raise ValueError(f"submarine and reverse operators share onion host {sub_host!r}")
 
 
 class RegistrySignatureError(RuntimeError):
@@ -748,7 +687,7 @@ def load_signed_operator_registry(
     wrapper transparently enforces the configured k-of-n threshold by
     delegating to :func:`load_threshold_signed_operator_registry`. This
     makes the threshold the *default* enforcement for every call site —
-    previously only the (unused) ``load_operator_registry_dispatching``
+    previously only an unused dispatching loader (since removed)
     honored the flag, so threshold mode was silently a no-op. (security
     review follow-up H3)
     """
@@ -944,32 +883,6 @@ def load_threshold_signed_operator_registry(
     return load_operator_registry(reg_p, text=canonical.decode("utf-8"))
 
 
-def load_operator_registry_dispatching(
-    *,
-    registry_path: str | None = None,
-    signature_path: str | None = None,
-    fingerprints: list[str] | None = None,
-) -> list[OperatorEntry]:
-    """Phase-aware loader: dispatches to threshold mode when the flag is on.
-
-    The orchestrator's startup invokes this helper so the at-least-one
-    vs. k-of-n choice is centralized at the config layer.
-    """
-    from app.core.config import settings as _settings
-
-    if _settings.anonymize_registry_require_threshold_sig:
-        return load_threshold_signed_operator_registry(
-            registry_path=registry_path,
-            signature_path=signature_path,
-            fingerprints=fingerprints,
-        )
-    return load_signed_operator_registry(
-        registry_path=registry_path,
-        signature_path=signature_path,
-        fingerprints=fingerprints,
-    )
-
-
 # ── Registry state (signed file, override, or unverified) ─────────
 
 RegistrySource = Literal["signed", "override", "unverified", "empty", "invalid"]
@@ -1142,10 +1055,8 @@ __all__ = [
     "load_signed_operator_registry",
     "verify_detached_signature",
     "verify_operator_api_response",
-    "sample_operator_pair",
     "make_create_swap_request",
     "canonicalize_operator_url",
-    "assert_operators_distinct",
     "resolve_operator_url_from_registry",
     "distinct_operators_available",
     "RegistryState",

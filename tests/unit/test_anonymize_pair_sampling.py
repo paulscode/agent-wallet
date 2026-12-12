@@ -146,41 +146,6 @@ def test_quote_binds_single_operator_id_when_only_one_registered(
     assert bound.get("reverse_operator_id") == "op-solo"
 
 
-def test_sample_operator_pair_library_primitive_distributes_uniformly() -> None:
-    """The in-quote
-    sampling code path is replaced by chain-based selection, but
-    :func:`sample_operator_pair` stays as a library primitive
-    available to future v2 reverse-leg-fallback work. Its uniformity
-    invariant must keep holding so that future selection logic
-    that wants randomization can rely on it.
-
-    This is the equivalent of the old
-    ``test_pair_sampling_is_uniformly_distributed_over_pairs`` —
-    rewritten to exercise the primitive directly instead of the
-    build_quote pathway (which no longer samples).
-    """
-    from collections import Counter
-
-    from app.services.anonymize.operators import (
-        OperatorEntry,
-        sample_operator_pair,
-    )
-
-    registry = [
-        OperatorEntry(operator_id=f"op-{i}", onion=f"{i}.onion", public_key_hex=f"0{i}" * 32) for i in range(1, 4)
-    ]
-    pair_counts: Counter[tuple[str, str]] = Counter()
-    for _ in range(120):
-        pair = sample_operator_pair(registry)
-        assert pair is not None
-        sub, rev = pair
-        pair_counts[(sub.operator_id, rev.operator_id)] += 1
-    # 3 operators → 6 ordered distinct pairs. Each pair should
-    # appear at least once over 120 draws (probability of any
-    # specific pair never appearing is (5/6)^120 ≈ 10^-9).
-    assert len(set(pair_counts.keys())) == 6
-
-
 def test_quote_binds_reverse_only_for_ln_source_with_multi_registry(
     monkeypatch,
     tmp_path,
