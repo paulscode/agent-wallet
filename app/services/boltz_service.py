@@ -88,6 +88,25 @@ MANAGED_BY_EXTERNAL_PAYER = "external_payer"
 # be asked (as opposed to answering that the lockup is wrong or missing).
 _LOCKUP_UNCHECKED = "cannot check the lockup on chain yet"
 
+# ``_pair_infos``: how long one provider may take to give its pair info, and
+# how long a provider that did not answer is then left out before it is
+# asked again.
+_PAIR_INFO_TIMEOUT_S = 10.0
+_PAIR_INFO_FAILURE_TTL_S = 60.0
+
+# Prefix of a ``_reverse_lockup_problem`` result meaning the lockup is there
+# in full but not yet in a block: the cooperative claim waits for it, without
+# an error, since a provider holding our preimage could replace (RBF) an
+# unconfirmed lockup after settling our payment.
+_LOCKUP_UNCONFIRMED = "waiting for the lockup to confirm"
+
+
+# In ``_create_reverse_swap_at``'s refusal of a created swap that costs more
+# than the fee shown; ``public_swap_error`` keys on it.
+_FEE_ABOVE_SHOWN_MARK = "sats shown; refusing"
+PUBLIC_FEE_CHANGED = "The swap fee changed since it was shown. Check the fee again."
+PUBLIC_TIP_UNKNOWN = "Could not check the chain tip. Try again."
+
 
 def public_swap_error(error: Optional[str]) -> Optional[str]:
     """The part of a swap-creation error that is safe and useful to show a
@@ -102,6 +121,13 @@ def public_swap_error(error: Optional[str]) -> Optional[str]:
     if error.startswith("No swap service"):
         head = error.split(" (", 1)[0].rstrip(".")
         return head + "."
+    # The created swap costs more than the fee the user was shown (at every
+    # provider tried): the quote is out of date.
+    if _FEE_ABOVE_SHOWN_MARK in error:
+        return PUBLIC_FEE_CHANGED
+    # The swap timeout could not be checked against the chain tip.
+    if "timeout_unchecked_tip_unknown" in error:
+        return PUBLIC_TIP_UNKNOWN
     return None
 
 
@@ -448,6 +474,11 @@ class BoltzSwapService:
         # ``stale=true`` flag rather than failing every withdrawal.
         self._pair_info_fresh: dict[str, tuple[dict, datetime]] = {}
         self._pair_info_stale: dict[str, dict] = {}
+        # Per-provider failure in ``_pair_infos`` (why, when): a provider
+        # that did not answer is not asked again for
+        # ``_PAIR_INFO_FAILURE_TTL_S``, so a dead onion does not stall every
+        # quote, create and plan.
+        self._pair_info_failed: dict[str, tuple[str, datetime]] = {}
         # Per-provider Tor circuit-skip backoff. If Tor connection attempts
         # to a provider have been failing we exponentially extend the window
         # in which we skip the Tor attempt entirely and go straight to
@@ -768,21 +799,36 @@ class BoltzSwapService:
         endpoints = new_swap_endpoints("reverse")
         if not endpoints:
             return [], why_no_providers("reverse")
-        results = await asyncio.gather(
-            *(self.get_reverse_pair_info(ep) for ep in endpoints),
-            return_exceptions=True,
-        )
+
+        async def _one(ep: ProviderEndpoint) -> tuple[Optional[dict], Optional[str]]:
+            # Each provider gets ``_PAIR_INFO_TIMEOUT_S``: one dead onion
+            # (retried for up to a minute inside ``_request``) must not
+            # hold up the answer from the others. A failure is remembered
+            # for ``_PAIR_INFO_FAILURE_TTL_S``.
+            failed = self._pair_info_failed.get(ep.provider_id)
+            if failed is not None and (_utc_now() - failed[1]).total_seconds() < _PAIR_INFO_FAILURE_TTL_S:
+                return None, failed[0]
+            try:
+                info, err = await asyncio.wait_for(self.get_reverse_pair_info(ep), timeout=_PAIR_INFO_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                info, err = None, f"no answer within {_PAIR_INFO_TIMEOUT_S:g} s"
+            except Exception as exc:  # noqa: BLE001
+                info, err = None, str(exc)
+            if err or not info:
+                err = err or "no answer"
+            elif info.get("stale"):
+                info, err = None, "only a stale answer"
+            if err:
+                self._pair_info_failed[ep.provider_id] = (err, _utc_now())
+                return None, err
+            self._pair_info_failed.pop(ep.provider_id, None)
+            return info, None
+
+        results = await asyncio.gather(*(_one(ep) for ep in endpoints))
         out: list[tuple[ProviderEndpoint, Optional[dict], str]] = []
-        for ep, res in zip(endpoints, results):
-            if isinstance(res, BaseException):
-                out.append((ep, None, f"not answering ({res})"))
-                continue
-            info, err = res
+        for ep, (info, err) in zip(endpoints, results):
             if err or not info:
                 out.append((ep, None, f"not answering ({err})"))
-                continue
-            if info.get("stale"):
-                out.append((ep, None, "not answering"))
                 continue
             problem = _fee_ceiling_problem(info)
             if problem is not None:
@@ -1113,7 +1159,7 @@ class BoltzSwapService:
         if max_total_fee_sats is not None and charged > int(max_total_fee_sats):
             return None, (
                 f"{name} reverse swap would cost {charged:,} sats, above the {int(max_total_fee_sats):,} "
-                "sats shown; refusing"
+                + _FEE_ABOVE_SHOWN_MARK
             )
 
         # Fairness band: the on-chain amount the provider will lock up must
@@ -1842,7 +1888,12 @@ class BoltzSwapService:
         return None, f"lockup tx unavailable from the swap service ({err}) and from the chain ({chain_err})"
 
     async def _reverse_lockup_problem(
-        self, swap: BoltzSwap, lockup_hex: Optional[str], *, require_full_amount: bool = True
+        self,
+        swap: BoltzSwap,
+        lockup_hex: Optional[str],
+        *,
+        require_full_amount: bool = True,
+        require_confirmed: Optional[bool] = None,
     ) -> Optional[str]:
         """Why the wallet must not reveal this swap's preimage yet, or ``None``.
 
@@ -1857,7 +1908,15 @@ class BoltzSwapService:
         asked. ``require_full_amount=False`` (the fallback claim) accepts any
         unspent value: by then our payment may already be settled, and what
         is in the lockup is better claimed than left.
+
+        ``require_confirmed`` (default: the same as ``require_full_amount``,
+        so on for the cooperative claim, off for the fallback claim) also
+        wants the lockup output in a block. Until then the provider could
+        take our preimage, settle our payment and replace its lockup; the
+        result then starts with ``_LOCKUP_UNCONFIRMED`` and the claim waits.
         """
+        if require_confirmed is None:
+            require_confirmed = require_full_amount
         address = swap.boltz_lockup_address
         if not address:
             return "swap has no lockup address"
@@ -1875,11 +1934,16 @@ class BoltzSwapService:
             except Exception as exc:  # noqa: BLE001
                 return f"lockup transaction does not parse: {exc}"
         expected = max(1, int(swap.onchain_amount_sats or 0)) if require_full_amount else 1
+        unconfirmed = False
         for utxo in utxos:
             if txid is not None and str(utxo.get("txid") or "") != txid:
                 continue
             if int(utxo.get("value_sats") or 0) >= expected:
-                return None
+                if not require_confirmed or utxo.get("confirmed") is True:
+                    return None
+                unconfirmed = True
+        if unconfirmed:
+            return f"{_LOCKUP_UNCONFIRMED} (at least 1 confirmation before the claim)"
         return (
             f"the chain shows no unspent lockup of at least {expected} sats"
             + (f" from {txid}" if txid else "")
@@ -2436,6 +2500,12 @@ class BoltzSwapService:
                     await db.commit()
                     return swap, lockup_err
                 lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+                if lockup_problem and lockup_problem.startswith(_LOCKUP_UNCONFIRMED):
+                    # Not an error: the claim runs on a later tick, once the
+                    # lockup has a confirmation.
+                    logger.info("Swap %s: %s", swap.boltz_swap_id, lockup_problem)
+                    await db.commit()
+                    return swap, None
                 if lockup_problem:
                     logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)
                     await db.commit()

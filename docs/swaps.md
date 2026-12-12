@@ -16,9 +16,14 @@ A reverse swap (Lightning to on-chain) goes like this:
 2. The swap service returns a hold invoice plus a Taproot lockup script.
 3. The wallet pays the invoice over Lightning.
 4. The swap service publishes a lockup transaction to that address.
-5. The wallet co-signs a cooperative Musig2 claim with the swap service
-   (or, if the service does not cooperate, spends the script path
-   itself) and sweeps the funds to your destination address.
+5. Once the lockup has at least one confirmation, the wallet co-signs a
+   cooperative Musig2 claim with the swap service (or, if the service does
+   not cooperate, spends the script path itself) and sweeps the funds to
+   your destination address. The cooperative claim hands the service the
+   preimage, which settles our Lightning payment, so it waits for the
+   lockup to be in a block: an unconfirmed lockup could be replaced
+   (RBF) after the payment settles. Reverse swaps are only accepted with at
+   least 24 blocks to their timeout, so there is room for that wait.
 
 The wallet can claim the lockup with its preimage, without the swap
 service, any time before the swap's timeout block. After the timeout
@@ -48,8 +53,9 @@ accept.
 For a new swap the wallet walks the services that are enabled for new
 swaps and support the direction (`reverse` for Lightning to on-chain,
 `submarine` for on-chain to Lightning), in registry order. It skips a
-service that does not answer, and a service whose live limits do not
-fit the amount, and uses the first one left. If none fits, the swap is
+service that does not answer (each gets 10 seconds; one that did not
+answer is left out for a minute before it is asked again), and a service
+whose live limits do not fit the amount, and uses the first one left. If none fits, the swap is
 refused with a message that gives the limit, for example "Amount
 12,000,000 sats is above the largest swap the swap services accept
 right now (10,000,000 sats)." An amount that falls between two
@@ -76,6 +82,11 @@ ceilings. Two rules keep the fee within what you agreed to:
   only within that bound), and refuses a created swap whose invoice less
   on-chain amount is above it, before paying. When no service qualifies,
   the swap is refused with the reason (the limits, or the fee shown).
+  Swaps nobody sees a fee for (the channel bootstrap's drains and seed
+  swaps) carry a bound too: 1.5 times the planner's estimate for the
+  amount (the highest percentage fee among the services that answer,
+  plus both on-chain legs at the high feerate, at least 1,500 sats for
+  those), never above the ceilings.
 
 The dashboard reads the limits from `GET /dashboard/api/cold-storage/fees`:
 `min` is the smallest minimum and `max` the largest maximum across the
@@ -224,7 +235,7 @@ transitions through these states. Every transition is appended to
 | `created`        | The swap service accepted the swap; hold invoice and lockup details persisted. |
 | `paying_invoice` | Celery worker has called LND `SendPaymentV2` on the hold invoice. |
 | `invoice_paid`   | Lightning HTLC settled into the swap service, which now owes us the lockup TX. |
-| `claiming`       | Lockup TX seen on-chain; cooperative Musig2 claim in flight. |
+| `claiming`       | Lockup TX seen on-chain; the cooperative Musig2 claim runs once it has a confirmation. |
 | `claimed`        | Claim TX broadcast. |
 | `completed`      | Claim TX has at least 1 confirmation. Funds are in your destination address. |
 | `failed`         | Unrecoverable error; see `error_message` and the audit chain. |
@@ -353,6 +364,7 @@ setup.
 | **A swap service acts maliciously** | Funds are locked in a Taproot output the wallet can spend by the script path without the service. The cooperative path is an optimization, not a trust assumption. |
 | **A swap service disappears** | The swap row has what the script-path claim or refund needs, and the lockup transaction can be read from the chain (see "Recovery without the swap service"). |
 | **Tampered provider list** | `operators.json` is used for new swaps only when its signature verifies against the pinned release key; otherwise the wallet makes no new swaps unless you set `SWAP_PROVIDERS_OVERRIDE` yourself. |
+| **Lockup replaced after the preimage is out** | The cooperative claim (which reveals the preimage to the service) runs only when the wallet's own chain backend shows the lockup output, in full, with at least 1 confirmation. Until then the swap waits in `claiming`, without an error. Anonymize's claim waits the same way. |
 | **Lockup TX paid the wrong address** | Before claiming, the wallet verifies via the chain backend that a vout in the lockup TX actually pays the address the service committed to during swap creation (`_tx_pays_address`). |
 | **Sensitive material on disk** | `preimage_hex` and `claim_private_key_hex` are encrypted at rest with Fernet (key derived from `SECRET_KEY`). Loss of `SECRET_KEY` means in-flight swaps cannot be claimed cooperatively, but the script path still works. |
 | **Worker crash mid-swap** | A `recover_boltz_swaps` Celery beat task plus a synchronous startup pass requeue any swap in a non-terminal state. Status history records every transition for after-the-fact reconciliation. |

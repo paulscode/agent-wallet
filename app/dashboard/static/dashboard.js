@@ -848,6 +848,10 @@ document.addEventListener('alpine:init', () => {
         swapQuoteErrorAmount: 0,
         swapQuoteLoading: false,
         _swapQuoteAt: 0,
+        // The limits (/cold-storage/fees): a failed load is retried every
+        // SWAP_QUOTE_RETRY_MS while a swap dialog is open.
+        swapLimitsLoading: false,
+        _swapLimitsRetryTimer: null,
         _swapQuoteTimer: null,
         _swapQuoteRetryTimer: null,
         _swapQuoteSeq: 0,
@@ -1025,11 +1029,14 @@ document.addEventListener('alpine:init', () => {
         // Submarine swap lockups that still hold funds (GET
         // /swap-lockups); one banner each with a refund action.
         swapLockups: [],
-        // swap_id -> true while its refund request runs.
+        // What the last check could not ask the chain backend about.
+        swapLockupsError: '',
+        // Keyed by ``swapLockupKey(item)`` (one item per lockup output):
+        // true while its refund request runs.
         swapLockupBusy: {},
-        // swap_id -> result or error text shown under its banner.
+        // Result or error text shown under its banner.
         swapLockupNotes: {},
-        // swap_id -> refund txid once a refund went out.
+        // Refund txid once a refund went out from this page.
         swapLockupRefundTxids: {},
 
         // ── Onboarding wizard ──
@@ -1416,9 +1423,22 @@ document.addEventListener('alpine:init', () => {
             this._swapQuoteTimer = null;
             this._cancelSwapQuoteRetry();
             const a = Math.floor(Number(amount) || 0);
-            if (!(a > 0)) return;
+            if (!this._swapQuoteWanted(a)) return;
             if (this.swapQuote.amount_sats === a && Date.now() - this._swapQuoteAt < 60000) return;
             this._swapQuoteTimer = setTimeout(() => { this.fetchSwapQuote(a); }, 400);
+        },
+        /** Whether a quote for ``amount`` is worth asking for: the limits
+         *  are loaded and the amount is inside them (outside, the limit
+         *  message says why, and no quote would qualify). */
+        _swapQuoteWanted(amount) {
+            const a = Math.floor(Number(amount) || 0);
+            return a > 0 && this.boltzFeesUsable && a >= this.boltzFees.min && a <= this.boltzFees.max;
+        },
+        /** Forget when the quote on screen was fetched, so the next
+         *  start fetches it again and compares (after a refused swap,
+         *  which may have been refused because the fee changed). */
+        _invalidateSwapQuote() {
+            this._swapQuoteAt = 0;
         },
         /** Fetch the quote for ``amount``. A later request wins. */
         async fetchSwapQuote(amount) {
@@ -1473,6 +1493,7 @@ document.addEventListener('alpine:init', () => {
             this._swapQuoteRetryTimer = null;
             if (!this._swapQuoteDialogOpen()) return;
             if (this.swapQuoteErrorAmount !== amount) return;
+            if (!this._swapQuoteWanted(amount)) return;
             this.fetchSwapQuote(amount);
         },
         /** The "retry" link next to a quote error. */
@@ -6388,6 +6409,9 @@ document.addEventListener('alpine:init', () => {
             this.coldLoading = false;
         },
         async fetchBoltzFees() {
+            this._cancelSwapLimitsRetry();
+            this.swapLimitsLoading = true;
+            let failed = false;
             try {
                 const fees = await this.api('GET', '/cold-storage/fees');
                 this.boltzFees = fees || { min: Infinity, max: -Infinity };
@@ -6399,12 +6423,48 @@ document.addEventListener('alpine:init', () => {
                 // from a response that no longer holds.
                 this.boltzFees = { min: Infinity, max: -Infinity };
                 this.boltzFeesError = (e && e.message) || '';
+                failed = true;
             }
+            this.swapLimitsLoading = false;
             // Drives the inbound wizard's three-state form. Set
             // *after* the try/catch so the inbound dialog can
             // distinguish "still loading" (flag false) from
             // "fetch failed" (flag true, fees still at sentinel).
             this._boltzFeesFetched = true;
+            // Failed: ask again by itself while a swap dialog is open, so
+            // it is not blocked until it is reopened.
+            if (failed) {
+                this._swapLimitsRetryTimer = setTimeout(() => { this._retrySwapLimitsIfOpen(); }, SWAP_QUOTE_RETRY_MS);
+            }
+        },
+        _cancelSwapLimitsRetry() {
+            if (this._swapLimitsRetryTimer) clearTimeout(this._swapLimitsRetryTimer);
+            this._swapLimitsRetryTimer = null;
+        },
+        _retrySwapLimitsIfOpen() {
+            this._swapLimitsRetryTimer = null;
+            if (!this._swapQuoteDialogOpen()) return;
+            this.retrySwapLimits();
+        },
+        /** Load the limits again (the timed retry and the "retry" link),
+         *  then carry on as the open dialog does after its first load. */
+        async retrySwapLimits() {
+            if (this.swapLimitsLoading) return;
+            await this.fetchBoltzFees();
+            if (!this.boltzFeesUsable) return;
+            if (this.showColdStorage) this._scheduleSwapQuote(this.coldBoltzAmount);
+            if (this.showInboundCapacity) {
+                this._maybePrefillInboundAmount();
+                this._scheduleSwapQuote(this.inboundAmountSats);
+            }
+            if (this.showChannelInbound) {
+                this._ciMaybePrefillAmount();
+                this._scheduleSwapQuote(this.ciAmountSats);
+            }
+        },
+        /** Whether the "retry" link next to a limits error shows. */
+        get swapLimitsRetryable() {
+            return this._boltzFeesFetched && !this.boltzFeesUsable && !this.swapLimitsLoading;
         },
         async fetchSwapHistory() {
             try {
@@ -6444,6 +6504,9 @@ document.addEventListener('alpine:init', () => {
                 this.coldStep = 'progress';
                 this.startSwapPoll();
             } catch (e) {
+                // A refusal may be "the fee changed": the next try must
+                // check a fresh quote, not send the one shown.
+                this._invalidateSwapQuote();
                 this.coldResultData = { success: false, error: e.message };
                 this.coldStep = 'result';
             }
@@ -8709,6 +8772,7 @@ document.addEventListener('alpine:init', () => {
                     this._startInboundPoller();
                 }
             } catch (e) {
+                this._invalidateSwapQuote();
                 this.inboundError = e.message || 'Could not add receive capacity. Please try again.';
             }
             this.inboundLoading = false;
@@ -9187,6 +9251,7 @@ document.addEventListener('alpine:init', () => {
                     this._startCiPoller();
                 }
             } catch (e) {
+                this._invalidateSwapQuote();
                 this.ciError = e.message || 'Could not start the transfer. Please try again.';
                 // Backend ships ``suggested_amount_sats`` on the
                 // insufficient-balance rejection so the UI can offer a
@@ -9582,19 +9647,34 @@ document.addEventListener('alpine:init', () => {
                 const data = await this.api('GET', '/swap-lockups');
                 const items = (data && Array.isArray(data.items)) ? data.items : [];
                 this.swapLockups = items;
+                this.swapLockupsError = (data && data.error) || '';
                 if (items.length) this.$nextTick(() => this.initIcons());
             } catch (_e) {
                 // Leave the last list in place; the next poll retries.
             }
         },
 
+        /** One banner per lockup output: a second deposit to the same
+         *  address is its own item. */
+        swapLockupKey(item) {
+            return item.swap_id + ':' + (item.lockup_txid || '');
+        },
+
         swapLockupText(item) {
-            const amount = this.formatSats(item.amount_sats) + ' sats';
+            const n = Number(item.amount_sats) || 0;
+            const amount = n === 1 ? '1 sat is' : this.formatSats(n) + ' sats are';
             if (item.timeout_block_height === null || item.timeout_block_height === undefined) {
-                return amount + ' are in a swap lockup.';
+                return amount + ' in a swap lockup.';
             }
-            return amount + ' are in a swap lockup, refundable from block '
+            return amount + ' in a swap lockup, refundable from block '
                 + Number(item.timeout_block_height).toLocaleString() + '.';
+        },
+
+        /** Shown when the last check could not ask the chain backend about
+         *  every lockup (those are left out until the next check). */
+        get swapLockupsErrorText() {
+            if (!this.swapLockupsError) return '';
+            return 'Some swap lockups could not be checked: ' + this.swapLockupsError + '. The next check asks again.';
         },
 
         swapLockupDetail(item) {
@@ -9606,23 +9686,31 @@ document.addEventListener('alpine:init', () => {
         },
 
         swapLockupIsBusy(item) {
-            return !!this.swapLockupBusy[item.swap_id];
+            return !!this.swapLockupBusy[this.swapLockupKey(item)];
         },
 
         swapLockupNote(item) {
-            return this.swapLockupNotes[item.swap_id] || '';
+            return this.swapLockupNotes[this.swapLockupKey(item)] || '';
+        },
+
+        /** The refund txid of this output: sent from this page, or
+         *  recorded on the server and still waiting to confirm (after a
+         *  reload). */
+        _swapLockupRefundTxid(item) {
+            return this.swapLockupRefundTxids[this.swapLockupKey(item)]
+                || (item.refund_pending ? (item.refund_txid || '') : '');
         },
 
         swapLockupIsRefunded(item) {
-            return !!this.swapLockupRefundTxids[item.swap_id];
+            return !!this.swapLockupRefundTxids[this.swapLockupKey(item)] || !!item.refund_pending;
         },
 
         swapLockupCanRefund(item) {
-            return !this.swapLockupBusy[item.swap_id] && !this.swapLockupRefundTxids[item.swap_id];
+            return !this.swapLockupIsBusy(item) && !this.swapLockupIsRefunded(item);
         },
 
         swapLockupRefundTxUrl(item) {
-            return this.mempoolTxUrl(this.swapLockupRefundTxids[item.swap_id] || '');
+            return this.mempoolTxUrl(this._swapLockupRefundTxid(item));
         },
 
         /** Refund one lockup to a new wallet address. The banner stays,
@@ -9630,21 +9718,23 @@ document.addEventListener('alpine:init', () => {
          *  spent. */
         async refundSwapLockup(item) {
             const id = item.swap_id;
+            const key = this.swapLockupKey(item);
             if (!this.swapLockupCanRefund(item)) return;
-            this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [id]: true });
-            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [id]: '' });
+            this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [key]: true });
+            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [key]: '' });
             let note = '';
             try {
-                const data = await this.api('POST', '/swap-lockups/' + encodeURIComponent(id) + '/refund');
+                const query = item.lockup_txid ? '?lockup_txid=' + encodeURIComponent(item.lockup_txid) : '';
+                const data = await this.api('POST', '/swap-lockups/' + encodeURIComponent(id) + '/refund' + query);
                 const txid = (data && data.refund_txid) || '';
-                this.swapLockupRefundTxids = Object.assign({}, this.swapLockupRefundTxids, { [id]: txid });
+                this.swapLockupRefundTxids = Object.assign({}, this.swapLockupRefundTxids, { [key]: txid });
                 note = 'Refund sent to a new wallet address. It shows in your on-chain balance once it confirms.';
             } catch (e) {
                 note = (e && e.message) || 'The refund failed.';
             } finally {
-                this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [id]: false });
+                this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [key]: false });
             }
-            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [id]: note });
+            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [key]: note });
             this.$nextTick(() => this.initIcons());
         },
 

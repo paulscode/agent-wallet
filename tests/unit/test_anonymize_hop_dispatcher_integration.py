@@ -2384,12 +2384,19 @@ def lockup_chain(monkeypatch):
     from app.services.anonymize import chain_egress as _ce
 
     monkeypatch.setattr(_settings, "bitcoin_network", "bitcoin")
-    state = {"seen": True, "err": None, "tip": 900}
+    state = {"seen": True, "confirmed": True, "err": None, "tip": 900}
 
     async def _confs(txid, **_):
         if state["err"]:
             return None, state["err"]
-        return {"txid": txid, "seen": state["seen"], "confirmed": False, "confirmations": 0, "block_height": None}, None
+        confirmed = state["seen"] and state["confirmed"]
+        return {
+            "txid": txid,
+            "seen": state["seen"],
+            "confirmed": confirmed,
+            "confirmations": 1 if confirmed else 0,
+            "block_height": 899 if confirmed else None,
+        }, None
 
     async def _tip(**_):
         return state["tip"], None
@@ -2413,6 +2420,7 @@ async def test_lockup_that_pays_in_full_with_time_left_is_claimable(lockup_chain
         (171_500, _LOCKUP_ADDR, {}, {}, "less than"),  # short-funded lockup
         (245_000, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", {}, {}, "does not pay"),
         (245_000, _LOCKUP_ADDR, {"seen": False}, {}, "does not know"),  # made-up lockup
+        (245_000, _LOCKUP_ADDR, {"confirmed": False}, {}, "not confirmed"),  # replaceable until mined
         (245_000, _LOCKUP_ADDR, {"err": "tor down"}, {}, "cannot confirm"),
         (245_000, _LOCKUP_ADDR, {"tip": 995}, {}, "blocks left"),  # too close to the timeout
         (245_000, _LOCKUP_ADDR, {}, {"timeout_block_height": None}, "no timeout"),

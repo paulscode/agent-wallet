@@ -29,7 +29,7 @@ from app.core.validation import ONCHAIN_TX_VBYTE_ESTIMATE, validate_bitcoin_addr
 from app.models.api_key import APIKey
 from app.services.audit_service import log_action
 from app.services.boltz_recovery import classify_recovery_state
-from app.services.boltz_service import boltz_service, public_swap_error
+from app.services.boltz_service import PUBLIC_FEE_CHANGED, boltz_service, public_swap_error
 from app.services.swap_providers import provider_display_name
 
 logger = logging.getLogger(__name__)
@@ -365,7 +365,7 @@ async def _initiate_swap_inner(
         )
         public = public_swap_error(error)
         if public is not None:
-            status_code = 400 if public.startswith("Amount ") else 503
+            status_code = 400 if public.startswith("Amount ") or public == PUBLIC_FEE_CHANGED else 503
             raise HTTPException(status_code=status_code, detail=public)
         raise HTTPException(status_code=502, detail=sanitize_upstream_error(error, "Swap"))
     assert swap is not None

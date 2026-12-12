@@ -579,17 +579,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
     # Submarine swap lockups that still hold funds: log them now so an
     # operator sees them on the first start after an upgrade; the dashboard
     # shows each with a refund action. Celery repeats this every 10 minutes.
-    try:
+    # In the background: a slow chain backend must not hold up startup.
+    async def _startup_lockup_check() -> None:
         import asyncio as _asyncio
 
-        from app.tasks.boltz_tasks import _run_check_submarine_lockups
-
         try:
+            from app.tasks.boltz_tasks import _run_check_submarine_lockups
+
             await _asyncio.wait_for(_run_check_submarine_lockups(), timeout=30.0)
         except _asyncio.TimeoutError:
             logger.warning("Swap lockup check exceeded its 30s startup budget; the periodic task repeats it.")
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Swap lockup check at startup failed: %s", e)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Swap lockup check at startup failed: %s", e)
+
+    # Kept referenced until it ends (the event loop holds tasks weakly).
+    _startup_lockup_check_task = asyncio.create_task(_startup_lockup_check(), name="startup-lockup-check")
 
     # BOLT 12 runtime — best-effort start (no-op if disabled).
     from app.services.bolt12.runtime import (

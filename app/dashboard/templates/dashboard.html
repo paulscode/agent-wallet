@@ -1372,9 +1372,11 @@
 
                 <!-- ═══ FUNDS IN A SWAP LOCKUP ═══
                      One banner per submarine swap whose lockup address still
-                     holds an unspent output (GET /swap-lockups). Refund sends
-                     it to a new wallet address. Logic lives in dashboard.js. -->
-                <template x-for="item in swapLockups" :key="item.swap_id">
+                     holds an unspent output (GET /swap-lockups), one per
+                     output. Refund sends it to a new wallet address. Logic
+                     lives in dashboard.js. -->
+                <p x-show="swapLockupsErrorText" class="w-full text-xs text-neon-yellow bg-neon-yellow/5 border border-neon-yellow/30 rounded-lg px-5 py-2" x-text="swapLockupsErrorText"></p>
+                <template x-for="item in swapLockups" :key="swapLockupKey(item)">
                     <div class="w-full bg-neon-yellow/10 border border-neon-yellow/40 rounded-lg px-5 py-3">
                         <div class="flex items-start justify-between gap-3 flex-wrap">
                             <span class="flex items-start gap-3">
@@ -1393,7 +1395,7 @@
                                 <span x-show="swapLockupIsBusy(item)" class="text-xs text-gray-400">Refunding…</span>
                                 <a x-show="swapLockupIsRefunded(item)" :href="swapLockupRefundTxUrl(item)"
                                    target="_blank" rel="noopener noreferrer"
-                                   class="text-xs text-neon-cyan hover:text-white">Refund transaction</a>
+                                   class="text-xs text-neon-cyan hover:text-white">Refund pending: view transaction</a>
                             </span>
                         </div>
                         <p x-show="swapLockupNote(item)" class="text-xs text-gray-300 mt-2" x-text="swapLockupNote(item)"></p>
@@ -6089,7 +6091,8 @@
                             <div class="flex-1 min-w-0">
                                 <p class="text-xs text-neon-pink" x-text="swapLimitsUnavailableText"></p>
                                 <p class="text-[11px] text-neon-pink/80 mt-1">
-                                    Please try again in a few minutes.
+                                    Asked again every 15 seconds.
+                                    <button type="button" class="underline hover:text-white ml-1" x-show="swapLimitsRetryable" @click="retrySwapLimits()">retry</button>
                                 </p>
                             </div>
                         </div>
@@ -6478,7 +6481,8 @@
                                 <i data-lucide="alert-circle" class="w-4 h-4 text-neon-pink shrink-0 mt-0.5"></i>
                                 <div class="flex-1 min-w-0">
                                     <p class="text-xs text-neon-pink" x-text="swapLimitsUnavailableText"></p>
-                                    <p class="text-[11px] text-neon-pink/80 mt-1">Please try again in a few minutes.</p>
+                                    <p class="text-[11px] text-neon-pink/80 mt-1">Asked again every 15 seconds.
+                                    <button type="button" class="underline hover:text-white ml-1" x-show="swapLimitsRetryable" @click="retrySwapLimits()">retry</button></p>
                                 </div>
                             </div>
                         </template>
@@ -7436,7 +7440,8 @@
                              they are not loaded, say so (Review Swap stays
                              disabled) rather than showing a made-up range. -->
                         <template x-if="!boltzFeesUsable">
-                            <p class="text-[10px] text-gray-500 mt-1" x-text="swapLimitsUnavailableText"></p>
+                            <p class="text-[10px] text-gray-500 mt-1"><span x-text="swapLimitsUnavailableText"></span>
+                            <button type="button" class="underline hover:text-white ml-1" x-show="swapLimitsRetryable" @click="retrySwapLimits()">retry</button></p>
                         </template>
                         <template x-if="coldBoltzAmountBelowMin()">
                             <p class="text-[10px] text-neon-pink mt-1" x-text="coldBoltzLimitError"></p>

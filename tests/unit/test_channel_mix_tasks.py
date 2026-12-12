@@ -29,6 +29,20 @@ from app.models.channel_mix_run import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _fixed_automated_swap_fee_bound(monkeypatch, request):
+    """The fee bound for automated swaps reads live fees; a fixed one here
+    (its own tests are marked ``real_fee_bound``)."""
+    if request.node.get_closest_marker("real_fee_bound"):
+        return
+    from app.tasks import channel_mix_tasks as cmix
+
+    async def _bound(amount_sats):
+        return 4_321
+
+    monkeypatch.setattr(cmix, "_automated_swap_fee_bound", _bound)
+
+
 class _FakeLnd:
     """Drives ``_open_one_channel`` deterministically per-pubkey.
 
@@ -635,3 +649,75 @@ class TestRecoverChannelMixRuns:
 
         assert result == {"recovered": 0}
         mock_delay.assert_not_called()
+
+
+# ── automated swaps: fee bound ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_fee_bound
+async def test_automated_swap_fee_bound_follows_the_planner_estimate(monkeypatch) -> None:
+    """The bound is the planner's estimate for the amount (highest live
+    percentage plus both on-chain legs at the high feerate) x 1.5, and never
+    above the global ceilings, so a provider declaring a large miner fee
+    cannot take a big share of a small drain."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.core.config import settings
+    from app.services.boltz_service import fee_cap_sats
+    from app.tasks import channel_mix_tasks as cmix
+
+    boltz = MagicMock()
+    boltz.get_reverse_pair_info = AsyncMock(
+        return_value=(
+            {"providers": [{"fees_percentage": 0.1}, {"fees_percentage": 0.5}]},
+            None,
+        )
+    )
+    fees = MagicMock()
+    fees.get_recommended_fees = AsyncMock(return_value=({"fastestFee": 10}, None))
+    monkeypatch.setattr("app.services.boltz_service.boltz_service", boltz)
+    monkeypatch.setattr("app.services.mempool_fee_service.mempool_fee_service", fees)
+
+    # 0.5% of 200,000 = 1,000; 300 vB at 10 sat/vB = 3,000; x 1.5.
+    assert await cmix._automated_swap_fee_bound(200_000) == 6_000
+    # Far below the global ceiling a provider could otherwise charge.
+    assert fee_cap_sats(200_000) > 20_000
+
+    # Low fees: the miner allowance does not drop below its floor.
+    fees.get_recommended_fees = AsyncMock(return_value=({"fastestFee": 1}, None))
+    assert await cmix._automated_swap_fee_bound(200_000) == int((1_000 + 1_500) * 1.5)
+
+    # Never above the ceilings.
+    monkeypatch.setattr(settings, "swap_max_miner_fee_sats", 0)
+    monkeypatch.setattr(settings, "swap_max_fee_percent", 0.5)
+    assert await cmix._automated_swap_fee_bound(200_000) == fee_cap_sats(200_000) == 1_000
+
+
+@pytest.mark.asyncio
+async def test_seed_swap_is_created_with_a_fee_bound(monkeypatch, db_session) -> None:
+    from app.tasks import channel_mix_tasks as cmix
+
+    seen = {}
+
+    class _FakeBoltz:
+        async def create_reverse_swap(self, db, **kwargs):
+            seen.update(kwargs)
+
+            class _Swap:
+                id = UUID("33333333-3333-3333-3333-333333333333")
+
+            return _Swap(), None
+
+    class _Lnd:
+        async def new_address(self, address_type="p2wkh"):
+            return {"address": "bcrt1qseed"}, None
+
+    monkeypatch.setattr("app.services.boltz_service.boltz_service", _FakeBoltz(), raising=False)
+    monkeypatch.setattr("app.services.lnd_service.lnd_service", _Lnd(), raising=False)
+    run = _two_channel_run()
+    entry = dict(run.channels[0])
+    entry.update({"open_state": "open_active", "seed_state": "queued", "expected_inbound_seed_sats": 150_000})
+    run.channels[0] = entry
+    await cmix._seed_one_channel(db_session, run, 0)
+    assert seen["invoice_amount_sats"] == 150_000 and seen["max_total_fee_sats"] == 4_321

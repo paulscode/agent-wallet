@@ -33,8 +33,8 @@ Backfill:
   (``start.sh`` moves a non-default ``BOLTZ_API_URL`` there on upgrade), or
   ``BOLTZ_API_URL`` if it is still set, or ``LEGACY_BOLTZ_ONION_URL`` (a
   non-default ``BOLTZ_ONION_URL``) when the install used Tor for Boltz
-  (``BOLTZ_USE_TOR`` not false; without Tor it made its swaps over
-  clearnet).
+  (``BOLTZ_USE_TOR`` not false and ``LND_TOR_PROXY`` set, as 0.4.21
+  required; otherwise it made its swaps over clearnet).
 * Anonymize rows whose session recorded no operator for that leg were made
   at the leg's pinned onion: ``LEGACY_BOLTZ_REVERSE_ONION_URL`` /
   ``LEGACY_BOLTZ_SUBMARINE_ONION_URL`` (``start.sh`` moves non-default
@@ -83,10 +83,11 @@ def _env_url(*names: str) -> str | None:
 
 
 def boltz_used_tor() -> bool:
-    """Whether the 0.4.x install sent its Boltz traffic through Tor
-    (``BOLTZ_USE_TOR``, true unless set to a false value)."""
+    """Whether the 0.4.x install sent its Boltz traffic through Tor: it did
+    when ``BOLTZ_USE_TOR`` was not set to a false value *and*
+    ``LND_TOR_PROXY`` was set (0.4.21 needed both to use the onion)."""
     value = (os.environ.get("BOLTZ_USE_TOR") or "").strip().strip("'\"").strip().lower()
-    return value not in ("false", "0", "no", "off")
+    return value not in ("false", "0", "no", "off") and bool(_env_url("LND_TOR_PROXY"))
 
 
 def wallet_rows_url() -> str:

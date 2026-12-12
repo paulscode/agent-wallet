@@ -414,11 +414,13 @@ class _CapturingBoltz:
         invoice_amount_sats,
         destination_address,
         outgoing_chan_id=None,
+        max_total_fee_sats=None,
     ):
         self.calls += 1
         self.last = {
             "amount": invoice_amount_sats,
             "outgoing_chan_id": outgoing_chan_id,
+            "max_total_fee_sats": max_total_fee_sats,
         }
         if self.error:
             return None, self.error
@@ -461,6 +463,12 @@ def _swap_limits_answering(monkeypatch):
         return (BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS, BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
 
     monkeypatch.setattr(cmix, "_bootstrap_swap_limits", _limits)
+
+    # The fee bound for automated swaps reads live fees; a fixed one here.
+    async def _bound(amount_sats):
+        return 4_321
+
+    monkeypatch.setattr(cmix, "_automated_swap_fee_bound", _bound)
 
 
 class TestBootstrapExecutor:
@@ -778,7 +786,14 @@ class TestBootstrapExecutor:
 
         class _FakeBoltz:
             async def create_reverse_swap(
-                self, db, *, api_key_id, invoice_amount_sats, destination_address, outgoing_chan_id=None
+                self,
+                db,
+                *,
+                api_key_id,
+                invoice_amount_sats,
+                destination_address,
+                outgoing_chan_id=None,
+                max_total_fee_sats=None,
             ):
                 captured["outgoing_chan_id"] = outgoing_chan_id
                 captured["amount"] = invoice_amount_sats
@@ -1188,6 +1203,8 @@ class TestBootstrapSizingAndStops:
             await cmix._advance_bootstrap_round(s, run, 0)
         # drainable = 400000 - 4000 - 1000 - 0 = 395000; /1.03 → 383495
         assert boltz.last["amount"] == int(395_000 / 1.03)
+        # An automated swap carries a fee bound (P6).
+        assert boltz.last["max_total_fee_sats"] == 4_321
 
     @pytest.mark.asyncio
     async def test_awaiting_funds_times_out_to_stopped(self, monkeypatch, session_factory):
@@ -1303,6 +1320,59 @@ class TestBootstrapBoltzMinStop:
         assert row.state == ChannelMixRunState.COMPLETE
         assert row.channels == []
         assert any("practical limit" in w for w in row.warnings)
+
+
+# ─── No swap service answering: say so, not "fees are low" ───────
+
+
+class TestBootstrapNoSwapServiceNote:
+    def test_round_waiting_on_a_swap_service_says_none_answers(self):
+        from datetime import timedelta
+
+        from app.tasks import channel_mix_tasks as cmix
+
+        run = _bootstrap_run()
+        entry = {"round_index": 2, "waiting_since": (cmix._utc_now() - timedelta(days=1)).isoformat()}
+        run.channels = [entry]
+        cmix._bootstrap_flag_stuck_if_waiting(run, entry, 0, "a swap service")
+        assert run.error_message.startswith("Round 2: No swap service is answering")
+        assert "fees" not in run.error_message
+        # A confirmation wait keeps its own wording.
+        cmix._bootstrap_flag_stuck_if_waiting(run, entry, 0, "the channel open")
+        assert "taking longer than expected to confirm" in run.error_message
+
+    @pytest.mark.asyncio
+    async def test_between_rounds_no_swap_service_is_noted_then_cleared(self, monkeypatch, session_factory):
+        from datetime import timedelta
+
+        from app.tasks import channel_mix_tasks as cmix
+
+        async def _none():
+            return None
+
+        monkeypatch.setattr(cmix, "_bootstrap_swap_limits", _none)
+        lnd = _BootLnd(confirmed=300_000)
+        _patch_ctx_and_lnd(monkeypatch, session_factory, lnd)
+        async with session_factory() as s:
+            run = _bootstrap_run()
+            s.add(run)
+            await s.commit()
+            await s.refresh(run)
+            await cmix._bootstrap_maybe_start_round(s, run)
+            assert run.channels == [] and run.error_message is None
+            since = (cmix._utc_now() - timedelta(days=1)).isoformat()
+            cmix._set_bootstrap_param(run, "swap_service_waiting_since", since)
+            await cmix._bootstrap_maybe_start_round(s, run)
+            assert run.error_message == cmix._NO_SWAP_SERVICE_NOTE.format(what="the next round")
+            assert "fees" not in run.error_message
+
+            async def _limits():
+                return (BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS, BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS)
+
+            monkeypatch.setattr(cmix, "_bootstrap_swap_limits", _limits)
+            await cmix._bootstrap_maybe_start_round(s, run)
+            assert run.error_message is None
+            assert not (run.bootstrap_params or {}).get("swap_service_waiting_since")
 
 
 # ─── Recover beat (§8) ────────────────────────────────────────────

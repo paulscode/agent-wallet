@@ -482,9 +482,15 @@ def _lockup_txid() -> str:
 @pytest.mark.parametrize(
     ("utxos", "err", "expect"),
     [
-        ([{"txid": "LOCKUP", "value_sats": 99_000}], None, None),
-        ([{"txid": "LOCKUP", "value_sats": 70_000}], None, "no unspent lockup"),  # short-funded
-        ([{"txid": "ff" * 32, "value_sats": 99_000}], None, "no unspent lockup"),  # not the tx we'd spend
+        ([{"txid": "LOCKUP", "value_sats": 99_000, "confirmed": True}], None, None),
+        ([{"txid": "LOCKUP", "value_sats": 99_000, "confirmed": False}], None, "waiting for the lockup to confirm"),
+        ([{"txid": "LOCKUP", "value_sats": 99_000}], None, "waiting for the lockup to confirm"),  # no field: wait
+        ([{"txid": "LOCKUP", "value_sats": 70_000, "confirmed": True}], None, "no unspent lockup"),  # short-funded
+        (
+            [{"txid": "ff" * 32, "value_sats": 99_000, "confirmed": True}],
+            None,
+            "no unspent lockup",
+        ),  # not the tx we'd spend
         ([], None, "no unspent lockup"),  # made up, or already refunded
         (None, "electrum down", "cannot check the lockup"),
     ],
@@ -529,6 +535,51 @@ async def test_no_cooperative_claim_until_the_lockup_checks_out(db_session):
         txid, retry_err = await svc.retry_cooperative_claim(db_session, swap)
     claim.assert_not_called()
     assert "no unspent lockup" in err and txid is None and "no unspent lockup" in retry_err
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_chain_lookups
+async def test_an_unconfirmed_lockup_waits_without_an_error(db_session):
+    """The cooperative claim hands the provider our preimage. On a lockup
+    still in the mempool it could settle our payment and then replace the
+    lockup, so the claim waits for a confirmation: no claim, no error."""
+    svc = BoltzSwapService()
+    swap = _row(status=SwapStatus.CLAIMING, boltz_lockup_address="bcrt1plockup", onchain_amount_sats=99_000)
+    db_session.add(swap)
+    await db_session.commit()
+    fee_svc = MagicMock()
+    fee_svc.get_address_utxos = AsyncMock(
+        return_value=([{"txid": _lockup_txid(), "value_sats": 99_000, "confirmed": False}], None)
+    )
+    fee_svc.optional_verify_tx = AsyncMock(return_value=None)
+    with (
+        patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc),
+        patch.object(
+            svc,
+            "get_swap_status_from_boltz",
+            new_callable=AsyncMock,
+            return_value=("transaction.mempool", {"status": "transaction.mempool"}, None),
+        ),
+        patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=(_LOCKUP_HEX, None)),
+        patch.object(svc, "cooperative_claim", new_callable=AsyncMock) as claim,
+    ):
+        got, err = await svc.advance_swap(db_session, swap)
+        claim.assert_not_called()
+        assert err is None and got.status == SwapStatus.CLAIMING and not got.error_message
+        # The operator's retry button says why instead of claiming.
+        txid, retry_err = await svc.retry_cooperative_claim(db_session, swap)
+        assert txid is None and "confirm" in retry_err
+        claim.assert_not_called()
+        # The fallback claim (no provider) does not wait for a confirmation.
+        assert await svc._reverse_lockup_problem(swap, _LOCKUP_HEX, require_full_amount=False) is None
+        # Confirmed: the cooperative claim runs.
+        fee_svc.get_address_utxos = AsyncMock(
+            return_value=([{"txid": _lockup_txid(), "value_sats": 99_000, "confirmed": True}], None)
+        )
+        claim.return_value = ("cd" * 32, None)
+        got, err = await svc.advance_swap(db_session, swap)
+    claim.assert_awaited_once()
+    assert err is None and got.status == SwapStatus.CLAIMED
 
 
 @pytest.mark.asyncio

@@ -52,7 +52,19 @@ async def test_empty_install_needs_nothing(db_session) -> None:
     # column and table are already gone, and the report says so.
     assert report.blinding_seed_count is None
     assert report.residual_output_count is None
+    # Run after the upgrade, it says so instead of "safe to upgrade".
+    assert report.already_upgraded
+    text = mod.render(report)
+    assert "safe to upgrade" not in text and "already upgraded" in text
+
+
+def test_before_the_upgrade_it_says_safe_to_upgrade() -> None:
+    mod = _load()
+    report = mod.LiquidReport(blinding_seed_count=0, residual_output_count=0)
+    assert not report.already_upgraded
     assert "safe to upgrade" in mod.render(report)
+    report.dwell_sessions.append(("s1", "awaiting_liquid_dwell"))
+    assert "needs a look before upgrading" in mod.render(report)
 
 
 @pytest.mark.asyncio

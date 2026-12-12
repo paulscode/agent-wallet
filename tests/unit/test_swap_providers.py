@@ -255,6 +255,16 @@ def test_migration_constants_match_known_providers() -> None:
     assert KNOWN_PROVIDER_URLS["boltz-canonical"][1] == mod.BOLTZ_CLEARNET_URL
 
 
+def test_every_shipped_provider_is_known() -> None:
+    """A swap whose provider later leaves the signed list still has its
+    onion and clearnet addresses: every shipped provider is in the known
+    list with the same URLs."""
+    text = (Path(__file__).resolve().parents[2] / "app/services/anonymize/operators.json").read_text()
+    for e in json.loads(text):
+        onion, clearnet, _name = KNOWN_PROVIDER_URLS[e["operator_id"]]
+        assert (onion, clearnet) == (e["onion"], e["clearnet_fallback"])
+
+
 # ── existing swaps keep their provider ───────────────────────────────
 
 
@@ -380,6 +390,7 @@ async def test_failover_skips_dead_provider_and_limit_misfit(monkeypatch, two_pr
     router.down.clear()
     svc._pair_info_fresh.clear()
     svc._pair_info_stale.clear()
+    svc._pair_info_failed.clear()
     router.limits["a.test"] = (2_000, 2_000_000)
     router.limits["b.test"] = (100_000, 10_000_000)
     seen.clear()
@@ -399,6 +410,49 @@ async def test_failover_skips_dead_provider_and_limit_misfit(monkeypatch, two_pr
     with patch.object(svc, "_create_reverse_swap_at", side_effect=_at_fail_a):
         swap, err = await svc.create_reverse_swap(db_session, uuid4(), 1_000_000, "bcrt1qdest")
     assert err is None and seen == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_provider_is_cut_off_and_then_left_out_for_a_minute(monkeypatch, two_providers) -> None:
+    """One dead onion (retried for up to a minute inside ``_request``) must
+    not stall every quote: each provider gets a few seconds, and one that
+    did not answer is not asked again for a minute."""
+    import asyncio
+    from datetime import timedelta
+
+    from app.services import boltz_service as bs
+
+    monkeypatch.setattr(bs, "_PAIR_INFO_TIMEOUT_S", 0.05)
+    router = _Router()
+    svc = _service(router)
+    real = svc.get_reverse_pair_info
+    asked: list[str] = []
+
+    async def _pair(ep=None):
+        asked.append(ep.provider_id)
+        if ep.provider_id == "a":
+            await asyncio.sleep(30)
+        return await real(ep)
+
+    monkeypatch.setattr(svc, "get_reverse_pair_info", _pair)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    infos, err = await svc._pair_infos()
+    assert loop.time() - started < 5
+    assert err is None
+    assert [(ep.provider_id, info is not None) for ep, info, _why in infos] == [("a", False), ("b", True)]
+    assert "no answer within" in infos[0][2]
+
+    # Within the minute: a is not asked again.
+    infos, _err = await svc._pair_infos()
+    assert asked == ["a", "b", "b"] and infos[0][1] is None
+
+    # After it: a is asked again.
+    why, at = svc._pair_info_failed["a"]
+    svc._pair_info_failed["a"] = (why, at - timedelta(seconds=61))
+    svc._pair_info_fresh.clear()
+    await svc._pair_infos()
+    assert asked.count("a") == 2
 
 
 @pytest.mark.asyncio
@@ -896,3 +950,27 @@ def test_wallet_uses_tor_defined_once() -> None:
     from app.services import boltz_service, swap_providers
 
     assert boltz_service.wallet_uses_tor is swap_providers.wallet_uses_tor
+
+
+@pytest.mark.asyncio
+async def test_created_swap_above_the_fee_shown_and_unknown_tip_get_public_messages(
+    monkeypatch, two_providers, db_session
+) -> None:
+    """A created swap that costs more than shown, and a swap timeout that
+    could not be checked, tell the user what to do instead of the generic
+    "Swap service error"."""
+    from app.services.boltz_service import PUBLIC_FEE_CHANGED, PUBLIC_TIP_UNKNOWN, public_swap_error
+
+    svc = _service(_Router())
+
+    async def _above_shown(db, endpoint, pair_info, **kw):
+        return None, f"{endpoint.display_name} reverse swap would cost 3,000 sats, above the 2,000 sats shown; refusing"
+
+    with patch.object(svc, "_create_reverse_swap_at", side_effect=_above_shown):
+        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest", max_total_fee_sats=5_000)
+    assert swap is None and err.startswith("Swap creation failed at every swap service")
+    assert public_swap_error(err) == PUBLIC_FEE_CHANGED
+
+    err = "Swap creation failed at every swap service (A: A reverse lockup address failed verification: timeout_unchecked_tip_unknown)"
+    assert public_swap_error(err) == PUBLIC_TIP_UNKNOWN
+    assert public_swap_error("Swap creation failed at every swap service (A: boom)") is None

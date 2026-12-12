@@ -203,6 +203,22 @@ get_env_unescaped() {
     printf '%s\n' "$val"
 }
 
+# ── Quote a value for .env ───────────────────────────────────────────
+# Single quotes (nothing inside is unescaped or expanded) unless the value
+# has a ' itself. Then double quotes with \ and " escaped, which
+# python-dotenv reads back as they were; unquoted, a " #" in the value
+# would start a comment and cut it short.
+dotenv_quote() {
+    local val="$1"
+    if [[ "$val" != *"'"* ]]; then
+        printf "'%s'\n" "$val"
+        return
+    fi
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    printf '"%s"\n' "$val"
+}
+
 # ══════════════════════════════════════════════════════════════════════
 # Setup: venv + dependencies
 # ══════════════════════════════════════════════════════════════════════
@@ -487,6 +503,10 @@ for line in lines:
         quote = body[0] if body[:1] in ("'", '"') and body.endswith(body[0]) and len(body) > 1 else ""
         inner = body[1:-1] if quote else body
         parts = [p for p in inner.split(",") if p.strip() and p.strip() != "liquid=9052"]
+        if not parts:
+            # Only liquid=9052 was listed: an empty value would not mean
+            # "the defaults", so drop the line and let the defaults apply.
+            continue
         line = "ANONYMIZE_TOR_SOCKS_PORTS=" + quote + ",".join(parts) + quote + ending
     out.append(line)
 tmp = path + ".tmp"
@@ -1116,12 +1136,10 @@ ${_legacy_key}=${_legacy_val}"
     _swap_max_fee="$(get_env SWAP_MAX_FEE_PERCENT "")"
     _swap_max_miner="$(get_env SWAP_MAX_MINER_FEE_SATS "")"
     if [[ -n "$_swap_override" ]]; then
-        if [[ "$_swap_override" == *"'"* ]]; then
-            warn "SWAP_PROVIDERS_OVERRIDE contains a single quote; written unquoted, check .env"
-            swap_settings_block="SWAP_PROVIDERS_OVERRIDE=${_swap_override}"
-        else
-            swap_settings_block="SWAP_PROVIDERS_OVERRIDE='${_swap_override}'"
+        if [[ "$_swap_override" == *"'"* && "$_swap_override" == *'${'* ]]; then
+            warn "SWAP_PROVIDERS_OVERRIDE contains ' and \${; it is written double-quoted, where \${ is expanded: check .env"
         fi
+        swap_settings_block="SWAP_PROVIDERS_OVERRIDE=$(dotenv_quote "$_swap_override")"
     fi
     if [[ -n "$_swap_max_fee" ]]; then
         swap_settings_block="${swap_settings_block:+${swap_settings_block}
@@ -1888,9 +1906,11 @@ start_service() {
             header "Starting Docker Compose"
             local -a compose_args
                     mapfile -t compose_args < <(_compose_files)
-            info "Running: docker compose ${compose_args[*]} up --build"
+            info "Running: docker compose ${compose_args[*]} up -d --build --remove-orphans"
             echo ""
-            docker compose "${compose_args[@]}" up -d --build
+            # --remove-orphans stops containers of services this stack no
+            # longer has (the old Liquid elementsd and electrs-liquid).
+            docker compose "${compose_args[@]}" up -d --build --remove-orphans
             echo ""
             echo -e "${DIM}  ─────────────────────────────────────${RESET}"
             echo ""

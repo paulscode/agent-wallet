@@ -280,6 +280,51 @@ async def _open_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: i
     await _audit_channel_open(db, run, entry, channel_idx, success=True)
 
 
+# Automated swaps (seed, bootstrap drain) have no user who saw a fee, so each
+# passes a bound from the planner's own estimate for the amount: the highest
+# percentage fee among the answering providers plus the two on-chain legs at
+# the high feerate (at least ``_AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS``), times
+# ``_AUTO_SWAP_FEE_BOUND_FACTOR``, never above the global ceilings. A provider
+# declaring a large miner fee then cannot take a big share of a small drain.
+_AUTO_SWAP_FEE_BOUND_FACTOR = 1.5
+_AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS = 1_500
+
+
+async def _automated_swap_fee_bound(amount_sats: int) -> int:
+    """The most an automated reverse swap of ``amount_sats`` may cost (the
+    ``max_total_fee_sats`` it is created with)."""
+    import math
+
+    from app.services.boltz_service import boltz_service, fee_cap_sats
+    from app.services.channel_mix_planner import (
+        BOOTSTRAP_SWAP_FEE_PCT,
+        FALLBACK_SAT_PER_VB,
+        bootstrap_swap_miner_fee_sats,
+    )
+
+    pct = BOOTSTRAP_SWAP_FEE_PCT
+    try:
+        info, err = await boltz_service.get_reverse_pair_info()
+        if info and not err:
+            providers = info.get("providers") or [info]
+            pct = max(float(p.get("fees_percentage", 0.0)) for p in providers) / 100.0
+    except Exception as exc:  # noqa: BLE001
+        logger.info("automated swap fee bound: no live percentage (%s); using the planner default", exc)
+    high = float(FALLBACK_SAT_PER_VB)
+    try:
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        fees, ferr = await mempool_fee_service.get_recommended_fees()
+        v = (fees or {}).get("fastestFee") if not ferr else None
+        if isinstance(v, (int, float)) and v > 0:
+            high = float(v)
+    except Exception:  # noqa: BLE001
+        pass
+    miner = max(bootstrap_swap_miner_fee_sats(high), _AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS)
+    estimate = math.ceil(int(amount_sats) * pct) + miner
+    return min(math.ceil(estimate * _AUTO_SWAP_FEE_BOUND_FACTOR), fee_cap_sats(int(amount_sats)))
+
+
 async def _seed_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: int) -> None:
     """Issue a Boltz reverse swap to seed inbound on this channel.
 
@@ -331,6 +376,7 @@ async def _seed_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: i
         invoice_amount_sats=amount,
         destination_address=destination,
         outgoing_chan_id=None,  # let LND pick; the channel that's most-loaded should win
+        max_total_fee_sats=await _automated_swap_fee_bound(amount),
     )
     if swap_err or swap_row is None:
         entry["seed_state"] = "seed_failed"
@@ -566,6 +612,14 @@ def _set_bootstrap_param(run: ChannelMixRun, key: str, value: Any) -> None:
     run.bootstrap_params = params
 
 
+# The note shown while no swap service answers (in a round, or between
+# rounds). Not about fees: nothing is waiting to confirm.
+_NO_SWAP_SERVICE_NOTE = (
+    "No swap service is answering right now, so {what} is waiting. It will "
+    "continue on its own once one answers; no action needed."
+)
+
+
 def _bootstrap_flag_stuck_if_waiting(run: ChannelMixRun, entry: dict[str, Any], idx: int, what: str) -> None:
     """Surface a non-fatal "taking longer than expected" note when a round
     has waited on a single confirmation past ``BOOTSTRAP_STUCK_MINUTES``.
@@ -588,11 +642,40 @@ def _bootstrap_flag_stuck_if_waiting(run: ChannelMixRun, entry: dict[str, Any], 
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     if (now - since).total_seconds() >= BOOTSTRAP_STUCK_MINUTES * 60:
+        if what == "a swap service":
+            run.error_message = f"Round {entry.get('round_index')}: " + _NO_SWAP_SERVICE_NOTE.format(what="its swap")
+            return
         run.error_message = (
             f"Round {entry.get('round_index')}: {what} is taking longer than "
             "expected to confirm — this can happen when fees are low. It will "
             "continue on its own; no action needed."
         )
+
+
+def _bootstrap_note_no_swap_service_between_rounds(run: ChannelMixRun, now: datetime) -> None:
+    """Between rounds, no swap service answers: after
+    ``BOOTSTRAP_STUCK_MINUTES`` say so (the next round waits for one)."""
+    from app.services.channel_mix_planner import BOOTSTRAP_STUCK_MINUTES
+
+    since_iso = (run.bootstrap_params or {}).get("swap_service_waiting_since")
+    if not since_iso:
+        _set_bootstrap_param(run, "swap_service_waiting_since", now.isoformat())
+        return
+    try:
+        since = datetime.fromisoformat(since_iso)
+    except (TypeError, ValueError):
+        return
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    if (now - since).total_seconds() >= BOOTSTRAP_STUCK_MINUTES * 60:
+        run.error_message = _NO_SWAP_SERVICE_NOTE.format(what="the next round")
+
+
+def _bootstrap_clear_no_swap_service_note(run: ChannelMixRun) -> None:
+    if (run.bootstrap_params or {}).get("swap_service_waiting_since"):
+        _set_bootstrap_param(run, "swap_service_waiting_since", None)
+    if run.error_message and run.error_message.startswith("No swap service is answering"):
+        run.error_message = None
 
 
 def _bootstrap_clear_waiting(run: ChannelMixRun, entry: dict[str, Any]) -> None:
@@ -1048,6 +1131,7 @@ async def _advance_bootstrap_round(db: AsyncSession, run: ChannelMixRun, idx: in
             invoice_amount_sats=drain,
             destination_address=destination,
             outgoing_chan_id=chan_id,  # pin the drain to the new channel
+            max_total_fee_sats=await _automated_swap_fee_bound(drain),
         )
         if swap_err or swap_row is None:
             attempts = int(entry.get("swap_attempts", 0)) + 1
@@ -1262,8 +1346,10 @@ async def _bootstrap_maybe_start_round(db: AsyncSession, run: ChannelMixRun) -> 
     # wait rather than open a channel nothing can drain.
     limits = await _bootstrap_swap_limits()
     if limits is None:
+        _bootstrap_note_no_swap_service_between_rounds(run, now)
         run.state = ChannelMixRunState.IN_PROGRESS  # transient, retry
         return
+    _bootstrap_clear_no_swap_service_note(run)
     swap_min, swap_max = limits
     capacity = min(capacity, bootstrap_capacity_cap(swap_max))
 

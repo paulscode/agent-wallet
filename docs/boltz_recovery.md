@@ -86,7 +86,10 @@ and the next reconciliation tick will retry.
 
 The provider (reverse) or the wallet (submarine) has broadcast the lockup
 transaction and it is sitting in the mempool. With normal fee
-markets this clears in a block or two. If the mempool is
+markets this clears in a block or two. For a reverse swap the wallet does
+not claim before the lockup has a confirmation (the claim hands the
+provider the preimage, and an unconfirmed lockup could still be replaced);
+the swap simply waits, with no error. If the mempool is
 congested, the banner may also flag `fee_bump_recommended` (see
 §3 below).
 
@@ -256,10 +259,15 @@ itself.
   refused when LND shows the swap's Lightning invoice paid: the provider
   paid you, so the lockup is the provider's.
 
-A refund runs once: while an earlier refund of the same swap is waiting
-to confirm (or has confirmed), another is refused. Only if that
-transaction has dropped out of the chain backend's view (replaced or
-evicted) can you refund again.
+Each unspent output at a lockup address has its own banner: a refund
+spends one lockup transaction, so a second deposit to the same address
+is listed, and refunded, on its own.
+
+A refund of an output runs once: while an earlier refund of it is
+waiting to confirm (or has confirmed), another is refused, and the
+banner shows the pending refund instead of the button (also after a
+reload). Only if that transaction has dropped out of the chain backend's
+view (replaced or evicted) can you refund again.
 
 The refund transaction is sent through the provider and through your LND,
 the swap is marked refunded, and the funds show in your on-chain balance
@@ -269,8 +277,11 @@ The same from the command line, inside the api container:
 
 ```bash
 python scripts/recover_submarine_swap.py list
-python scripts/recover_submarine_swap.py refund <swap-id>
+python scripts/recover_submarine_swap.py refund <swap-id> [<lockup-txid>]
 ```
+
+Without `<lockup-txid>` (shown by `list`), `refund` takes the swap's own
+output (the only one, or the one closest to the swap's amount).
 
 `list` changes nothing; it exits 1 when a lockup holds funds and 2 when
 the chain backend could not be asked about every swap.
