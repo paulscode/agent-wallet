@@ -35,12 +35,16 @@ import base64
 import secrets
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 from app.core.config import settings
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.models.anonymize_session import AnonymizeStepupState
 
 # hard floor — the helper enforces a minimum even when
 # config drifts.
@@ -249,7 +253,11 @@ def _nonce_at_rest(nonce: bytes) -> bytes:
     return hmac.new(nonce_key, nonce, hashlib.sha256).digest()
 
 
-def _aware_utc(dt):
+@overload
+def _aware_utc(dt: datetime) -> datetime: ...
+@overload
+def _aware_utc(dt: None) -> None: ...
+def _aware_utc(dt: datetime | None) -> datetime | None:
     """Coerce a possibly-naive DB datetime to timezone-aware UTC.
 
     The ``anonymize_stepup_state`` columns are ``DateTime(timezone=True)``
@@ -391,9 +399,9 @@ async def verify_stepup_nonce(
 
 async def _record_stepup_failure(
     db: "AsyncSession",
-    lock,
+    lock: AnonymizeStepupState | None,
     blinded: bytes,
-    now,
+    now: datetime,
     threshold: int,
     lockout_s: int,
 ) -> None:

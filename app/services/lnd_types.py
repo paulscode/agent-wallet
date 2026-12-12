@@ -6,7 +6,7 @@ Provides type safety and self-documenting structure for the most common
 LND response shapes flowing through the service → API layers.
 """
 
-from typing import Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
 try:
     from typing import NotRequired  # py3.11+
@@ -72,6 +72,11 @@ class WalletSummary(TypedDict):
     lightning: Optional[ChannelBalance]
     pending_channels: Optional[PendingChannelsSummary]
     totals: WalletSummaryTotals
+    # Added by the dashboard ``/summary`` endpoint, not by LND.
+    onboarding_dismissed: NotRequired[bool]
+    active_channel_mix_run_id: NotRequired[Optional[str]]
+    active_channel_mix_run_mode: NotRequired[Optional[str]]
+    last_failed_channel_mix_run: NotRequired[Optional[dict[str, Any]]]
 
 
 class ChannelInfo(TypedDict):
@@ -100,6 +105,9 @@ class ChannelInfo(TypedDict):
     # in either direction (forwarded, sent, or received). Absent when
     # we have no record of recent activity for the channel.
     last_used: NotRequired[int]
+    # Added by the dashboard ``/channels`` endpoint when the peer list
+    # is readable: whether the channel's peer is currently connected.
+    peer_connected: NotRequired[bool]
 
 
 class RouteQuote(TypedDict):

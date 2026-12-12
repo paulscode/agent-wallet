@@ -27,10 +27,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_context
 from app.models.channel_mix_run import (
@@ -42,6 +43,10 @@ from app.models.channel_mix_run import (
     make_bootstrap_round_entry,
 )
 from app.tasks.boltz_tasks import celery_app, track_task
+
+if TYPE_CHECKING:
+    from app.services.lnd_types import ChannelInfo
+    from app.services.small_channel_peers import SmallChannelPeer
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +178,7 @@ def _wait_hard_timed_out(since_iso: Optional[str], now: datetime) -> bool:
     return (now - since).total_seconds() >= CHANNEL_MIX_WAIT_HARD_TIMEOUT_MINUTES * 60
 
 
-async def _open_one_channel(db, run: ChannelMixRun, channel_idx: int) -> None:
+async def _open_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: int) -> None:
     """Drive one channel's open state through the LND open-channel
     surface.
 
@@ -275,7 +280,7 @@ async def _open_one_channel(db, run: ChannelMixRun, channel_idx: int) -> None:
     await _audit_channel_open(db, run, entry, channel_idx, success=True)
 
 
-async def _seed_one_channel(db, run: ChannelMixRun, channel_idx: int) -> None:
+async def _seed_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: int) -> None:
     """Issue a Boltz reverse swap to seed inbound on this channel.
 
     Only fires once the channel is active (so the LN payment can route
@@ -347,7 +352,7 @@ def _confirmations_for(channels: list[dict]) -> dict[str, dict]:
     return {}
 
 
-async def _refresh_open_pending_states(db, run: ChannelMixRun) -> None:
+async def _refresh_open_pending_states(db: AsyncSession, run: ChannelMixRun) -> None:
     """For each channel in ``open_pending``, ask LND whether the channel
     is now active and, if so, transition to ``open_active``. The same
     routine drives the seed step's gating."""
@@ -363,7 +368,7 @@ async def _refresh_open_pending_states(db, run: ChannelMixRun) -> None:
 
     # Look up by remote pubkey since funding txid mapping varies across
     # LND versions.
-    by_pubkey: dict[str, dict] = {}
+    by_pubkey: dict[str, ChannelInfo] = {}
     for ch in active_channels:
         pk = (ch.get("remote_pubkey") or "").lower()
         if pk:
@@ -378,7 +383,9 @@ async def _refresh_open_pending_states(db, run: ChannelMixRun) -> None:
         run.channels[idx] = entry
 
 
-async def _resolve_stuck_parallel_channels(db, run: ChannelMixRun, *, skip_indices: "set[int] | None" = None) -> None:
+async def _resolve_stuck_parallel_channels(
+    db: AsyncSession, run: ChannelMixRun, *, skip_indices: "set[int] | None" = None
+) -> None:
     """Fail any parallel channel wedged in ``open_pending`` that's either
     confirmed-dead (§3.1) or past the per-wait hard backstop (§3.2).
 
@@ -445,7 +452,7 @@ def _rollup_state(run: ChannelMixRun) -> ChannelMixRunState:
 
 
 async def _audit_channel_open(
-    db,
+    db: AsyncSession,
     run: ChannelMixRun,
     entry: dict[str, Any],
     channel_idx: int,
@@ -620,7 +627,7 @@ def _bootstrap_switch_to_next_peer(run: ChannelMixRun, entry: dict[str, Any], re
     return True
 
 
-async def _bootstrap_resolve_stuck_round(db, run: ChannelMixRun, entry: dict[str, Any], idx: int) -> bool:
+async def _bootstrap_resolve_stuck_round(db: AsyncSession, run: ChannelMixRun, entry: dict[str, Any], idx: int) -> bool:
     """Auto-resolve a wedged in-flight bootstrap round (recovery plan §3).
 
     Fails the round (terminal for the round) when its channel is
@@ -728,7 +735,7 @@ async def _bootstrap_feerate_sat_vb() -> float:
     return float(FALLBACK_SAT_PER_VB)
 
 
-def _bootstrap_eligible_peers(run: ChannelMixRun):
+def _bootstrap_eligible_peers(run: ChannelMixRun) -> tuple[SmallChannelPeer, ...]:
     """Re-derive the ordered eligible peer pool from the stored
     selection inputs (the schedule isn't pre-materialized).
 
@@ -761,7 +768,7 @@ def _bootstrap_eligible_peers(run: ChannelMixRun):
     return peers
 
 
-def _bootstrap_next_peer(run: ChannelMixRun, round_index: int):
+def _bootstrap_next_peer(run: ChannelMixRun, round_index: int) -> Optional[SmallChannelPeer]:
     """Round-robin pick across the eligible pool (spread first, then
     repeat — plan §11.2). Returns None when no peer is eligible."""
     peers = _bootstrap_eligible_peers(run)
@@ -794,7 +801,7 @@ async def _wait_peer_connected(pubkey: str) -> bool:
     return False
 
 
-async def _advance_bootstrap_round(db, run: ChannelMixRun, idx: int) -> None:
+async def _advance_bootstrap_round(db: AsyncSession, run: ChannelMixRun, idx: int) -> None:
     """Advance one bootstrap round by a single chain-observable step.
 
     Mutates ``run.channels[idx]`` in place + re-assigns it (to flag the
@@ -1171,7 +1178,7 @@ def _bootstrap_audit_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _bootstrap_maybe_start_round(db, run: ChannelMixRun) -> None:
+async def _bootstrap_maybe_start_round(db: AsyncSession, run: ChannelMixRun) -> None:
     """No round is in flight — decide whether to start a new one or
     finalize the run. Applies all the stop conditions + the chain-truth
     balance re-check (plan §6) before opening."""
@@ -1296,7 +1303,7 @@ async def _bootstrap_maybe_start_round(db, run: ChannelMixRun) -> None:
         finalize_run(run, ChannelMixRunState.PARTIAL_FAILURE)
 
 
-async def _advance_bootstrap(db, run: ChannelMixRun) -> None:
+async def _advance_bootstrap(db: AsyncSession, run: ChannelMixRun) -> None:
     """One tick of the bootstrap loop: advance the in-flight round one
     step, or (if none) start the next round / finalize the run."""
     idx = _bootstrap_inflight_index(run)
@@ -1400,7 +1407,7 @@ async def _run_one_mix(run_id: UUID) -> dict[str, Any]:
     max_retries=200,
 )
 @track_task("process_channel_mix_run")
-def process_channel_mix_run(self, run_id: str) -> dict[str, Any]:
+def process_channel_mix_run(self: Any, run_id: str) -> dict[str, Any]:
     """Drive one channel-mix run forward.
 
     Parallel runs retry with a constant backoff until terminal; the
@@ -1460,7 +1467,8 @@ async def _run_recover_mix_runs() -> dict[str, Any]:
 @track_task("recover_channel_mix_runs")
 def recover_channel_mix_runs() -> dict[str, Any]:
     """Periodic scan that re-enqueues channel-mix runs stuck after a crash."""
-    return _run_async(_run_recover_mix_runs())
+    result: dict[str, Any] = _run_async(_run_recover_mix_runs())
+    return result
 
 
 __all__ = [

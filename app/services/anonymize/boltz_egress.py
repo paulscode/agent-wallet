@@ -428,7 +428,8 @@ class AnonymizeBoltzClient:
         # would otherwise let the operator keep the difference once the
         # preimage is revealed.
         try:
-            onchain_amount = int(data.get("onchainAmount"))
+            raw_onchain_amount: Any = data.get("onchainAmount")
+            onchain_amount = int(raw_onchain_amount)
         except (TypeError, ValueError):
             return None, "Boltz reverse response missing/invalid onchainAmount"
         fee_ceiling = int(invoice_amount_sats * float(settings.anonymize_reverse_max_total_fee_pct) / 100.0)

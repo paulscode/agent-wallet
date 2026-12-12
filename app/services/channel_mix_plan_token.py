@@ -32,7 +32,7 @@ from dataclasses import asdict, is_dataclass
 from typing import Any, Mapping
 
 from app.core.config import settings
-from app.services.channel_mix_planner import Plan
+from app.services.channel_mix_planner import BootstrapPlan, Plan
 
 # Domain-separated subkey so this MAC can't collide with the audit
 # chain, the API-key digest, or session-cookie signatures even when
@@ -40,8 +40,8 @@ from app.services.channel_mix_planner import Plan
 _PLAN_TOKEN_CONTEXT = b"agent-wallet/channel-mix-plan-token/v1"
 
 
-def _to_canonical_json(plan: Plan) -> bytes:
-    """Serialize a :class:`Plan` to canonical JSON (sorted keys, no
+def _to_canonical_json(plan: Plan | BootstrapPlan) -> bytes:
+    """Serialize a :class:`Plan` / :class:`BootstrapPlan` to canonical JSON (sorted keys, no
     whitespace) so the digest is reproducible across implementations.
 
     Frozen-dataclasses become plain dicts via ``asdict``; nested
@@ -72,7 +72,7 @@ def _subkey(secret: str | None = None) -> bytes:
     return hmac.new(secret.encode("utf-8"), _PLAN_TOKEN_CONTEXT, hashlib.sha256).digest()
 
 
-def sign_plan(plan: Plan, *, secret: str | None = None) -> str:
+def sign_plan(plan: Plan | BootstrapPlan, *, secret: str | None = None) -> str:
     """Produce a base64-URL-safe HMAC-SHA256 token for ``plan``.
 
     The token is opaque to callers; only :func:`verify_plan_token` knows
@@ -83,7 +83,7 @@ def sign_plan(plan: Plan, *, secret: str | None = None) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def verify_plan_token(plan: Plan, token: str, *, secret: str | None = None) -> bool:
+def verify_plan_token(plan: Plan | BootstrapPlan, token: str, *, secret: str | None = None) -> bool:
     """Constant-time comparison between ``token`` and the freshly-computed
     HMAC over ``plan``. Returns ``False`` for malformed tokens too —
     callers shouldn't have to distinguish "invalid base64" from "valid

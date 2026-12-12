@@ -383,7 +383,7 @@ def _peer_weight(peer: SmallChannelPeer) -> float:
     return max(0.05, (1.0 / (1.0 + ppm / 1000.0)) * (0.5 + health))
 
 
-def _pref_key(peer: SmallChannelPeer, rng: Optional[random.Random]):
+def _pref_key(peer: SmallChannelPeer, rng: Optional[random.Random]) -> tuple[tuple[int, int] | float, ...]:
     """Preference sort key tail (lower sorts first = preferred).
 
     * ``rng is None`` → deterministic ``(ppm_score, health_score)`` — byte-
@@ -509,8 +509,8 @@ def select_peers(
 
     if mode == "cheapest_only":
         catalog.sort(key=lambda p: _pref_key(p, rng))
-        chosen = catalog[:channel_count]
-        return tuple(chosen), _diversity_axes(chosen)
+        cheapest = catalog[:channel_count]
+        return tuple(cheapest), _diversity_axes(cheapest)
 
     # ``recommended_diverse``: always include at least one ⭐, then fill
     # remaining slots maximising (a) geographic diversity, (b) operator

@@ -63,7 +63,7 @@ from app.services.alert_service import send_alert
 from app.services.api_key_service import DashboardActor
 from app.services.audit_service import log_dashboard_action, reanchor_chain, verify_chain
 from app.services.boltz_service import boltz_service
-from app.services.channel_mix_planner import OutboundOption, PeerMixMode
+from app.services.channel_mix_planner import BootstrapPlan, OutboundOption, PeerMixMode, Plan
 from app.services.lnd_service import lnd_service
 from app.services.lnd_types import Outpoint
 from app.services.lnurl_service import get_lnurl_service
@@ -751,7 +751,8 @@ async def get_summary(db: AsyncSession = Depends(get_db)) -> Any:
     # wizard shows once the wallet/node are readable.
     node_pubkey = ""
     if isinstance(data, dict):
-        node_pubkey = (data.get("node_info") or {}).get("identity_pubkey", "") or ""
+        node_info = data.get("node_info")
+        node_pubkey = (node_info.get("identity_pubkey", "") if node_info else "") or ""
         data["onboarding_dismissed"] = await _onboarding_dismissed_for_current_node(db, node_pubkey)
         # Surface any in-flight channel-mix run so the SPA can restore its
         # progress view after a page refresh (the run id lives only in
@@ -830,7 +831,7 @@ async def onboarding_skip(db: AsyncSession = Depends(get_db)) -> Any:
     from app.models.dashboard_setting import ONBOARDING_DISMISSED_PUBKEY_KEY
 
     info, error = await lnd_service.get_info()
-    pubkey = (info or {}).get("identity_pubkey", "") if not error else ""
+    pubkey = (info.get("identity_pubkey", "") if info else "") if not error else ""
     if pubkey:
         await _set_dashboard_setting(db, ONBOARDING_DISMISSED_PUBKEY_KEY, pubkey)
     return {"dismissed": bool(pubkey)}
@@ -2309,7 +2310,7 @@ class _DashChannelMixDismissRequest(BaseModel):
     run_id: UUID
 
 
-async def _dash_build_plan(request: _DashChannelMixPlanRequest):
+async def _dash_build_plan(request: _DashChannelMixPlanRequest) -> Plan:
     """Run the planner on behalf of the dashboard SPA.
 
     The dashboard's session implies wallet ownership; the v1 admin-key
@@ -2320,7 +2321,7 @@ async def _dash_build_plan(request: _DashChannelMixPlanRequest):
     from app.services.mempool_fee_service import mempool_fee_service
     from app.services.small_channel_peers import SNAPSHOT_DATE
 
-    async def _oracle():
+    async def _oracle() -> tuple[Optional[dict[str, Any]], Optional[str]]:
         return await mempool_fee_service.get_recommended_fees()
 
     boltz_available = bool(settings.boltz_api_url)
@@ -2408,6 +2409,7 @@ async def channel_mix_execute(
 
     plan_inputs = _DashChannelMixPlanRequest(**body.model_dump(exclude={"plan_token"}))
     is_bootstrap = body.mode == "bootstrap"
+    plan: Plan | BootstrapPlan
     if is_bootstrap:
         plan = await _build_bootstrap_plan(plan_inputs)
         has_work = bool(plan.rounds)
@@ -2496,7 +2498,9 @@ async def channel_mix_execute(
             "resumed": True,
         }
 
-    if is_bootstrap:
+    # ``plan`` is a BootstrapPlan exactly when ``is_bootstrap``; the
+    # isinstance check states that for the type checker.
+    if isinstance(plan, BootstrapPlan):
         run = ChannelMixRun(
             api_key_id=DASHBOARD_KEY_ID,
             plan_token_digest=token_digest,

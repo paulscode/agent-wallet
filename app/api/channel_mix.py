@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal, Optional, Protocol, Sequence
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -182,7 +182,30 @@ async def _resolve_boltz_available() -> bool:
     return err is None and info is not None and bool(info) and not info.get("stale")
 
 
-def _selection_seed(request: ChannelMixPlanRequest) -> bytes:
+class _PeerSelectionInputs(Protocol):
+    """Request fields the peer-selection seed reads. Satisfied by
+    :class:`ChannelMixPlanRequest` and the dashboard's mirror model."""
+
+    @property
+    def peer_mix_mode(self) -> PeerMixMode: ...
+    @property
+    def manual_picks(self) -> Sequence[str]: ...
+    @property
+    def include_marginal_routing(self) -> bool: ...
+
+
+class _BootstrapPlanInputs(_PeerSelectionInputs, Protocol):
+    """Request fields :func:`_build_bootstrap_plan` reads."""
+
+    @property
+    def bootstrap_input_kind(self) -> Literal["target", "deposit"]: ...
+    @property
+    def bootstrap_target_inbound_sats(self) -> Optional[int]: ...
+    @property
+    def bootstrap_deposit_sats(self) -> Optional[int]: ...
+
+
+def _selection_seed(request: _PeerSelectionInputs) -> bytes:
     """Per-wallet, per-selection-inputs seed for weighted-random peer
     selection — keyed by this node's ``secret_key`` so every install fans
     out across providers, and stable across plan→execute (excludes the
@@ -206,7 +229,7 @@ async def _build_plan(
     the bundled catalog."""
     from app.services.mempool_fee_service import mempool_fee_service
 
-    async def _oracle():
+    async def _oracle() -> tuple[Optional[dict[str, Any]], Optional[str]]:
         return await mempool_fee_service.get_recommended_fees()
 
     boltz_available = await _resolve_boltz_available()
@@ -226,7 +249,7 @@ async def _build_plan(
     )
 
 
-async def _build_bootstrap_plan(request: ChannelMixPlanRequest) -> BootstrapPlan:
+async def _build_bootstrap_plan(request: _BootstrapPlanInputs) -> BootstrapPlan:
     """Run the bootstrap (capital-efficient inbound) planner.
 
     Resolves the live fee rates + eligible peer pool here (the pure
@@ -243,7 +266,7 @@ async def _build_bootstrap_plan(request: ChannelMixPlanRequest) -> BootstrapPlan
     )
     from app.services.mempool_fee_service import mempool_fee_service
 
-    async def _oracle():
+    async def _oracle() -> tuple[Optional[dict[str, Any]], Optional[str]]:
         return await mempool_fee_service.get_recommended_fees()
 
     medium, high, fee_warnings = await _resolve_fee_rates(_oracle)

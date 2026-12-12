@@ -209,7 +209,7 @@ _LN_TERMINAL_ERROR_PREFIX = "Payment failed:"
 
 def _is_terminal_ln_error(error: str | None) -> bool:
     """True when a Lightning send error means LND will not settle the HTLC."""
-    return bool(error) and error.startswith(_LN_TERMINAL_ERROR_PREFIX)
+    return error is not None and error.startswith(_LN_TERMINAL_ERROR_PREFIX)
 
 
 async def _reconcile_pending_lightning_payment(

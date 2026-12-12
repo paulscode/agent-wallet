@@ -953,7 +953,8 @@ class BoltzSwapService:
         # least (invoice − declared fees), or a malicious operator could
         # quote a fair LN invoice but deliver far less on-chain.
         try:
-            onchain_amount = int(data.get("onchainAmount"))
+            raw_onchain_amount: Any = data.get("onchainAmount")
+            onchain_amount = int(raw_onchain_amount)
         except (TypeError, ValueError):
             return None, "Boltz reverse response missing/invalid onchainAmount"
         pct_fee = int(invoice_amount_sats * float(pair_info["fees_percentage"]) / 100.0)
