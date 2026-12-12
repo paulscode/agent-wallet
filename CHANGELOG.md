@@ -93,7 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upgrade records those addresses on the swaps made with them. Reconfigure
   in `start.sh` keeps `SWAP_PROVIDERS_OVERRIDE`, the fee ceilings and these
   `LEGACY_BOLTZ_*` lines.
-- **Swap fees: ceilings, and never more than you were shown.** A provider
+- **Swap fees: ceilings, and the swap service never charges more than you
+  were shown.** A provider
   whose percentage fee is above `SWAP_MAX_FEE_PERCENT` (default 1.5%) or
   whose miner fees are above the new `SWAP_MAX_MINER_FEE_SATS` (default
   25,000 sats) is never used, and a swap whose total fee is above
@@ -105,10 +106,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The swap dialogs (Cold Storage, Add receive capacity, Open inbound) ask
   for a quote for the amount typed, show that provider and its total fee,
   and send that total with the swap: the wallet then fails over only to a
-  provider charging no more, and refuses a created swap that would cost
-  more, before paying. The REST API has the same quote
+  provider charging no more, and refuses, before paying, a created swap
+  whose charge is above it. The charge is what the swap service keeps:
+  its percentage fee plus the lockup miner fee (the invoice less what it
+  locks up on-chain). The fee of our own claim transaction, paid from the
+  locked-up coins, is separate and not bound by it (the total shown
+  includes the service's estimate of it), and so are Lightning routing
+  fees. The REST API has the same quote
   (`GET /v1/cold-storage/fees?amount_sats=N`) and bound
-  (`max_total_fee_sats`). When no provider qualifies, the swap is refused
+  (`max_total_fee_sats`). A quote that fails is asked for again every
+  15 seconds while the dialog is open, and a "retry" link next to the
+  error asks at once. When no provider qualifies, the swap is refused
   with the reason (the limits, or the fee shown). `SWAP_MAX_FEE_PERCENT`
   must be above 0 and at most 10, and `SWAP_MAX_MINER_FEE_SATS` 0 to
   200,000, or the wallet does not start. An amount that falls between two
@@ -123,8 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unpaid old Boltz swaps are cancelled, not paid.** A wallet swap that
   was created but not yet paid at a provider that no longer takes new
   swaps (a Boltz swap left waiting when you update) is marked cancelled
-  with a message saying nothing was paid. Swaps already paid are still
-  driven and claimed as before.
+  with a message saying nothing was paid. Only when LND reports the
+  payment failed or never made (looked up by its hash, however old), and
+  only when the verified provider list or `SWAP_PROVIDERS_OVERRIDE` leaves
+  the provider out: while the provider list does not verify, such a swap
+  is left waiting, neither paid nor cancelled. Swaps already paid are
+  still driven and claimed as before.
 - **Testnet, signet and regtest use only `SWAP_PROVIDERS_OVERRIDE`.** The
   signed provider list names mainnet services, so on any other network it
   offers none for new swaps. An override entry may give just a clearnet
@@ -154,7 +166,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconciliation ("No swap service fits this amount") and is retried
   instead of trying forever. A session step that fails the same way again
   and again also goes to reconciliation; steps that watch, claim or
-  refund a funded swap keep retrying. A leg whose swap exists stays where it is. An
+  refund a funded swap keep retrying, and so do the private channel's
+  steps once the channel is funded (status check, push payment, close)
+  and the Lightning self-payment's send. A leg whose swap exists stays
+  where it is. An
   `ANONYMIZE_*_OPERATOR*` setting that names an operator no longer enabled
   is ignored with a warning instead of stopping the wallet, and a reverse
   operator picked at random is never the one pinned to the submarine leg.
