@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   broadcast through your own LND. If Boltz is down, rejects it or does not
   answer within 15 seconds, LND's broadcast is the one that counts, and the
   signed transaction is no longer thrown away. Anonymize keeps its claims off
-  your node (that would link the two), and Liquid claims and refunds still
-  go through Boltz only.
+  your node (that would link the two): when Boltz does not take one, its hop
+  keeps the signed claim and broadcasts it through its own channel. Liquid
+  claims and refunds still go through Boltz only.
 - **The unilateral claim and refund now produce valid transactions.** These
   are the fallbacks for when Boltz will not co-sign: claiming with the
   preimage, and refunding after the timeout. Both were broken. The claim

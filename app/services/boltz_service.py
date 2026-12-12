@@ -1129,8 +1129,9 @@ class BoltzSwapService:
 
         ``publish_via_lnd=False`` (Anonymize) skips our own node entirely:
         relaying an anonymized claim from the user's LND would link the two,
-        and the hop decides how and when to broadcast. A Boltz broadcast
-        failure then stays a failure.
+        and the hop decides how and when to broadcast. When Boltz could not
+        take the claim, the signed transaction is still returned, for the hop
+        to broadcast itself.
         """
         stdout_text = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
         event = _last_json_event(stdout_text)
@@ -1177,7 +1178,17 @@ class BoltzSwapService:
 
         if not publish_via_lnd:
             if failed_at_boltz:
-                return None, None, f"{label}: Boltz did not broadcast ({event.get('error')})"
+                # Hand the signed transaction back anyway: the caller (the
+                # Anonymize reverse hop) persists it and broadcasts through
+                # its own channel, or re-broadcasts it once its grace window
+                # passes without the claim on chain. Dropping it would leave
+                # a revealed preimage with no claim to track.
+                logger.warning(
+                    "%s for swap %s: Boltz did not broadcast (%s); returning the signed tx to the caller",
+                    label,
+                    swap.boltz_swap_id,
+                    event.get("error"),
+                )
             return txid, tx_hex, None
 
         from app.services.lnd_service import lnd_service

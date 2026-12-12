@@ -3892,6 +3892,30 @@ class TestFinishBoltzScriptWithoutLnd:
         assert err is None and got_hex == tx_hex
 
     @pytest.mark.asyncio
-    async def test_boltz_failure_stays_a_failure(self):
-        (txid, _, err), _ = await self._run(6, {"event": "broadcast_failed", "error": "x"})
-        assert txid is None and "Boltz did not broadcast" in err
+    async def test_boltz_failure_returns_the_signed_tx_to_the_caller(self):
+        # The hop persists the claim and broadcasts it through its own
+        # channel; dropping it would strand a revealed preimage.
+        (txid, got_hex, err), tx_hex = await self._run(6, {"event": "broadcast_failed", "error": "x"})
+        assert err is None and got_hex == tx_hex and txid
+
+    @pytest.mark.asyncio
+    async def test_boltz_failure_still_checks_the_claim_output(self):
+        from app.services.anonymize.txpolicy import compute_txid_from_hex
+        from tests.unit.test_anonymize_cooperative_claim import _build_valid_claim_tx
+
+        tx_hex = _build_valid_claim_tx()
+        event = {"event": "broadcast_failed", "error": "x", "txid": compute_txid_from_hex(tx_hex), "txHex": tx_hex}
+        svc = BoltzSwapService()
+        swap = MagicMock()
+        swap.boltz_swap_id = "anon"
+        with patch.object(svc, "_verify_claim_output", new_callable=AsyncMock, return_value="wrong destination"):
+            txid, got_hex, err = await svc._finish_boltz_script(
+                swap,
+                label="Claim script",
+                returncode=6,
+                stdout_bytes=json.dumps(event).encode(),
+                stderr_bytes=b"",
+                verify_claim=True,
+                publish_via_lnd=False,
+            )
+        assert txid is None and got_hex is None and err == "wrong destination"
