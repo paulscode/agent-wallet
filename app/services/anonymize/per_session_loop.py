@@ -103,6 +103,13 @@ _FUNDS_COMMITTED_ERROR_PREFIXES = (
     "feerate_outlier:",
     "submarine_funding_in_doubt",
     "pay_invoice_will_retry",
+    # priv_channel, once the channel is funded: the channel holds the
+    # session's sats until the push and the close go through.
+    "channel_state_query:",
+    "push_payment_failed:",
+    "close_failed:",
+    # ln_self_pay: the send may leave a payment in flight.
+    "self_pay_send:",
 )
 
 

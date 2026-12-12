@@ -289,7 +289,18 @@ async def test_progress_or_a_different_error_resets_the_count() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("detail", ["poll_status:timeout", "claim_subprocess:boom", "refund_broadcast:x"])
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "poll_status:timeout",
+        "claim_subprocess:boom",
+        "refund_broadcast:x",
+        "channel_state_query:timeout",
+        "push_payment_failed:no_route",
+        "close_failed:peer offline",
+        "self_pay_send:Payment failed: FAILURE_REASON_TIMEOUT",
+    ],
+)
 async def test_funds_committed_errors_keep_polling(detail) -> None:
     run, sess, service, _ticks = _loop([_err(detail)] * 20)
     with patch("app.services.anonymize.per_session_loop._load", new=AsyncMock(return_value=sess)):
@@ -298,3 +309,21 @@ async def test_funds_committed_errors_keep_polling(detail) -> None:
         c.kwargs.get("reason") == "hop_error_repeated"
         for c in service.transition_to_awaiting_reconciliation.await_args_list
     )
+
+
+@pytest.mark.parametrize(
+    ("detail", "counts"),
+    [
+        ("channel_state_query:x", False),
+        ("push_payment_failed:x", False),
+        ("close_failed:x", False),
+        ("self_pay_send:x", False),
+        ("open_channel_failed:x", True),
+        ("self_pay_route:x", True),
+        ("create_swap_failed:x", True),
+    ],
+)
+def test_counts_toward_retry_limit(detail, counts) -> None:
+    from app.services.anonymize.per_session_loop import counts_toward_retry_limit
+
+    assert counts_toward_retry_limit(detail) is counts
