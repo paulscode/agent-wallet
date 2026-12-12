@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import secrets as _secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -751,7 +752,11 @@ async def _poll_and_claim(
         # miner fee — so an operator cannot deliver materially less
         # on-chain than the Lightning amount the session paid. The upper
         # bound allows the lockup to exceed bin slightly.
-        _claim_miner_fee_slack_sat = 2000
+        # The claim pays the operator's checked claim rate, so its fee
+        # scales with that rate: a fixed slack would reject our own, correct
+        # claim once fees rise, after the preimage has already gone to the
+        # operator. ~200 vB covers a key- or script-path claim.
+        _claim_miner_fee_slack_sat = max(2000, int(math.ceil(boltz_claim_feerate * 200)))
         _fee_ceiling = int(bin_amount * float(settings.anonymize_reverse_max_total_fee_pct) / 100.0)
         _floor = bin_amount - _fee_ceiling - _claim_miner_fee_slack_sat
         band = (max(1, _floor), bin_amount * 2) if bin_amount > 0 else (1, 21_000_000 * 100_000_000)
@@ -799,19 +804,27 @@ async def _poll_and_claim(
     # already given the operator our preimage, so from here the claim tx
     # is the only thing that gets the coins; a restart during the wait
     # must not roll it back. Then take the row lock again for the rest of
-    # the tick.
+    # the tick, reloading the row so the tick goes on from what is stored
+    # (another driver may have written it between the commit and the lock).
     await db.commit()
-    await db.execute(select(AnonymizeSession.id).where(AnonymizeSession.id == session.id).with_for_update())
+    await db.execute(
+        select(AnonymizeSession)
+        .where(AnonymizeSession.id == session.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
     if jitter_s > 0:
         await asyncio.sleep(jitter_s)
 
     broadcast_via_boltz = str(settings.anonymize_broadcast_via).lower() == "boltz"
+    operator_broadcast_err: str | None = None
     if broadcast_via_boltz and deps.boltz_broadcast_tx is not None:
         # A failure here is not fatal: the claim is committed, and the
         # self-broadcast sweep sends it through Anonymize's own chain
         # connection if the chain still does not know it after the deadline.
         _result, boltz_err = await deps.boltz_broadcast_tx(claim_tx_hex, session=session)
+        operator_broadcast_err = boltz_err
         if boltz_err is not None:
             logger.warning(
                 "reverse hop %s: operator broadcast failed (%s); the grace-window sweep will self-broadcast",
@@ -836,6 +849,8 @@ async def _poll_and_claim(
         key=claim_key,
         detail={
             "broadcast_via": "boltz" if broadcast_via_boltz else "self",
+            # The sweep sends the claim itself when this is set.
+            "operator_broadcast_failed": operator_broadcast_err is not None,
         },
     )
     return HopStepOutcome(kind="claim_broadcast", detail=str(swap_id))

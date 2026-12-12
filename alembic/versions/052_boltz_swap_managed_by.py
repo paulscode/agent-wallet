@@ -25,7 +25,9 @@ in status "created", which Anonymize never moves. A wallet swap that matched
 anyway (a zero-fee test Boltz) would be one nobody paid, so marking it cannot
 strand funds.
 Other rows created as submarine swaps (status_history kind "submarine") are
-"submarine".
+"submarine", and the reverse swaps of Braiins external-Lightning deposits are
+"external_payer" (the user pays the invoice; the processor must not, but the
+wallet still claims it).
 """
 
 from __future__ import annotations
@@ -67,10 +69,25 @@ def upgrade() -> None:
         UPDATE boltz_swaps SET managed_by = 'submarine'
         WHERE managed_by IS NULL
           AND status_history IS NOT NULL
-          AND jsonb_typeof(status_history::jsonb) = 'array'
           AND EXISTS (
-              SELECT 1 FROM jsonb_array_elements(status_history::jsonb) AS e
+              SELECT 1 FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(status_history::jsonb) = 'array'
+                       THEN status_history::jsonb ELSE '[]'::jsonb END
+              ) AS e
               WHERE e->>'kind' = 'submarine'
+          )
+        """
+    )
+    # Braiins' external-Lightning deposit: the user pays the reverse swap's
+    # invoice from another wallet. Left unmarked in CREATED, startup recovery
+    # paid it from our LND.
+    op.execute(
+        """
+        UPDATE boltz_swaps SET managed_by = 'external_payer'
+        WHERE managed_by IS NULL
+          AND id IN (
+              SELECT boltz_swap_id FROM braiins_deposit_sessions
+              WHERE source_kind = 'ext_lightning' AND boltz_swap_id IS NOT NULL
           )
         """
     )

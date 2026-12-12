@@ -894,14 +894,20 @@ async def test_claim_is_committed_before_the_jitter_wait(db_session, monkeypatch
 
     assert out.kind == "claim_broadcast"
     assert events[:2] == ["commit", "sleep:90"]
-    signed_at = int(s.claim_broadcast_at_ts.timestamp())
+    from datetime import timezone
+
+    # Reloaded from SQLite, which drops the zone; the stored value is UTC.
+    signed_at = int(s.claim_broadcast_at_ts.replace(tzinfo=timezone.utc).timestamp())
     assert s.broadcast_deadline_unix_s in range(signed_at + 150, signed_at + 152)
 
 
 @pytest.mark.asyncio
 async def test_a_stored_claim_is_not_signed_again(db_session) -> None:
-    """A tick that signed a claim but did not finish leaves the claim to
-    the self-broadcast sweep instead of signing a second, different one."""
+    """Defence in depth: today ``claim_tx_hex`` and ``claim_broadcast_at_ts``
+    are always stored together and the EXITING step already no-ops on the
+    latter, so this state needs a hand-built row. If they ever come apart,
+    the stored claim is left to the self-broadcast sweep instead of a
+    second, different claim being signed."""
     s = _claim_ready_session()
     s.claim_tx_hex = _VALID_CLAIM_TX_HEX
     db_session.add(s)

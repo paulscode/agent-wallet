@@ -9,7 +9,8 @@ mainnet when Boltz is unreachable. Unit tests stub these subprocesses; this is
 the only test that checks the transactions they build are valid.
 
 Needs ``node``, ``scripts/node_modules`` (``cd scripts && npm ci``) and a
-``bitcoind`` (on PATH, or ``AW_REGTEST_BITCOIND=/path/to/bitcoind``).
+``bitcoind`` (on PATH, or ``AW_REGTEST_BITCOIND=/path/to/bitcoind``). Skipped
+without them, unless ``AW_REGTEST_REQUIRED`` is set (CI), which fails instead.
 """
 
 from __future__ import annotations
@@ -29,10 +30,16 @@ HARNESS = Path(__file__).with_name("boltz_scripts_regtest.js")
 BITCOIND = os.environ.get("AW_REGTEST_BITCOIND") or shutil.which("bitcoind")
 NODE = shutil.which("node")
 
-pytestmark = pytest.mark.skipif(
-    not (BITCOIND and NODE and (SCRIPTS / "node_modules" / "boltz-core").is_dir()),
-    reason="needs bitcoind, node and scripts/node_modules",
-)
+_READY = bool(BITCOIND and NODE and (SCRIPTS / "node_modules" / "boltz-core").is_dir())
+if not _READY and os.environ.get("AW_REGTEST_REQUIRED"):
+    # CI's regtest job sets this, so a broken setup step fails the job
+    # instead of turning it green with the test skipped.
+    raise RuntimeError(
+        f"AW_REGTEST_REQUIRED is set but bitcoind={BITCOIND!r}, node={NODE!r}, "
+        f"boltz-core installed={(SCRIPTS / 'node_modules' / 'boltz-core').is_dir()}"
+    )
+
+pytestmark = pytest.mark.skipif(not _READY, reason="needs bitcoind, node and scripts/node_modules")
 
 
 def _free_port() -> int:

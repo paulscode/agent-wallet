@@ -70,6 +70,7 @@ async def test_bootstrap_registers_three_recurring_tasks(
             "rotation_tick",
             "chain_poll",
             "self_broadcast_fallback",
+            "submarine_refund_sweep",
             "quote_cache_refresh",
             # The reconciliation auto-retry probe + wedge detector.
             "reconciliation_probe",
@@ -108,6 +109,7 @@ async def test_bootstrap_is_idempotent(
             "rotation_tick",
             "chain_poll",
             "self_broadcast_fallback",
+            "submarine_refund_sweep",
             "quote_cache_refresh",
             # The reconciliation auto-retry probe + wedge detector.
             "reconciliation_probe",

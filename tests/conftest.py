@@ -569,13 +569,27 @@ def _no_live_fee_estimate_for_boltz_scripts(monkeypatch, request):
 
     monkeypatch.setattr(BoltzSwapService, "_wallet_fee_rate", _none)
 
-    # Same for the chain tip the swap timeout check reads: a fixed height
-    # that keeps the fixtures' timeouts in range. Tests of the check itself
-    # call ``check_swap_timeout`` / the verifiers directly.
+    # Same for the chain tip the swap timeout check reads: no tip, so no
+    # test reaches a live chain backend. Create-swap tests mock the
+    # verifiers; tests of the check itself call ``check_swap_timeout`` /
+    # the verifiers directly; ``_tip_height_for_check`` itself is tested
+    # under ``real_chain_lookups``.
     async def _tip(self):
         return None
 
     monkeypatch.setattr(BoltzSwapService, "_tip_height_for_check", _tip)
+
+    # Plan builders ask Boltz live whether it is answering; in tests that
+    # is "no" unless a test patches it (or is marked real_chain_lookups).
+    try:
+        from app.api import channel_mix as _channel_mix
+
+        async def _boltz_not_answering() -> bool:
+            return False
+
+        monkeypatch.setattr(_channel_mix, "_resolve_boltz_available", _boltz_not_answering)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from app.services.anonymize import boltz_egress
     except Exception:  # noqa: BLE001

@@ -2324,7 +2324,11 @@ async def _dash_build_plan(request: _DashChannelMixPlanRequest) -> Plan:
     async def _oracle() -> tuple[Optional[dict[str, Any]], Optional[str]]:
         return await mempool_fee_service.get_recommended_fees()
 
-    boltz_available = bool(settings.boltz_api_url)
+    from app.api.channel_mix import _resolve_boltz_available
+
+    # Same live check as the v1 planner: a configured URL is not an
+    # answering Boltz.
+    boltz_available = await _resolve_boltz_available()
     return await plan_channel_mix(
         target_capacity_sats=int(request.target_capacity_sats or 0),
         outbound_option=request.outbound_option,

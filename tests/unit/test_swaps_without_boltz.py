@@ -86,14 +86,34 @@ async def test_manual_claim_retries_refuse_managed_rows():
 
 
 @pytest.mark.asyncio
-async def test_process_task_skips_managed_rows(db_session, db_engine, monkeypatch):
+async def test_an_externally_paid_swap_is_still_driven_and_claimable():
+    """Braiins' external-Lightning deposit: the processor must not pay it,
+    but advance_swap (which Braiins calls) and the manual claims still work."""
+    from app.services.boltz_service import MANAGED_BY_EXTERNAL_PAYER
+
+    svc = BoltzSwapService()
+    swap = _row(managed_by=MANAGED_BY_EXTERNAL_PAYER)
+    with patch.object(
+        svc, "get_swap_status_from_boltz", new_callable=AsyncMock, return_value=(None, None, "boltz down")
+    ) as poll:
+        await svc.advance_swap(MagicMock(), swap)
+    poll.assert_called_once()
+    swap.status = SwapStatus.CLAIMING
+    with patch.object(svc, "_lockup_tx_hex", new_callable=AsyncMock, return_value=(None, "no lockup yet")):
+        _txid, err = await svc.retry_unilateral_claim(MagicMock(), swap)
+    assert "managed by" not in (err or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_by", ["anonymize", "external_payer"])
+async def test_process_task_skips_managed_rows(db_session, db_engine, monkeypatch, managed_by):
     from contextlib import asynccontextmanager
 
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from app.tasks import boltz_tasks
 
-    swap = _row(managed_by="anonymize")
+    swap = _row(managed_by=managed_by)
     db_session.add(swap)
     await db_session.commit()
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
@@ -106,7 +126,7 @@ async def test_process_task_skips_managed_rows(db_session, db_engine, monkeypatc
     monkeypatch.setattr("app.core.database.get_db_context", _ctx)
     with patch("app.services.lnd_service.LNDService.send_payment_v2", new_callable=AsyncMock) as pay:
         result = await boltz_tasks._run_process_swap(str(swap.id))
-    assert result == {"status": "skipped", "detail": "managed_by:anonymize"}
+    assert result == {"status": "skipped", "detail": f"managed_by:{managed_by}"}
     pay.assert_not_called()
 
 
@@ -167,10 +187,42 @@ async def test_failed_while_paid_requires_our_payment(pay_status, expected):
 
 
 @pytest.mark.asyncio
-async def test_failed_for_another_reason_is_not_claimable():
+@pytest.mark.parametrize(("pay_status", "expected"), [("SUCCEEDED", True), ("FAILED", False)])
+async def test_the_payment_decides_not_the_recorded_reason(pay_status, expected):
+    """A failed fallback attempt rewrites nothing that gates the next one:
+    whatever the swap's error text, our settled payment makes the lockup ours."""
     svc = BoltzSwapService()
-    swap = _row(status=SwapStatus.FAILED, error_message="invoice expired", lnd_payment_hash="cd" * 32)
-    assert await svc._failed_while_paid(swap) is False
+    swap = _row(status=SwapStatus.FAILED, error_message="claim script timed out (120s)", lnd_payment_hash="cd" * 32)
+    lnd = MagicMock()
+    lnd.lookup_payment = AsyncMock(return_value=({"status": pay_status}, None))
+    with patch("app.services.lnd_service.lnd_service", lnd):
+        assert await svc._failed_while_paid(swap) is expected
+
+
+@pytest.mark.asyncio
+async def test_a_failed_fallback_claim_can_be_retried(db_session):
+    """The first attempt fails (Tor timeout); the second must still be allowed,
+    and the recovery panel must still offer it."""
+    from app.services.boltz_recovery import ACTION_UNILATERAL_CLAIM, classify_recovery_state
+
+    svc = BoltzSwapService()
+    swap = _row(status=SwapStatus.FAILED, error_message="Max retries exceeded", lnd_payment_hash="cd" * 32)
+    db_session.add(swap)
+    await db_session.commit()
+    lnd = MagicMock()
+    lnd.lookup_payment = AsyncMock(return_value=({"status": "SUCCEEDED"}, None))
+    claim = AsyncMock(side_effect=[(None, "claim script timed out (120s)"), ("ab" * 32, None)])
+    with (
+        patch("app.services.lnd_service.lnd_service", lnd),
+        patch.object(svc, "_lockup_tx_hex", new_callable=AsyncMock, return_value=("0200lockup", None)),
+        patch.object(svc, "unilateral_claim", claim),
+    ):
+        txid, err = await svc.retry_unilateral_claim(db_session, swap)
+        assert txid is None and "timed out" in err
+        assert ACTION_UNILATERAL_CLAIM in classify_recovery_state(swap).actions
+        txid, err = await svc.retry_unilateral_claim(db_session, swap)
+    assert (txid, err) == ("ab" * 32, None)
+    assert swap.status == SwapStatus.CLAIMED
 
 
 @pytest.mark.asyncio
@@ -328,10 +380,15 @@ async def test_wallet_fee_rate_is_clamped_and_optional():
     fee_svc = MagicMock()
     fee_svc.get_fee_for_priority = AsyncMock(return_value=10_000_000)
     with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
-        clamped = await svc._wallet_fee_rate()
-    from app.services.chain.backend import MAX_SANE_FEERATE_SAT_PER_VB
+        capped = await svc._wallet_fee_rate()
+    from app.services.boltz_service import WALLET_SWAP_TX_MAX_FEE_SATS, WALLET_SWAP_TX_MAX_VBYTES
 
-    assert clamped == float(MAX_SANE_FEERATE_SAT_PER_VB)
+    # The fee stays under the claim output check's 25,000-sat allowance.
+    assert capped == WALLET_SWAP_TX_MAX_FEE_SATS / WALLET_SWAP_TX_MAX_VBYTES
+    assert capped * WALLET_SWAP_TX_MAX_VBYTES < 25_000
+    fee_svc.get_fee_for_priority = AsyncMock(return_value=40)
+    with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
+        assert await svc._wallet_fee_rate() == 40.0
     fee_svc.get_fee_for_priority = AsyncMock(return_value=None)
     with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
         assert await svc._wallet_fee_rate() is None
@@ -341,6 +398,7 @@ async def test_wallet_fee_rate_is_clamped_and_optional():
 
 
 @pytest.mark.asyncio
+@pytest.mark.real_chain_lookups
 @pytest.mark.parametrize(
     ("info", "err", "expected"),
     [({"min": 1}, None, True), ({"min": 1, "stale": True}, None, False), (None, "down", False)],

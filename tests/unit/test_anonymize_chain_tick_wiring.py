@@ -455,3 +455,64 @@ async def test_self_broadcast_covers_every_unfinished_state(
     await anon_service._self_broadcast_tick_run()
 
     assert sent == (["deadbeef"] if expect_sent else [])
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_records_a_confirmation_and_stops_polling(db_engine, monkeypatch) -> None:
+    """A claim that confirms while its session is out of CONFIRMING (which
+    the chain poll covers) gets its depth recorded by the sweep, ending
+    the sweep's lookups for it."""
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    signed_at = datetime.now(timezone.utc) - timedelta(hours=6)
+    async with factory() as db:
+        row = _session_row(
+            status=AnonymizeStatus.FAILED.value,
+            claim_tx_hex="deadbeef",
+            claim_txid="ef" * 32,
+            broadcast_deadline_unix_s=int(signed_at.timestamp()) + 120,
+            claim_broadcast_at_ts=signed_at,
+        )
+        db.add(row)
+        await store_clock_skew_state(db, ClockSkewState(skew_ms=0, measured_at_unix_s=0.0))
+        await db.commit()
+        sid = row.id
+    lookups: list[str] = []
+
+    async def _confs(txid, **_):
+        lookups.append(txid)
+        return {"txid": txid, "seen": True, "confirmed": True, "confirmations": 3, "block_height": 100}, None
+
+    async def _no_broadcast(tx_hex, **_):
+        raise AssertionError("a confirmed claim must not be re-sent")
+
+    monkeypatch.setattr(chain_egress, "get_anonymize_tx_confirmations", _confs)
+    monkeypatch.setattr(chain_egress, "anonymize_broadcast_tx", _no_broadcast)
+
+    await anon_service._self_broadcast_tick_run()
+    async with factory() as db:
+        row = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == sid))).scalar_one()
+        assert row.claim_tx_confirmations == 3
+        row.self_broadcast_attempted_at_ts = None  # even with the spacing cleared
+        await db.commit()
+    await anon_service._self_broadcast_tick_run()
+    assert lookups == ["ef" * 32]
+
+
+@pytest.mark.asyncio
+async def test_self_broadcast_spaces_its_chain_lookups(db_engine, monkeypatch) -> None:
+    """A claim in the mempool is looked up at most once per retry interval,
+    not on every 30-second tick."""
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    await _confirming_row_with_unsent_claim(factory)
+    lookups: list[str] = []
+
+    async def _confs(txid, **_):
+        lookups.append(txid)
+        return {"txid": txid, "seen": True, "confirmed": False, "confirmations": 0, "block_height": None}, None
+
+    monkeypatch.setattr(chain_egress, "get_anonymize_tx_confirmations", _confs)
+    for _ in range(3):
+        await anon_service._self_broadcast_tick_run()
+    assert len(lookups) == 1

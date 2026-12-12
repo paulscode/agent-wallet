@@ -660,12 +660,21 @@ async def bootstrap_anonymize_orchestrator(app: "FastAPI | None" = None) -> Anon
         )
     )
     # Self-broadcast fallback fires at the same cadence; cheap
-    # to no-op when no session is in EXITING.
+    # to no-op when no claim is waiting.
     svc.register_recurring(
         RecurringTask(
             name="self_broadcast_fallback",
             interval_s=float(_settings.anonymize_boltz_poll_interval_s),
             run_fn=_self_broadcast_tick_run,
+        )
+    )
+    # Timed-out submarine lockups of sessions that left LN_HOLDING without
+    # a settlement (the hop only refunds from LN_HOLDING).
+    svc.register_recurring(
+        RecurringTask(
+            name="submarine_refund_sweep",
+            interval_s=float(_SUBMARINE_REFUND_SWEEP_INTERVAL_S),
+            run_fn=_submarine_refund_sweep_run,
         )
     )
     # Randomized quote-cache refresh cadence in
@@ -1003,23 +1012,27 @@ async def _self_broadcast_tick_run() -> None:
 
     1. Ask :func:`broadcast.decide_self_broadcast_action` whether the
        deadline and the clock-skew gate allow a broadcast.
-    2. Ask the anonymize chain backend whether it knows the claim tx
-       (mempool or block). If it does, nothing to do. If the backend
-       cannot be asked, try again next tick.
-    3. Otherwise persist ``self_broadcast_attempted_at_ts`` *before*
-       posting the stored ``claim_tx_hex`` through
-       :func:`chain_egress.anonymize_broadcast_tx`, and record the txid.
+    2. At most every ``_SELF_BROADCAST_RETRY_S`` per session, ask the
+       anonymize chain backend whether it knows the claim tx. Confirmed:
+       record the depth, which ends the sweep for it. In the mempool:
+       nothing to do. Backend unreachable: try again next tick.
+    3. Otherwise post the stored ``claim_tx_hex`` through
+       :func:`chain_egress.anonymize_broadcast_tx` and record the txid.
 
-    The claim's preimage is already with the operator when the claim is
-    signed, so an unbroadcast claim loses the swap at its timeout, whatever
-    the session's state: the observer moves it to ``CONFIRMING`` as soon as
-    the claim is stored, before any broadcast, and the wedge detector can
-    move it on to reconciliation or ``FAILED`` while the chain backend is
-    down. So every non-completed state is swept, and "seen" comes from the
-    chain, not from ``claim_txid`` (derived from the hex before the
-    broadcast). The window ends long after any swap timeout. Re-sending the same signed tx is safe;
-    it is repeated at most every ``_SELF_BROADCAST_RETRY_S`` while the
-    chain does not know it. Rows another worker holds are skipped.
+    ``self_broadcast_attempted_at_ts`` records the last check or attempt,
+    persisted before the broadcast. The claim's preimage is already with
+    the operator when the claim is signed, so an unbroadcast claim loses
+    the swap at its timeout, whatever the session's state: the observer
+    moves it to ``CONFIRMING`` as soon as the claim is stored, before any
+    broadcast, and the wedge detector can move it on to reconciliation or
+    ``FAILED`` while the chain backend is down. So every non-completed
+    state is swept, and "seen" comes from the chain, not from
+    ``claim_txid`` (derived from the hex before the broadcast). Re-sending
+    the same signed tx is safe. The window ends long after any swap
+    timeout.
+
+    Network calls run without row locks; a row is locked (``SKIP LOCKED``,
+    so a session its own loop holds is left alone) only to record a result.
     """
     import logging
     import time as _time
@@ -1041,6 +1054,10 @@ async def _self_broadcast_tick_run() -> None:
     logger = logging.getLogger(ANONYMIZE_LOGGER_NAME)
     poll_s = int(settings.anonymize_boltz_poll_interval_s)
     retry_s = max(_SELF_BROADCAST_RETRY_S, 10 * poll_s)
+
+    def _as_utc(value: _dt) -> _dt:
+        # Stored UTC; SQLite drops the zone.
+        return value.replace(tzinfo=_tz.utc) if value.tzinfo is None else value
 
     async with get_session_maker()() as db:
         stmt = (
@@ -1065,88 +1082,213 @@ async def _self_broadcast_tick_run() -> None:
                     AnonymizeSession.claim_tx_confirmations == 0,
                 )
             )
-            .with_for_update(skip_locked=True)
         )
         rows = (await db.execute(stmt)).scalars().all()
         if not rows:
             return
-
         clock_state = await load_clock_skew_state(db)
+        candidates = []
         now = _time.time()
-
         for sess in rows:
-            broadcast_at_ts = sess.claim_broadcast_at_ts
             deadline = sess.broadcast_deadline_unix_s
-            if deadline is None and broadcast_at_ts is not None:
-                if broadcast_at_ts.tzinfo is None:
-                    broadcast_at_ts = broadcast_at_ts.replace(tzinfo=_tz.utc)
-                deadline = int(broadcast_at_ts.timestamp())
-            state = BroadcastState(
-                broadcast_deadline_unix_s=int(deadline) if deadline else None,
-                self_broadcast_attempted_at_ts=None,
-                claim_tx_observed_on_chain=False,
-                poll_interval_s=poll_s,
-            )
+            if deadline is None and sess.claim_broadcast_at_ts is not None:
+                deadline = int(_as_utc(sess.claim_broadcast_at_ts).timestamp())
             decision = decide_self_broadcast_action(
-                state,
+                BroadcastState(
+                    broadcast_deadline_unix_s=int(deadline) if deadline else None,
+                    self_broadcast_attempted_at_ts=None,
+                    claim_tx_observed_on_chain=False,
+                    poll_interval_s=poll_s,
+                ),
                 clock_state=clock_state,
                 now_unix_s=now,
             )
             if decision != "self_broadcast":
                 continue
+            last = sess.self_broadcast_attempted_at_ts
+            if last is not None and now - _as_utc(last).timestamp() < retry_s:
+                continue
+            if sess.claim_tx_hex:
+                candidates.append((sess.id, sess.claim_tx_hex, sess.claim_txid))
+        # End the read transaction before any network call.
+        await db.rollback()
 
-            attempted_at = sess.self_broadcast_attempted_at_ts
-            if attempted_at is not None:
-                if attempted_at.tzinfo is None:  # stored UTC; SQLite drops the zone
-                    attempted_at = attempted_at.replace(tzinfo=_tz.utc)
-                if now - attempted_at.timestamp() < retry_s:
-                    continue
-
-            # The query filters ``claim_tx_hex IS NOT NULL`` so the hex
-            # is always present on these rows.
-            assert sess.claim_tx_hex is not None  # WHERE claim_tx_hex IS NOT NULL
-            txid = sess.claim_txid
-            if not txid:
-                try:
-                    txid = compute_txid_from_hex(sess.claim_tx_hex)
-                except Exception:  # noqa: BLE001 — unparseable hex: let the backend judge it
-                    txid = None
-            if txid:
-                data, err = await chain_egress.get_anonymize_tx_confirmations(txid)
-                if err is not None or data is None:
-                    logger.warning(
-                        "anonymize self-broadcast: session=%s cannot check tx %s (%s); retrying next tick",
-                        sess.id,
-                        txid,
-                        err,
-                    )
-                    continue
-                if data.get("seen", True):
-                    continue
-
-            # Record attempt timestamp BEFORE egress so a crash
-            # mid-broadcast is visible on restart.
-            sess.self_broadcast_attempted_at_ts = _dt.now(_tz.utc)
-            await db.commit()
-
-            sent_txid, broadcast_err = await chain_egress.anonymize_broadcast_tx(
-                sess.claim_tx_hex,
-            )
-            if broadcast_err is not None:
+    for sid, tx_hex, known_txid in candidates:
+        txid = known_txid
+        if not txid:
+            try:
+                txid = compute_txid_from_hex(tx_hex)
+            except Exception:  # noqa: BLE001 — unparseable hex: let the backend judge it
+                txid = None
+        confirmations = 0
+        seen = False
+        if txid:
+            data, err = await chain_egress.get_anonymize_tx_confirmations(txid)
+            if err is not None or data is None:
                 logger.warning(
-                    "anonymize self-broadcast: session=%s failed: %s",
-                    sess.id,
-                    broadcast_err,
+                    "anonymize self-broadcast: session=%s cannot check tx %s (%s); retrying next tick",
+                    sid,
+                    txid,
+                    err,
                 )
                 continue
+            seen = bool(data.get("seen", True))
+            confirmations = int(data.get("confirmations", 0) or 0)
 
-            sess.claim_txid = sent_txid
+        async with get_session_maker()() as db:
+            locked = (
+                await db.execute(
+                    select(AnonymizeSession).where(AnonymizeSession.id == sid).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if locked is None or locked.claim_tx_hex != tx_hex or (locked.claim_tx_confirmations or 0) > 0:
+                continue
+            locked.self_broadcast_attempted_at_ts = _dt.now(_tz.utc)
+            if seen:
+                if confirmations > 0:
+                    locked.claim_tx_confirmations = confirmations
+                await db.commit()
+                continue
+            # Persisted before the broadcast, so a crash mid-broadcast is
+            # spaced like any other attempt.
             await db.commit()
-            logger.info(
-                "anonymize self-broadcast: session=%s txid=%s",
-                sess.id,
-                sent_txid,
+
+        sent_txid, broadcast_err = await chain_egress.anonymize_broadcast_tx(tx_hex)
+        if broadcast_err is not None:
+            logger.warning("anonymize self-broadcast: session=%s failed: %s", sid, broadcast_err)
+            continue
+        async with get_session_maker()() as db:
+            locked = (
+                await db.execute(
+                    select(AnonymizeSession).where(AnonymizeSession.id == sid).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if locked is not None and locked.claim_tx_hex == tx_hex:
+                locked.claim_txid = sent_txid
+                await db.commit()
+        logger.info("anonymize self-broadcast: session=%s txid=%s", sid, sent_txid)
+
+
+async def _submarine_refund_sweep_run() -> None:
+    """Refund timed-out submarine lockups the hop can no longer reach.
+
+    The submarine hop refunds only while its session is in ``LN_HOLDING``.
+    An operator that stops answering leaves the session there making no
+    progress, and the wedge detector moves it to reconciliation and, once
+    its retries run out, to ``FAILED``, with our on-chain funds still in
+    the lockup. This sweep refunds such a lockup once its timeout has
+    passed, when:
+
+    * the session is in ``AWAITING_RECONCILIATION`` or ``FAILED`` and its
+      funding transaction is recorded;
+    * settlement was never observed (``submarine_swap_status``), and our
+      own LND invoice for the swap is not settled or accepted: if the
+      operator paid us, the lockup is the operator's to claim;
+    * the chain tip (through the anonymize chain client) is at or past the
+      timeout, so the refund leaf needs no operator.
+
+    It runs the hop's own refund step (idempotent through its hop-attempt
+    key) under a ``SKIP LOCKED`` row lock, so a session its loop holds is
+    left alone. The session's state is not changed, as with the hop's own
+    refund; the refunded output is labelled like any Anonymize refund.
+    """
+    import logging
+
+    from sqlalchemy import select
+
+    from app.core.bolt11 import payment_hash_from_bolt11
+    from app.core.database import get_session_maker
+    from app.models.anonymize_session import AnonymizeSession, AnonymizeStatus
+    from app.services.lnd_service import lnd_service
+
+    from .chain_egress import get_anonymize_tip_height
+    from .hop_dispatcher import build_default_submarine_hop_deps
+    from .hops.submarine import _step_refund
+    from .metadata import ANONYMIZE_LOGGER_NAME
+
+    logger = logging.getLogger(ANONYMIZE_LOGGER_NAME)
+    settled_statuses = {"transaction.claimed", "invoice.settled", "invoice.paid"}
+
+    async with get_session_maker()() as db:
+        rows = (
+            (
+                await db.execute(
+                    select(AnonymizeSession)
+                    .where(
+                        AnonymizeSession.status.in_(
+                            [AnonymizeStatus.AWAITING_RECONCILIATION.value, AnonymizeStatus.FAILED.value]
+                        )
+                    )
+                    .where(AnonymizeSession.deleted_at.is_(None))
+                )
             )
+            .scalars()
+            .all()
+        )
+        candidates = []
+        for sess in rows:
+            pj = sess.pipeline_json or {}
+            timeout = int(pj.get("submarine_timeout_block_height") or 0)
+            if (
+                timeout > 0
+                and pj.get("submarine_funding_tx_hex")
+                and pj.get("submarine_swap_id")
+                and pj.get("submarine_invoice")
+                and str(pj.get("submarine_swap_status") or "") not in settled_statuses
+            ):
+                candidates.append((sess.id, timeout, str(pj["submarine_invoice"])))
+        await db.rollback()
+    if not candidates:
+        return
+
+    tip, tip_err = await get_anonymize_tip_height()
+    if tip_err is not None or tip is None:
+        logger.warning("anonymize submarine refund sweep: chain tip unavailable (%s); retrying later", tip_err)
+        return
+
+    for sid, timeout, invoice in candidates:
+        if int(tip) < timeout:
+            continue
+        try:
+            payment_hash = payment_hash_from_bolt11(invoice)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("anonymize submarine refund sweep: session=%s invoice unreadable (%s)", sid, exc)
+            continue
+        if not payment_hash:
+            logger.warning("anonymize submarine refund sweep: session=%s invoice has no payment hash", sid)
+            continue
+        info, inv_err = await lnd_service.lookup_invoice(payment_hash)
+        if inv_err is not None or not info:
+            logger.warning("anonymize submarine refund sweep: session=%s invoice lookup failed (%s)", sid, inv_err)
+            continue
+        if info.get("settled") or str(info.get("state") or "").upper() in ("SETTLED", "ACCEPTED"):
+            continue
+
+        async with get_session_maker()() as db:
+            locked = (
+                await db.execute(
+                    select(AnonymizeSession).where(AnonymizeSession.id == sid).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if locked is None or locked.status not in (
+                AnonymizeStatus.AWAITING_RECONCILIATION.value,
+                AnonymizeStatus.FAILED.value,
+            ):
+                continue
+            outcome = await _step_refund(db, locked, build_default_submarine_hop_deps())
+            await db.commit()
+        logger.warning(
+            "anonymize submarine refund sweep: session=%s timed out at %s (tip %s): %s %s",
+            sid,
+            timeout,
+            tip,
+            outcome.kind,
+            outcome.detail,
+        )
+
+
+# How often the submarine refund sweep looks for timed-out lockups.
+_SUBMARINE_REFUND_SWEEP_INTERVAL_S = 600
 
 
 # Minimum spacing between self-broadcast attempts of one claim while the

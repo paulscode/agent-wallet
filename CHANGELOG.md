@@ -18,18 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alone, and no longer clutter the swap list as permanently "created".
 - **Swaps survive Boltz disappearing.** The fallback claim and refund now
   find the lockup transaction on chain when Boltz cannot be asked. A swap
-  you already paid is no longer marked failed after a day of Boltz not
-  answering, which used to block the fallback claim; swaps marked failed
+  you already paid is no longer marked failed after about 14 hours of Boltz
+  not answering, which used to block the fallback claim; swaps marked failed
   that way can still be claimed, after the wallet checks your Lightning
-  payment went through. The recovery panel offers the fallback claim for
-  them, and for a swap whose lockup Boltz never reported.
+  payment went through, and a failed attempt at the fallback claim no
+  longer blocks the next one. The recovery panel offers the fallback claim
+  for them, and for a swap whose lockup Boltz never reported.
 - **Anonymize's submarine refund works.** It never had: it sent the refund
   script no lockup transaction, network, operator or key, so a timed-out
   on-chain hop was never refunded. It now refunds cooperatively through the
   session's operator, or after the timeout without it. When the operator
   stops answering altogether, the hop moves to the refund once the timeout
-  passes.
-- **Anonymize's claims stay on Anonymize's channel.** The claim used the
+  passes, and a session that was given up on while its funds sat in the
+  lockup is refunded once the timeout passes too, unless the operator had
+  already paid you.
+- **Anonymize's claims stay on Anonymize's own connections.** The claim used the
   wallet's Boltz address and Tor circuit instead of the session's operator,
   and the claim script broadcast it at once, before the hop's checks and
   randomized delay, ignoring `ANONYMIZE_BROADCAST_VIA=self`. The script now
@@ -42,24 +45,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the operator already had the payment, and the coins would have gone back
   to the operator at the swap's timeout. The fallback now asks the chain
   whether it knows the claim and sends it if not, retrying every ten
-  minutes. The signed claim is also saved before the randomized broadcast
-  delay instead of after it, so a restart during that delay no longer loses
-  it.
+  minutes, whatever state the session is in. The signed claim is also saved
+  before the randomized broadcast delay instead of after it, so a restart
+  during that delay no longer loses it.
 - **Claims and refunds pay a current fee rate** instead of a fixed 2 sat/vB.
-  Wallet claims and refunds use the wallet's fee estimate; Anonymize uses the
-  operator's checked claim rate and its own estimate for refunds.
-- Bootstrap and "efficient inbound" plans are no longer offered while Boltz
-  is not answering; the check only looked at whether a URL was configured.
+  Wallet claims and refunds use the wallet's fee estimate, capped so their
+  fee stays under 20,000 sats; Anonymize uses the operator's checked claim
+  rate and its own estimate for refunds, and its check of the claim allows
+  for that fee.
+- **Braiins deposits paid from another Lightning wallet are no longer paid
+  from yours.** A restart handed the deposit's swap, waiting for your other
+  wallet to pay it, to the wallet's swap processor, which paid it from your
+  node.
+- Bootstrap, "efficient inbound" and the dashboard's channel plans no longer
+  offer a Boltz step while Boltz is not answering; the check only looked at
+  whether a URL was configured.
 - CI ran on a `main` branch this repository does not have; it now runs on
   `master`, and runs the claim and refund scripts against a real node.
 
 ### Security
 
-- **A swap's timeout is checked before the wallet pays or funds it.** A
-  reverse swap must leave at least `BOLTZ_REVERSE_MIN_TIMEOUT_BLOCKS` (24)
-  blocks to claim in; a submarine swap must not lock your funds for more
-  than `BOLTZ_SUBMARINE_MAX_TIMEOUT_BLOCKS` (1008). An unknown chain tip
-  refuses the swap.
+- **A swap's timeout is checked when it is created, before the wallet pays
+  or funds it.** A reverse swap must leave at least
+  `BOLTZ_REVERSE_MIN_TIMEOUT_BLOCKS` (24) blocks to claim in; a submarine
+  swap must not lock your funds for more than
+  `BOLTZ_SUBMARINE_MAX_TIMEOUT_BLOCKS` (1008). An unknown chain tip refuses
+  the swap.
 
 ## [0.4.19] - 2026-12-11
 

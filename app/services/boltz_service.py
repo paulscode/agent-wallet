@@ -54,6 +54,24 @@ logger = logging.getLogger(__name__)
 
 BOLTZ_MIN_AMOUNT_SATS = 25_000
 BOLTZ_MAX_AMOUNT_SATS = 25_000_000
+# Fee cap for the wallet's own claims and refunds, and the size it assumes:
+# a script-path spend of the lockup to one output is about 165 vB, a key-path
+# one about 111 vB. Kept below the claim output check's 25,000-sat allowance.
+WALLET_SWAP_TX_MAX_FEE_SATS = 20_000
+
+# ``boltz_swaps.managed_by`` for a reverse swap whose invoice someone else
+# pays (Braiins' external-Lightning deposit). The wallet's processor and
+# startup recovery must never pay it from our LND; ``advance_swap`` and the
+# manual claim retries still drive and claim it. Any other ``managed_by``
+# value means another feature drives the swap entirely.
+MANAGED_BY_EXTERNAL_PAYER = "external_payer"
+
+
+def _driven_elsewhere(swap: "BoltzSwap") -> bool:
+    return bool(swap.managed_by) and swap.managed_by != MANAGED_BY_EXTERNAL_PAYER
+
+
+WALLET_SWAP_TX_MAX_VBYTES = 170
 
 # Retry + circuit breaker. Boltz is not on the synchronous critical
 # path for everyday wallet operations (only cold-storage withdrawals
@@ -866,8 +884,12 @@ class BoltzSwapService:
         invoice_amount_sats: int,
         destination_address: str,
         outgoing_chan_id: Optional[str] = None,
+        managed_by: Optional[str] = None,
     ) -> tuple[Optional[BoltzSwap], Optional[str]]:
         """Create a Boltz reverse swap for cold storage withdrawal.
+
+        ``managed_by=MANAGED_BY_EXTERNAL_PAYER`` when someone other than our
+        LND pays the invoice, so the processor never pays it.
 
         1. Validates amount within Boltz limits
         2. Generates preimage + claim keypair
@@ -998,6 +1020,7 @@ class BoltzSwapService:
             fee_percentage=str(pair_info["fees_percentage"]),
             miner_fee_sats=pair_info["fees_miner_lockup"] + pair_info["fees_miner_claim"],
             outgoing_chan_id=outgoing_chan_id,
+            managed_by=managed_by,
             preimage_hex=encrypt_field(preimage_hex),
             preimage_hash_hex=preimage_hash_hex,
             claim_private_key_hex=encrypt_field(claim_private_key_hex),
@@ -1312,6 +1335,13 @@ class BoltzSwapService:
     async def _wallet_fee_rate(self, priority: str = "medium") -> Optional[float]:
         """Current fee estimate for a wallet claim or refund, clamped.
 
+        Capped so the transaction's fee stays under
+        ``WALLET_SWAP_TX_MAX_FEE_SATS``: the claim script broadcasts before
+        the output check, and that check allows the output 25,000 sats
+        below the swap amount, so a higher fee would make a good claim
+        look misaddressed; and an estimator gone wrong (or hostile) must
+        not be able to burn the swap in fees.
+
         ``None`` when no estimate is available; the scripts then fall back
         to 2 sat/vB, which may confirm slowly but is replaceable (RBF).
         """
@@ -1328,6 +1358,14 @@ class BoltzSwapService:
         if clamped is None:
             logger.warning("No fee estimate for a Boltz claim/refund; the script falls back to 2 sat/vB")
             return None
+        ceiling = WALLET_SWAP_TX_MAX_FEE_SATS / WALLET_SWAP_TX_MAX_VBYTES
+        if clamped > ceiling:
+            logger.warning(
+                "Fee estimate %s sat/vB for a Boltz claim/refund is above the %.0f sat/vB cap; using the cap",
+                clamped,
+                ceiling,
+            )
+            return float(ceiling)
         return float(clamped)
 
     async def _run_node_script(
@@ -1392,6 +1430,10 @@ class BoltzSwapService:
     ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         if not CLAIM_SCRIPT_PATH.exists():
             return None, None, f"Claim script not found at {CLAIM_SCRIPT_PATH}"
+        if boltz_url is not None and not boltz_url.strip():
+            # A caller routing through its own operator must name it; an
+            # empty URL must not fall back to the wallet's Boltz and circuit.
+            return None, None, "no swap operator URL for this claim"
         if fee_rate_sat_vb is None and boltz_url is None:
             # Wallet claims use a current estimate. A caller that routes to
             # its own operator (Anonymize) passes its own rate.
@@ -1460,7 +1502,7 @@ class BoltzSwapService:
         """
         if swap.claim_txid:
             return swap.claim_txid, None
-        if swap.managed_by:
+        if _driven_elsewhere(swap):
             return None, f"This swap is managed by {swap.managed_by}; recover it there."
         if swap.status != SwapStatus.CLAIMING:
             return None, (
@@ -1522,7 +1564,7 @@ class BoltzSwapService:
         """
         if swap.claim_txid:
             return swap.claim_txid, None
-        if swap.managed_by:
+        if _driven_elsewhere(swap):
             return None, f"This swap is managed by {swap.managed_by}; recover it there."
         if swap.status not in (SwapStatus.CLAIMING, SwapStatus.INVOICE_PAID):
             if not await self._failed_while_paid(swap):
@@ -1563,7 +1605,15 @@ class BoltzSwapService:
         if claim_err:
             swap.recovery_count = (swap.recovery_count or 0) + 1
             swap.recovery_attempted_at = _utc_now()
-            swap.error_message = claim_err
+            if swap.status == SwapStatus.FAILED:
+                # Keep the failure reason the recovery panel keys its
+                # fallback-claim offer on; this attempt's error goes back
+                # to the caller and the log, and the user can try again.
+                logger.warning(
+                    "unilateral claim for failed swap %s did not go through: %s", swap.boltz_swap_id, claim_err
+                )
+            else:
+                swap.error_message = claim_err
             await db.commit()
             return None, claim_err
 
@@ -1578,15 +1628,17 @@ class BoltzSwapService:
         return swap.claim_txid, None
 
     async def _failed_while_paid(self, swap: BoltzSwap) -> bool:
-        """True for a swap marked FAILED only because polling Boltz ran out
-        of retries while our Lightning payment was still held or settled.
+        """True for a swap marked FAILED while our Lightning payment is still
+        held or settled.
 
         Before 0.4.20 a swap whose Boltz stopped answering was marked FAILED
         after ~14 h of polling, which then blocked the fallback claim. Our
-        payment being in flight or settled is what makes claiming ours: if
-        it failed back, Boltz was never paid and the claim must not run.
+        payment being in flight or settled is what makes the lockup ours,
+        whatever the recorded failure reason (which a failed fallback attempt
+        must not be able to change into a lockout): if the payment failed
+        back, Boltz was never paid and the claim must not run.
         """
-        if swap.status != SwapStatus.FAILED or (swap.error_message or "") != "Max retries exceeded":
+        if swap.status != SwapStatus.FAILED:
             return False
         from app.core.bolt11 import payment_hash_from_bolt11
 
@@ -1808,6 +1860,10 @@ class BoltzSwapService:
         if not swap.boltz_swap_tree_json:
             return None, None, "swap is missing the persisted swap tree"
         own_channel = boltz_url is not None
+        if boltz_url is not None and not boltz_url.strip():
+            # A caller refunding through its own operator must name it; an
+            # empty URL must not fall back to the wallet's Boltz and circuit.
+            return None, None, "no swap operator URL for this refund"
         if mode == "unilateral":
             if swap.timeout_block_height is None:
                 return None, None, "Swap has no recorded timeout height; cannot verify refund safety."
@@ -1972,7 +2028,7 @@ class BoltzSwapService:
         from CREATED through COMPLETED, including failure and refund states.
         Swaps another feature drives (``managed_by``) are left alone.
         """
-        if swap.managed_by:
+        if _driven_elsewhere(swap):
             return swap, None
         boltz_status, boltz_data, err = await self.get_swap_status_from_boltz(swap.boltz_swap_id)
         if err:
