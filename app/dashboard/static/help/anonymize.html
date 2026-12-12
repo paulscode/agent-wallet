@@ -204,7 +204,7 @@
   <dl>
     <dt>What it means</dt>
     <dd>The reverse-leg's Lightning payment couldn't find a route to
-      Boltz at any of the configured MPP K values. By default the
+      the swap operator at any of the configured MPP K values. By default the
       wallet tries K=4, K=3, K=2; all three failed with
       <code>FAILURE_REASON_NO_ROUTE</code>.</dd>
 
@@ -254,7 +254,7 @@
 
     <dt>Escalate when</dt>
     <dd>Repeated throttling across many sessions. Check Tor entry-guard
-      reachability, Boltz operator availability, or bump
+      reachability, swap operator availability, or bump
       <code>ANONYMIZE_CIRCUIT_REBUILD_TOKENS_PER_HOUR</code>.</dd>
   </dl>
 </div>
@@ -366,12 +366,12 @@
 <div class="panel class-a">
   <dl>
     <dt>What it means</dt>
-    <dd>The wallet couldn't query Boltz (or the chain backend) for
-      the session's external state. Common causes: Boltz onion
+    <dd>The wallet couldn't query the swap operator (or the chain backend) for
+      the session's external state. Common causes: the swap operator onion
       endpoint is down, Tor circuit churn, deep chain-backend lag.</dd>
 
     <dt>Funds</dt>
-    <dd><b>May be in flight.</b> Boltz may already be holding LN
+    <dd><b>May be in flight.</b> The swap operator may already be holding LN
       funds or have published the on-chain claim. Until the
       external state can be queried, the wallet doesn't know.</dd>
 
@@ -384,8 +384,8 @@
 
     <dt>Escalate when</dt>
     <dd>Class A budget exhausts → wallet escalates to
-      <code>failed</code>. At that point: verify Boltz reachability,
-      check the operator-registry signature, reconcile from Boltz's
+      <code>failed</code>. At that point: verify the swap operator's reachability,
+      check the operator-registry signature, reconcile from the swap operator's
       database manually if needed.</dd>
   </dl>
 </div>
@@ -428,7 +428,7 @@
       documented threshold without settling or failing.</dd>
 
     <dt>Funds</dt>
-    <dd><b>In flight on Lightning.</b> LND holds the HTLC; Boltz
+    <dd><b>In flight on Lightning.</b> LND holds the HTLC; the swap operator
       hasn't received the preimage yet.</dd>
 
     <dt>Wallet does</dt>
@@ -453,7 +453,7 @@
 <div class="panel class-b">
   <dl>
     <dt>What it means</dt>
-    <dd>Boltz returned a claim feerate outside the configured
+    <dd>The swap operator returned a claim feerate outside the configured
       tolerance band relative to the wallet's live economy estimate.
       The wallet refuses to claim at that feerate.</dd>
 
@@ -483,14 +483,14 @@
 <div class="panel class-c">
   <dl>
     <dt>What it means</dt>
-    <dd>A response from a Boltz operator failed the signature
+    <dd>A response from a swap operator failed the signature
       check against the registry's pinned public key. <b>This is a
       security-critical event</b> — either the operator rotated keys
       without coordinating a registry update OR the response was
       tampered with in transit.</dd>
 
     <dt>Funds</dt>
-    <dd><b>In flight.</b> Boltz has your LN payment; the wallet is
+    <dd><b>In flight.</b> The swap operator has your LN payment; the wallet is
       refusing to act on the operator's claim response.</dd>
 
     <dt>Wallet does</dt>
@@ -520,7 +520,7 @@
       refuses to broadcast it.</dd>
 
     <dt>Funds</dt>
-    <dd><b>In flight.</b> Boltz has your LN payment; the on-chain
+    <dd><b>In flight.</b> The swap operator has your LN payment; the on-chain
       claim hasn't broadcast.</dd>
 
     <dt>Wallet does</dt>
@@ -549,7 +549,7 @@
       claim after the swap's <code>timeout_block_height</code>.</dd>
 
     <dt>Funds</dt>
-    <dd><b>In flight.</b> Boltz has your LN payment.</dd>
+    <dd><b>In flight.</b> The swap operator has your LN payment.</dd>
 
     <dt>Wallet does</dt>
     <dd><b>No automated retry</b> until the operator confirms the

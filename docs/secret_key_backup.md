@@ -22,15 +22,15 @@ recover from disk loss, container reset, or accidental wipe.
 the Fernet key used to encrypt at-rest secrets in the wallet's
 database:
 
-- Boltz swap claim and refund private keys
-- Boltz swap preimages (the hashlock secret for reverse swaps)
+- Swap claim and refund private keys
+- Swap preimages (the hashlock secret for reverse swaps)
 - Operator API keys and a handful of integration tokens
 
-If `SECRET_KEY` is lost while a Boltz swap is in flight:
+If `SECRET_KEY` is lost while a swap is in flight:
 
 - **Reverse swaps (Lightning → on-chain).** The wallet cannot
   cooperatively claim the lockup, cannot script-path claim it after
-  timeout, and cannot decrypt the preimage. Boltz will eventually
+  timeout, and cannot decrypt the preimage. The swap service will eventually
   refund the on-chain lockup, and your Lightning HTLC will be
   cancelled — so you don't lose Lightning funds, but in-flight
   swaps will all fail.
@@ -41,7 +41,7 @@ If `SECRET_KEY` is lost while a Boltz swap is in flight:
   swap tree are stored unencrypted), but the practical outcome is
   the same: the wallet's automated recovery paths break.
 - **Operator API keys.** Operator-signed Anonymize sessions need
-  the per-operator credential to talk to the right Boltz instance.
+  the per-operator credential to talk to the right swap service.
   Losing the key forces a fresh registration round-trip per
   operator.
 
@@ -153,7 +153,7 @@ database restore that leaves the chain inconsistent.
 ### What happens if the key is lost mid-swap
 
 The in-flight swap surfaces a *Failed* / *Recovery needed* banner
-on the dashboard (see "Boltz recovery" page). The recovery actions
+on the dashboard (see the [swap recovery](./boltz_recovery.md) page). The recovery actions
 that depend on at-rest secrets — cooperative claim, cooperative
 refund, unilateral refund — all return clear errors stating the
 encrypted material cannot be decrypted. You will need to wait for

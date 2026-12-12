@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **Eldamar** is no longer a swap provider: its API and onion stopped
+  answering. Swaps made with it keep their recorded address.
 - **Braiins Hashpower deposits are gone.** Finish or cancel any deposit
   before you update. The Braiins Deposit tab, its deposit dialog, the
   "Depositing to Braiins Hashpower?" hint in the on-chain send dialog, the
@@ -60,6 +62,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `moderate`. That cap now says why: "An on-chain entry and exit are the
   same amount bin within a few days. Anyone who sees both can narrow your
   session to the other sessions of that size in that window."
+- **New swap providers: SATS Routing and Middle Way.** Boltz stopped
+  serving the wallet, so new swaps (withdrawals to cold storage, "Add
+  receive capacity", channel bootstrap and Anonymize) now go to SATS
+  Routing first and Middle Way second, both running the same open-source
+  Boltz backend. A provider that does not answer, or whose limits do not fit
+  the amount, is skipped for the next. Every swap records the provider it
+  was made with, and its status, claim and refund always go there; your
+  existing swaps stay with Boltz, which is kept for them but takes no new
+  swaps. If a provider is gone, the fallback claim and the after-timeout
+  refund still work without it. The dashboard says "swap service" and shows
+  each swap's provider. The providers come from the signed provider list;
+  `SWAP_PROVIDERS_OVERRIDE` (a JSON list in the same format) replaces it,
+  for example to use a provider you run. If the list fails its signature
+  check and no override is set, the wallet makes no new swaps (existing
+  swaps are not affected) and Anonymize is capped at `weak`.
+  `BOLTZ_API_URL`, `BOLTZ_ONION_URL` and the per-leg
+  `BOLTZ_SUBMARINE_*_URL` / `BOLTZ_REVERSE_*_URL` settings are gone;
+  `start.sh` removes them from an existing `.env` and says so.
+- **Smaller swap limits.** Limits now come from each provider's live answer
+  instead of Boltz's fixed 25,000 to 25,000,000 sats: today SATS Routing
+  takes 2,000 to 2,000,000 sats and Middle Way 100,000 to 10,000,000 sats
+  (Lightning to chain). An amount above the largest maximum among the
+  providers that answer is refused, and the dialog says what that maximum
+  is. Bootstrap plans size their rounds from the same limits.
+- **Anonymize amount bins are 100,000 to 2,000,000 sats** (100k, 250k, 500k,
+  1M, 2M; 50k and 5M are dropped), and a bin is offered only when the
+  enabled operators' live limits fit it. Each on-chain session puts its two
+  legs at the two operators, chosen at random among those that fit; Boltz is
+  no longer the fixed reverse operator. With two operators, on-chain
+  sessions stay capped at `moderate` (the cap now counts enabled operators,
+  not registry entries).
 
 ## [0.4.20] - 2026-12-12
 

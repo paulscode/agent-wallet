@@ -22,9 +22,10 @@ API and a web dashboard. Built for two audiences:
 
 The wallet covers on-chain payments, Lightning (BOLT 11) payments and invoices,
 LNURL-pay and Lightning Address sends, Lightning-to-on-chain cold-storage sweeps
-via Boltz Exchange, BOLT 12 offers and invoice requests via an embedded Rust
-gateway, message signing (BIP-322 / BIP-137 / zbase32), and mempool-explorer
-integration for fee estimation and transaction tracking.
+through swap services that run the Boltz backend (SATS Routing, Middle Way),
+BOLT 12 offers and invoice requests via an embedded Rust gateway, message
+signing (BIP-322 / BIP-137 / zbase32), and mempool-explorer integration for
+fee estimation and transaction tracking.
 
 > **For AI agents:** the API exposes a full OpenAPI 3.x schema at
 > `GET /openapi.json` (when `ENABLE_DOCS=true`). Import it into your tool
@@ -62,7 +63,7 @@ open-source software.
 - [Safety Limits](#safety-limits)
 - [Usage Examples](#usage-examples)
 - [AI Agent Integration](#ai-agent-integration)
-- [Boltz Swap Lifecycle](#boltz-swap-lifecycle)
+- [Swap Lifecycle](#swap-lifecycle)
 - [BOLT 12](#bolt-12)
 - [Testing](#testing)
 - [Security](#security)
@@ -84,19 +85,23 @@ open-source software.
   invoice fetch. See [docs/lnurl.md](docs/lnurl.md)
 - **On-chain operations** — generate addresses (P2TR / P2WPKH / NP2WKH), send
   Bitcoin, fee estimation
-- **Cold-storage sweeps** — Lightning → on-chain via Boltz Exchange reverse
-  submarine swaps (Taproot / Musig2). Automatic retry (200 attempts, tiered
-  backoff), startup recovery of pending swaps, cooperative claims for lower fees
+- **Cold-storage sweeps**: Lightning → on-chain via reverse submarine swaps
+  (Taproot / Musig2) through a swap service: SATS Routing first, Middle Way
+  second, picked by order and by each service's live limits. Each swap stays
+  with the service that made it, and can be claimed or refunded without it.
+  Automatic retry (200 attempts, tiered backoff), startup recovery of pending
+  swaps, cooperative claims for lower fees. See [docs/swaps.md](docs/swaps.md)
 - **BOLT 12 offers** — issue, list, decode, and pay BOLT 12 offers via an
   embedded Rust onion-message gateway. BIP-353 human-readable resolution.
   Offerless invoice-request acceptance (opt-in)
-- **Anonymize** — privacy-preserving UTXO + Lightning mixing via Boltz
-  submarine + reverse swaps with per-call Tor stream isolation, amount
+- **Anonymize**: privacy-preserving UTXO + Lightning mixing via
+  submarine + reverse swaps through the swap services with per-call Tor stream isolation, amount
   binning, randomized inter-leg delay, MPP fragmentation, optional
   private-channel hop, multi-output sessions, decoy outputs with separate
   BIP-86 seed, BIP-353 / BOLT 12 destination resolution and per-session
   deposit-offer minting. Ships with a curated, GPG-signed operator
-  registry (canonical Boltz + community alts) and an install wizard
+  registry (SATS Routing and Middle Way enabled; Boltz kept for existing
+  swaps only) and an install wizard
   that auto-generates Fernet at-rest keys + offers pre-vetted operator
   picks. See [docs/anonymize.md](docs/anonymize.md) and
   [docs/anonymize_operator_diversity.md](docs/anonymize_operator_diversity.md)
@@ -124,7 +129,7 @@ open-source software.
   rows form a keyed-HMAC hash chain verifiable via
   `GET /v1/admin/audit-log/verify`
 - **Tor support** — SOCKS5 proxy for `.onion` LND nodes (Start9, Umbrel,
-  etc.) and the Boltz API
+  etc.) and the swap services' APIs
 - **Multi-network** — Bitcoin mainnet, testnet, signet, regtest
 
 ---
@@ -148,8 +153,8 @@ open-source software.
                      │         │    │ + cache)│    └────────────────┘
                      └─────────┘    └─────────┘
                                                    ┌────────────────┐
-                                                   │ Boltz Exchange │
-                                                   │   (swaps)      │
+                                                   │ Swap services  │
+                                                   │ (Boltz backend)│
                                                    └────────────────┘
                                ┌──────────────────────┐
                                │ bolt12-gateway       │  onion msgs
@@ -378,13 +383,19 @@ backend — improving privacy and removing a third-party dependency. See
 | `DASHBOARD_MAX_PAYMENT_SATS` | Optional per-payment cap for dashboard ops (`-1` = no limit) | `-1` |
 | `API_KEY_MAX_TTL_DAYS` | Maximum lifetime (in days) accepted for `expires_in_days` when minting an API key. Server-side ceiling for both REST and dashboard create flows | `365` |
 
-#### Boltz (cold-storage swaps)
+#### Swap services (cold-storage swaps, Anonymize)
+
+The swap services come from the signed registry
+`app/services/anonymize/operators.json`; see [docs/swaps.md](docs/swaps.md).
+`BOLTZ_API_URL`, `BOLTZ_ONION_URL` and the per-leg `BOLTZ_SUBMARINE_*` /
+`BOLTZ_REVERSE_*` URL settings are gone; `start.sh` removes them from an
+existing `.env`.
 
 | Variable | Description | Default |
 |---|---|---|
-| `BOLTZ_API_URL` | Boltz Exchange API URL | `https://api.boltz.exchange/v2` |
-| `BOLTZ_USE_TOR` | Route Boltz API via Tor | `true` |
-| `BOLTZ_FALLBACK_CLEARNET` | Fall back to clearnet if Tor fails | `false` |
+| `SWAP_PROVIDERS_OVERRIDE` | JSON list in the registry's format that replaces the signed registry (logged at startup) | `""` |
+| `BOLTZ_USE_TOR` | Route swap service calls via Tor (to each service's onion) | `true` |
+| `BOLTZ_FALLBACK_CLEARNET` | Fall back to the service's clearnet URL if Tor fails | `false` |
 
 #### BOLT 12
 
@@ -532,13 +543,15 @@ Authorization: Bearer lwk_<48 hex chars>
 | | `push_sat` | `int` | `0` | `≥ 0` |
 | | `private` | `bool` | `false` | |
 
-### Cold Storage — Boltz Swaps
+### Cold Storage: Swaps
 
-Lightning-to-on-chain swaps via Boltz Exchange reverse submarine swaps.
+Lightning-to-on-chain reverse submarine swaps through a swap service (see
+[docs/swaps.md](docs/swaps.md)). Swap list and detail responses include
+`provider_id` and `provider_name`, the service the swap was made with.
 
 | Method | Path | Auth | Body | Description |
 |---|---|---|---|---|
-| `GET` | `/v1/cold-storage/fees` | any | — | Current Boltz swap fees and limits |
+| `GET` | `/v1/cold-storage/fees` | any | — | Current swap fees and limits of the swap services |
 | `POST` | `/v1/cold-storage/initiate` | admin | `InitiateSwapRequest` | Start a Lightning→on-chain swap |
 | `GET` | `/v1/cold-storage/swaps?limit=20` | any | — | List swaps for your API key (max 50) |
 | `GET` | `/v1/cold-storage/swaps/{swap_id}` | any | — | Get swap status (UUID path param) |
@@ -546,7 +559,7 @@ Lightning-to-on-chain swaps via Boltz Exchange reverse submarine swaps.
 
 | Model | Field | Type | Default | Constraints |
 |---|---|---|---|---|
-| `InitiateSwapRequest` | `amount_sats` | `int` | *required* | 25,000–25,000,000 sats |
+| `InitiateSwapRequest` | `amount_sats` | `int` | *required* | Must fit a swap service's live limits (see `GET /fees`) |
 | | `destination_address` | `str` | *required* | 26–256 chars, validated per network |
 | | `routing_fee_limit_percent` | `float` | `3.0` | 0.1–10.0% |
 
@@ -560,6 +573,8 @@ Lightning-to-on-chain swaps via Boltz Exchange reverse submarine swaps.
 {
   "id": "uuid",
   "boltz_swap_id": "string",
+  "provider_id": "satsrouting",
+  "provider_name": "SATS Routing",
   "status": "created|paying_invoice|invoice_paid|claiming|claimed|completed|failed|cancelled|refunded",
   "boltz_status": "string",
   "invoice_amount_sats": 500000,
@@ -713,7 +728,7 @@ for protocol-level notes.
 | `401` | Missing, invalid, disabled, or expired API key |
 | `403` | Non-admin key used on an admin-only endpoint |
 | `404` | Resource not found (payment, invoice, swap, API key, transaction, address, block) |
-| `502` | LND or Boltz returned an error |
+| `502` | LND or a swap service returned an error |
 | `503` | LND or Mempool Explorer unreachable |
 
 ---
@@ -769,7 +784,7 @@ curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"address": "bc1q...", "amount_sats": 100000, "fee_priority": "medium"}' \
   "$BASE/v1/payments/send-onchain" | jq
 
-# ── Sweep to cold storage via Boltz ──
+# ── Sweep to cold storage through a swap service ──
 curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"amount_sats": 500000, "destination_address": "bc1q...", "routing_fee_limit_percent": 3.0}' \
   "$BASE/v1/cold-storage/initiate" | jq
@@ -786,7 +801,7 @@ curl -s -H "$AUTH" "$BASE/v1/mempool/address/bc1q.../utxos" | jq
 # ── Check mempool congestion before sending ──
 curl -s -H "$AUTH" "$BASE/v1/mempool/stats" | jq
 
-# ── Get current block height (for Boltz timeout monitoring) ──
+# ── Get current block height (for swap timeout monitoring) ──
 curl -s -H "$AUTH" "$BASE/v1/mempool/block/tip/height" | jq
 ```
 
@@ -842,7 +857,7 @@ Every endpoint description in the schema explains what the endpoint does and whe
 
 ---
 
-## Boltz Swap Lifecycle
+## Swap Lifecycle
 
 ```
 CREATED → PAYING_INVOICE → INVOICE_PAID → CLAIMING → CLAIMED → COMPLETED
@@ -918,7 +933,7 @@ session-authenticated UI at `/dashboard/`:
   the standard pay confirm panel.
 - The On-chain tab includes quick-access **Send** and **Receive** buttons next
   to the Sign / Verify message panel.
-- **Cold storage** sweep flow with live Boltz fee preview and swap-status
+- **Cold storage** sweep flow with live swap service fee preview and swap-status
   polling. When the optional electrs backend is configured, the swap
   detail panel also shows live claim-TX confirmation count and a
   tip-aware "blocks until timeout" indicator.
@@ -964,7 +979,7 @@ Tests use SQLite in-memory databases — no PostgreSQL, Redis, or LND required.
 - **Dashboard**: HMAC-signed session cookies with server-side revocation in Redis, CSRF double-submit, IP binding (when `TRUSTED_PROXIES` is configured), 30-minute idle timeout, and per-request CSP nonce.
 - **Network Validation**: Bitcoin addresses validated against the configured network to prevent mainnet/testnet mistakes.
 - **SSRF Hardening**: Outbound webhook and `LND_MEMPOOL_URL` targets are checked against private/loopback ranges at request time; peer-host inputs to LND are validated similarly.
-- **Tor Support**: Optional SOCKS5 proxy for .onion LND nodes and Boltz API.
+- **Tor Support**: Optional SOCKS5 proxy for .onion LND nodes and the swap services.
 - **Container Hardening**: `read_only`, `cap_drop=ALL`, `no-new-privileges`, non-root `appuser` in the API and worker containers.
 
 ---
@@ -978,7 +993,7 @@ agent-wallet/
 │   │   ├── admin.py                  # API key CRUD, audit log + verify, health
 │   │   ├── bolt12.py                 # /v1/bolt12/* (offers, invreqs, BIP-353, pay)
 │   │   ├── channels.py               # Connect peer, open channel
-│   │   ├── cold_storage.py           # Boltz swap endpoints + address validation
+│   │   ├── cold_storage.py           # Swap endpoints + address validation
 │   │   ├── mempool.py                # Tx lookup, address, blocks, congestion stats
 │   │   ├── payments.py               # Invoice, pay, send, address generation
 │   │   ├── sign.py                   # Sign / verify message (BIP-322, BIP-137, zbase32)
@@ -1004,7 +1019,7 @@ agent-wallet/
 │   ├── services/
 │   │   ├── alert_service.py          # Webhook alerts (DNS-rebind hardened)
 │   │   ├── audit_service.py          # Action logging + chain verify + retention prune
-│   │   ├── boltz_service.py          # Boltz Exchange reverse swaps
+│   │   ├── boltz_service.py          # Swaps through the swap services (Boltz API v2)
 │   │   ├── lnd_service.py            # LND REST API client
 │   │   ├── lnurl_service.py          # LNURL-pay / Lightning Address resolver
 │   │   ├── mempool_fee_service.py    # Public chain-state facade (delegates to a backend)
@@ -1052,8 +1067,8 @@ The full set of feature and operator guides lives under
 
 - [docs/secret_key_backup.md](docs/secret_key_backup.md) — backing up and protecting `SECRET_KEY` and at-rest encryption material
 - [docs/operator_tor_runbook.md](docs/operator_tor_runbook.md) — running and monitoring the bundled Tor SOCKS5 proxy
-- [docs/boltz.md](docs/boltz.md) — Boltz Exchange swap integration
-- [docs/boltz_recovery.md](docs/boltz_recovery.md) — recovering stuck or pending Boltz swaps
+- [docs/swaps.md](docs/swaps.md): swaps and swap services (provider list, failover, limits, recovery)
+- [docs/boltz_recovery.md](docs/boltz_recovery.md): recovering stuck or pending swaps
 - [docs/anonymize_troubleshooting.md](docs/anonymize_troubleshooting.md) — recovering Anonymize sessions stuck in `awaiting_reconciliation`
 
 ---

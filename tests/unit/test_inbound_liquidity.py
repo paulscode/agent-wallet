@@ -20,8 +20,25 @@ import pytest
 
 # ── Constants mirrored from dashboard.js ────────────────────────────
 
+# The wizard has no hardcoded swap limits: it reads ``min`` / ``max``
+# from the ``/cold-storage/fees`` response. These are the limits of the
+# loaded fees fixture the mirrors below use by default; ``limits=None``
+# mirrors "not loaded yet / no swap service answered".
 BOLTZ_MIN_AMOUNT_SATS = 25_000
 BOLTZ_MAX_AMOUNT_SATS = 25_000_000
+LIVE_LIMITS = (BOLTZ_MIN_AMOUNT_SATS, BOLTZ_MAX_AMOUNT_SATS)
+
+
+def swap_limit_error(amount: int, limits) -> str:
+    """Mirror of ``_swapAmountLimitError`` for loaded limits."""
+    lo, hi = limits
+    if amount < lo:
+        return f"The smallest swap the swap services accept right now is {lo:,} sats."
+    if amount > hi:
+        return f"The largest swap the swap services accept right now is {hi:,} sats."
+    return ""
+
+
 INBOUND_SAFETY_MARGIN_SATS = 5_000
 INBOUND_LOCAL_RESERVE_SATS = 10_000
 
@@ -90,29 +107,24 @@ def inbound_banner_kind(summary: Optional[dict], recv_amount_str: str) -> Option
     return None
 
 
-def inbound_channel_too_small(summary: Optional[dict]) -> bool:
-    if summary is None:
-        return False
-    if not inbound_has_active_channel(summary):
-        return False
-    local = inbound_local_balance_sats(summary)
-    return 0 < local < BOLTZ_MIN_AMOUNT_SATS
-
-
-def inbound_suggested_amount(summary: Optional[dict], seed_recv_amount: int = 0) -> int:
-    """Mirror of ``inboundSuggestedAmount``."""
+def inbound_suggested_amount(summary: Optional[dict], seed_recv_amount: int = 0, limits=LIVE_LIMITS) -> int:
+    """Mirror of ``inboundSuggestedAmount``. 0 while the limits are
+    not loaded."""
     local = inbound_local_balance_sats(summary)
     if local <= 0:
         return 0
+    if limits is None:
+        return 0
+    swap_min, swap_max = limits
     have = inbound_capacity_sats(summary)
     if seed_recv_amount > 0:
         target = max(0, seed_recv_amount - have) + INBOUND_SAFETY_MARGIN_SATS
     else:
         target = local // 2
     ceiling = max(0, local - INBOUND_LOCAL_RESERVE_SATS)
-    target = min(target, ceiling, BOLTZ_MAX_AMOUNT_SATS)
-    target = max(target, BOLTZ_MIN_AMOUNT_SATS)
-    if ceiling < BOLTZ_MIN_AMOUNT_SATS:
+    target = min(target, ceiling, swap_max)
+    target = max(target, swap_min)
+    if ceiling < swap_min:
         return 0
     return target
 
@@ -142,6 +154,7 @@ def inbound_can_submit(
     local_balance: int,
     loading: bool = False,
     boltz_reachable: bool = True,
+    limits=LIVE_LIMITS,
 ) -> bool:
     """Mirror of ``inboundCanSubmit``. The ``boltz_reachable`` gate
     was added during gap fixes — submit is disabled when
@@ -150,36 +163,44 @@ def inbound_can_submit(
         return False
     if not boltz_reachable:
         return False
-    if amount < BOLTZ_MIN_AMOUNT_SATS:
+    if limits is None:
         return False
-    if amount > BOLTZ_MAX_AMOUNT_SATS:
+    if amount < limits[0]:
+        return False
+    if amount > limits[1]:
         return False
     if amount > local_balance:
         return False
     return True
 
 
-def inbound_channel_too_small(summary: Optional[dict]) -> bool:
+def inbound_channel_too_small(summary: Optional[dict], limits=LIVE_LIMITS) -> bool:
     """Mirror of ``inboundChannelTooSmall``. True when a channel
-    exists but its local balance can't cover even the Boltz
-    minimum — wizard surfaces the non-actionable banner variant."""
+    exists but its local balance can't cover even the live swap
+    minimum; the wizard surfaces the non-actionable banner variant.
+    False while the limits are not loaded (no guessed minimum)."""
     if summary is None:
         return False
     if not inbound_has_active_channel(summary):
         return False
+    if limits is None:
+        return False
     local = inbound_local_balance_sats(summary)
-    return 0 < local < BOLTZ_MIN_AMOUNT_SATS
+    return 0 < local < limits[0]
 
 
-def inbound_max_addable_capacity(summary: Optional[dict]) -> int:
+def inbound_max_addable_capacity(summary: Optional[dict], limits=LIVE_LIMITS) -> int:
     """Mirror of ``inboundMaxAddableCapacity``. ``min(local - reserve,
-    BOLTZ_MAX)``, clamped to non-negative. Used by the "you can add
-    up to N sats" note when the user's seed exceeds capacity."""
+    live max)``, clamped to non-negative; only the channel caps it
+    while the limits are not loaded. Used by the "you can add up to
+    N sats" note when the user's seed exceeds capacity."""
     local = inbound_local_balance_sats(summary)
     if local <= 0:
         return 0
     ceiling = max(0, local - INBOUND_LOCAL_RESERVE_SATS)
-    return min(ceiling, BOLTZ_MAX_AMOUNT_SATS)
+    if limits is None:
+        return ceiling
+    return min(ceiling, limits[1])
 
 
 def inbound_capped_by_seed(summary: Optional[dict], seed_recv_amount: int) -> bool:
@@ -210,7 +231,15 @@ def inbound_boltz_reachable(boltz_fees: Optional[dict], boltz_fees_fetched: bool
         return False
     if boltz_fees is None:
         return False
-    return isinstance(boltz_fees.get("fees_percentage"), (int, float))
+    fmin = boltz_fees.get("min")
+    fmax = boltz_fees.get("max")
+    usable = (
+        isinstance(fmin, (int, float))
+        and math.isfinite(fmin)
+        and isinstance(fmax, (int, float))
+        and math.isfinite(fmax)
+    )
+    return isinstance(boltz_fees.get("fees_percentage"), (int, float)) and usable
 
 
 def inbound_banner_payload(
@@ -258,17 +287,19 @@ def inbound_terminal_view(status: Optional[str]) -> Optional[str]:
     return None
 
 
-def inbound_amount_error(amount: int, local_balance: int) -> str:
+def inbound_amount_error(amount: int, local_balance: int, limits=LIVE_LIMITS) -> str:
     """Mirror of ``inboundAmountError``. Returns the inline error
     string shown under the amount input, or empty string when the
     amount is acceptable. Note: this surfaces *user-typed* errors;
     the form-wide ``inboundBoltzReachable`` banner is independent."""
     if amount <= 0:
         return ""
-    if amount < BOLTZ_MIN_AMOUNT_SATS:
-        return f"Minimum is {BOLTZ_MIN_AMOUNT_SATS:,} sats."
-    if amount > BOLTZ_MAX_AMOUNT_SATS:
-        return f"Maximum is {BOLTZ_MAX_AMOUNT_SATS:,} sats."
+    if limits is None:
+        # The loading / unreachable banner covers this state.
+        return ""
+    limit_error = swap_limit_error(amount, limits)
+    if limit_error:
+        return limit_error
     if amount > local_balance:
         return f"You only have {local_balance:,} sats available on your channel."
     return ""
@@ -623,14 +654,25 @@ class TestBoltzReachable:
         )
 
     def test_zero_percentage_still_reachable(self):
-        # Edge: Boltz briefly advertising 0% (free promo) is a
-        # legitimate "reachable" state, not a fetch failure.
+        # Edge: a swap service briefly advertising 0% (free promo) is
+        # a legitimate "reachable" state, not a fetch failure.
         assert (
             inbound_boltz_reachable(
-                {"fees_percentage": 0},
+                {"min": 100_000, "max": 10_000_000, "fees_percentage": 0},
                 boltz_fees_fetched=True,
             )
             is True
+        )
+
+    def test_payload_without_limits_unreachable(self):
+        # Fees without finite limits can't validate an amount, so
+        # the form treats it like no answer (no made-up range).
+        assert (
+            inbound_boltz_reachable(
+                {"fees_percentage": 0.5},
+                boltz_fees_fetched=True,
+            )
+            is False
         )
 
     def test_loading_then_failed_flow(self):
@@ -658,12 +700,11 @@ class TestAmountError:
     def test_below_min(self):
         msg = inbound_amount_error(10_000, local_balance=200_000)
         assert "25,000" in msg
-        assert "minimum" in msg.lower()
+        assert "smallest swap" in msg.lower()
 
     def test_above_max(self):
         msg = inbound_amount_error(BOLTZ_MAX_AMOUNT_SATS + 1, local_balance=BOLTZ_MAX_AMOUNT_SATS * 2)
-        assert "25,000,000" in msg
-        assert "maximum" in msg.lower()
+        assert msg == "The largest swap the swap services accept right now is 25,000,000 sats."
 
     def test_exceeds_local(self):
         msg = inbound_amount_error(150_000, local_balance=100_000)
@@ -672,6 +713,30 @@ class TestAmountError:
 
     def test_valid_amount_no_error(self):
         assert inbound_amount_error(100_000, local_balance=200_000) == ""
+
+    def test_limits_follow_the_fees_response(self):
+        # Middle Way-like limits: 100k to 10M. No hardcoded range.
+        mw = (100_000, 10_000_000)
+        assert "100,000" in inbound_amount_error(50_000, local_balance=200_000, limits=mw)
+        assert "10,000,000" in inbound_amount_error(12_000_000, local_balance=50_000_000, limits=mw)
+
+    def test_no_limit_error_while_limits_unknown(self):
+        # Not loaded: the form banner says so; no invented range.
+        assert inbound_amount_error(10, local_balance=200_000, limits=None) == ""
+
+
+class TestInboundNoHardcodedLimits:
+    """While ``/cold-storage/fees`` has not given limits, the wizard
+    does not invent a range: no suggestion, no submit."""
+
+    def test_no_suggestion_without_limits(self):
+        assert inbound_suggested_amount(_summary(local=500_000), limits=None) == 0
+
+    def test_no_submit_without_limits(self):
+        assert inbound_can_submit(100_000, local_balance=500_000, limits=None) is False
+
+    def test_not_too_small_without_limits(self):
+        assert inbound_channel_too_small(_summary(active=1, local=1_000), limits=None) is False
 
 
 class TestSwapStepIndex:

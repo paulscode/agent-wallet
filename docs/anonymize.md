@@ -11,10 +11,11 @@ user-supplied destination address with materially improved forward
 anonymity relative to the chosen input. Sources may be the on-chain
 wallet, Lightning channels, or an external deposit; all on-chain
 sources are mandatorily normalised to the Lightning side via a
-Boltz submarine swap before any mixing hop runs.
+submarine swap (made through a swap service, see [swaps.md](swaps.md))
+before any mixing hop runs.
 
 The multi-hop pipeline composes from: Lightning self-routing,
-Boltz reverse swaps, and an optional private-channel ephemeral hop
+reverse swaps through a swap service, and an optional private-channel ephemeral hop
 (`priv_channel`). Score tiers are `weak` / `moderate` / `strong`.
 Lightning sources can reach `strong`; on-chain sources are capped at
 `moderate` (see [Score tiers](#score-tiers)).
@@ -54,7 +55,7 @@ destination:
                                    (optional priv_channel hop)
                                                 │
                                                 ▼
-                                       Boltz reverse swap
+                                          reverse swap
                                                 │
                                                 ▼
                                   destination address (on-chain)
@@ -115,9 +116,23 @@ exit are the same amount bin within a few days. Anyone who sees both
 can narrow your session to the other sessions of that size in that
 window." When the operators are small, that is a set of only a few
 sessions, so `moderate` is the honest label. While fewer than three
-operators are registered, a second cap holds on-chain sources at
-`moderate` as well. A Lightning source has no on-chain entry, so this
-cap does not apply to it.
+operators are enabled for new swaps, a second cap holds on-chain
+sources at `moderate` as well. A registry entry that is disabled for
+new swaps (Boltz today) does not count. The current registry enables
+two (SATS Routing and Middle Way), so this cap applies. A Lightning
+source has no on-chain entry, so these caps do not apply to it.
+
+### Amount bins and live limits
+
+The default bins are 100,000, 250,000, 500,000, 1,000,000 and
+2,000,000 sats (`ANONYMIZE_AMOUNT_BINS_SAT`; 50,000 and 5,000,000 were
+dropped). A bin is offered only when the enabled operators' live limits
+fit it: a Lightning source needs one reverse operator that takes the
+bin, an on-chain source needs a submarine operator and a reverse
+operator that both take it. `GET /dashboard/api/anonymize/policy`
+returns `amount_bins_sat` (bins usable by Lightning sources) and
+`onchain_amount_bins_sat` (bins usable by on-chain sources); the
+wizard's amount chips follow the source you pick.
 
 ### Chain backend and the tier cap
 
@@ -135,8 +150,8 @@ observer to leak to. Set `ANONYMIZE_TRUSTED_LOCAL_CHAIN_BACKEND=true` to
 exempt such a backend from the onion-only egress gate **without** the tier
 cap. The opt-in is honored only when *every* configured chain host is
 actually local — it is ignored on a genuinely public backend, so it cannot
-be used to relax a remote endpoint by mistake. The privacy-critical Boltz
-swap legs are unaffected and still must be `.onion`.
+be used to relax a remote endpoint by mistake. The privacy-critical swap
+legs are unaffected and still must go to the operators' `.onion` URLs.
 
 ---
 
@@ -180,13 +195,23 @@ stage adoption without re-rolling their base configuration:
 ## Operator registry
 
 `app/services/anonymize/operators.json` is the curated list of
-Boltz operators the per-session pair sampler draws from. Every
-multi-operator deployment must ship a verified registry; the
-loader **refuses to start** when the registry is non-empty and the
-detached signature does not verify against any pinned fingerprint
-in `ANONYMIZE_REGISTRY_RELEASE_KEY_FINGERPRINTS` (comma-separated;
-rotation is supported by pinning the old + new fingerprints
-simultaneously).
+swap operators (swap services running the Boltz backend) that both
+Anonymize and the wallet's own swaps use. Only entries with
+`enabled_for_new_swaps: true` take part in new sessions; today those
+are SATS Routing (`satsrouting`) and Middle Way (`middleway`). Boltz
+(`boltz-canonical`) stays in the list, disabled, so existing swaps made
+with it keep working. Eldamar has been removed. No operator is a
+hardcoded default for either leg: the reverse operator is picked per
+session among the enabled operators whose live limits fit the bin.
+See [swaps.md](swaps.md) for the entry format.
+
+The registry is trusted when its detached signature verifies against a
+pinned fingerprint in `ANONYMIZE_REGISTRY_RELEASE_KEY_FINGERPRINTS`
+(comma-separated; rotation is supported by pinning the old + new
+fingerprints simultaneously). When it does not verify, the service
+still starts, but every quote is capped at `weak` and the wallet makes
+no new swaps. `SWAP_PROVIDERS_OVERRIDE` (a JSON list in the same
+format) replaces the signed registry; the wallet logs it at startup.
 
 For the threat-model rationale behind why operator diversity
 matters, how the default chain is composed, and how to vet a
@@ -226,7 +251,7 @@ meet the threshold.
 The wizard's destination field accepts both raw Bitcoin addresses
 and BIP-353-style handles (``user@domain``). The handle is
 resolved at quote time via DoH-over-Tor through a dedicated
-``bip353_dns`` listener that is never shared with Boltz or
+``bip353_dns`` listener that is never shared with the swap operators or
 chain-backend traffic.
 
 | Setting | Default | Role |
@@ -374,7 +399,7 @@ seed without contaminating the others.
 
 ### Per-call-site Tor isolation
 
-Each call site (Boltz submarine, Boltz reverse, chain backend,
+Each call site (submarine swap operator, reverse swap operator, chain backend,
 BIP-353 DNS, quote-cache refresh) uses its own Tor SOCKS listener
 (`ANONYMIZE_TOR_SOCKS_PORTS`), distinct from LND traffic, so its
 circuit identity stays uncorrelated with the wallet's other egress.
@@ -397,7 +422,7 @@ Key points operators must understand:
 - The wallet delivers **forward anonymity**, not full
   unlinkability between the chosen input and the produced output.
 - The pipeline does **not** defeat a global passive adversary
-  watching all of LN + chain + Boltz simultaneously.
+  watching all of LN + chain + the swap operators simultaneously.
 - Coinjoin / payjoin are **out of scope**: there is no
   production-grade two-party coinjoin protocol that fits a
   single-sig, LND-only daemon. The wallet leans on LN + swaps
@@ -416,7 +441,7 @@ the default operator chain, see
 
 - Operator diversity & registry vetting: [`anonymize_operator_diversity.md`](anonymize_operator_diversity.md)
 - Troubleshooting `awaiting_reconciliation`: [`anonymize_troubleshooting.md`](anonymize_troubleshooting.md)
-- Boltz integration (cold-storage sweeps): [`boltz.md`](boltz.md)
+- Swaps and swap services (cold-storage sweeps, provider list): [`swaps.md`](swaps.md)
 - BOLT 12 subsystem: [`bolt12.md`](bolt12.md)
 - API-key model: [`api-keys.md`](api-keys.md)
 - Chain backend (Bitcoin side): [`electrs.md`](electrs.md)

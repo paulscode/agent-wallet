@@ -120,15 +120,23 @@
 <div class="panel">
   <p style="margin-top:0">
     <b>TL;DR.</b> The wallet's bundled <code>operators.json</code>
-    ships three operators: canonical Boltz, Middleway, and Eldamar.
-    The default chain puts <b>canonical Boltz on the reverse leg</b>
-    (where the destination address is exposed) and <b>Middleway →
-    Eldamar on the submarine leg</b> with a pre-funding fallback
-    chain. If both alts are unreachable at quote time, the wizard
-    offers single-operator Boltz at the cost of capping the tier at
-    <code>moderate</code>. All other privacy defenses — Tor stream
+    lists the swap operators (swap services running the Boltz backend).
+    Two are enabled for new swaps: <b>SATS Routing</b> and
+    <b>Middle Way</b>. Boltz stays in the list, disabled, so swaps
+    already made with it keep working; Eldamar has been removed. No
+    operator is a fixed default: the <b>reverse leg</b> (where the
+    destination address is exposed) goes to an enabled operator picked
+    per session whose live limits fit the amount, and the
+    <b>submarine leg</b> to the other one, with a pre-funding fallback
+    chain. If no second operator is reachable at quote time, the
+    wizard offers a single operator on both legs at the cost of
+    capping the tier at <code>moderate</code>. With fewer than three
+    operators enabled for new swaps (two today), on-chain sources are
+    capped at <code>moderate</code> anyway. Amount bins
+    (100,000 to 2,000,000 sats by default) are offered only when the
+    enabled operators' live limits fit them. All other privacy defenses (Tor stream
     isolation, amount binning, MPP fragmentation, randomized
-    inter-leg delay: apply on every session
+    inter-leg delay) apply on every session
     regardless of the operator pair.
   </p>
 </div>
@@ -137,7 +145,7 @@
 <p>An on-chain anonymize session has two halves:</p>
 <ol>
   <li><b>Submarine swap.</b> Your on-chain BTC funds a lockup address
-    controlled by Boltz operator A; operator A pays you Lightning
+    controlled by swap operator A; operator A pays you Lightning
     sats.</li>
   <li><b>Reverse swap.</b> You pay Lightning sats to operator B;
     operator B sends BTC to your destination address.</li>
@@ -213,8 +221,8 @@
 <h2>What the wallet can't defend against in software</h2>
 <p>Two things genuinely require operator diversity:</p>
 <ol>
-  <li><b>A logging-then-correlating operator.</b> If Boltz (or any
-    single operator) chooses to log both halves and run a correlation
+  <li><b>A logging-then-correlating operator.</b> If any single
+    operator chooses to log both halves and run a correlation
     pipeline on its own data, no in-wallet mitigation breaks the
     link. The wallet can raise the noise floor but can't make the
     data unavailable.</li>
@@ -230,14 +238,16 @@
 
 <h2>How to add a second operator</h2>
 <p>
-  Set both <code>BOLTZ_SUBMARINE_ONION_URL</code> and
-  <code>BOLTZ_REVERSE_ONION_URL</code> in your <code>.env</code> to
-  distinct onion URLs of two independent Boltz-compatible operators.
-  The wizard re-renders the tier badge and removes the banner without
-  a redeploy.
+  Operators come only from the signed registry, or from
+  <code>SWAP_PROVIDERS_OVERRIDE</code> in your <code>.env</code> (a
+  JSON list in the same format as <code>operators.json</code>, which
+  replaces the signed registry). Two distinct operators enabled for new
+  swaps lift the distinct-operators cap and remove the banner. The
+  old per-leg <code>BOLTZ_SUBMARINE_*</code> and
+  <code>BOLTZ_REVERSE_*</code> URL settings are gone.
 </p>
 <p>
-  Picking a non-canonical operator deserves diligence — onion
+  Adding an operator deserves diligence: onion
   authenticity, Lightning liquidity in your bin range, contact
   responsiveness, backend version, uptime history. The maintainer
   runbook has the full checklist plus pointers to community-curated

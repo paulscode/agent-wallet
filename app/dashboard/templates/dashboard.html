@@ -3579,8 +3579,8 @@
                                             If it's already tied to your identity (KYC withdrawal, reused
                                             address, address clustering), observers can tell you ran a
                                             privacy session — they just can't see the outcome.
-                                            With a single Boltz operator handling both legs, if that
-                                            operator were to be compromised, it could link the two.
+                                            With a single swap service handling both legs, if that
+                                            service were to be compromised, it could link the two.
                                             <span class="block mt-1">
                                                 <a x-bind:href="anonymizeOperatorDiversityLearnMoreUrl()"
                                                    target="_blank" rel="noopener"
@@ -3653,6 +3653,10 @@
                                                     </div>
                                                 </template>
                                             </div>
+                                            <p x-show="anonymizeNoBinsAvailable" x-cloak
+                                               class="text-[11px] text-neon-yellow mt-1">
+                                                No amount fits the swap services' current limits for this source right now. Try again later or pick another source.
+                                            </p>
                                             <p x-show="anonymizeValidateAmount()"
                                                class="text-[11px] text-red-400 mt-1"
                                                x-text="anonymizeValidateAmount()"></p>
@@ -3969,7 +3973,7 @@
                                 <!- — chain-exhausted modal. Shown when the
                                      quote endpoint returns HTTP 409 ``submarine_chain_exhausted``,
                                      indicating both alt operators were unreachable. The user can
-                                     consent to single-operator-Boltz (capped at moderate tier)
+                                     consent to a single swap service on both legs (capped at moderate tier)
                                      or cancel and try again later. -->
                                 <div x-show="anonymizeShowSingleOperatorFallbackModal" x-cloak
                                      class="absolute inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm"
@@ -3988,7 +3992,7 @@
                                             </p>
                                             <ol class="list-decimal pl-5 space-y-1.5 text-gray-300">
                                                 <li>
-                                                    Proceed with single-operator (Boltz on both legs).
+                                                    Proceed with a single operator (one swap service on both legs).
                                                     Privacy tier capped at <strong>moderate</strong>.
                                                 </li>
                                                 <li>
@@ -6051,8 +6055,9 @@
                            user opens the dialog this session); show a
                            non-alarming spinner.
                          * reachable — happy path; nothing to show here.
-                         * unreachable — fetch completed but Boltz didn't
-                           return a usable payload. Show the red banner.
+                         * unreachable: fetch completed but no swap service
+                           returned a usable payload. Show the red banner
+                           with the backend's reason.
                          The loading branch matters because the Tor-
                          routed /cold-storage/fees call can take several
                          seconds; without it, the unreachable banner
@@ -6067,9 +6072,7 @@
                         <div class="flex items-start gap-2 p-3 rounded-lg bg-neon-pink/10 border border-neon-pink/30">
                             <i data-lucide="alert-circle" class="w-4 h-4 text-neon-pink shrink-0 mt-0.5"></i>
                             <div class="flex-1 min-w-0">
-                                <p class="text-xs text-neon-pink">
-                                    Our liquidity service is temporarily unreachable.
-                                </p>
+                                <p class="text-xs text-neon-pink" x-text="swapLimitsUnavailableText"></p>
                                 <p class="text-[11px] text-neon-pink/80 mt-1">
                                     Please try again in a few minutes.
                                 </p>
@@ -6454,7 +6457,7 @@
                             <div class="flex items-start gap-2 p-3 rounded-lg bg-neon-pink/10 border border-neon-pink/30">
                                 <i data-lucide="alert-circle" class="w-4 h-4 text-neon-pink shrink-0 mt-0.5"></i>
                                 <div class="flex-1 min-w-0">
-                                    <p class="text-xs text-neon-pink">Our liquidity service is temporarily unreachable.</p>
+                                    <p class="text-xs text-neon-pink" x-text="swapLimitsUnavailableText"></p>
                                     <p class="text-[11px] text-neon-pink/80 mt-1">Please try again in a few minutes.</p>
                                 </div>
                             </div>
@@ -6648,7 +6651,7 @@
                         </div>
                         <template x-if="ciShouldShowLockupTxid">
                             <div>
-                                <p class="text-xs uppercase tracking-wider text-gray-500 mb-1.5">Boltz lockup transaction</p>
+                                <p class="text-xs uppercase tracking-wider text-gray-500 mb-1.5">Swap service lockup transaction</p>
                                 <div class="flex items-center gap-2 bg-navy-800 border border-navy-700 rounded px-3 py-2">
                                     <span class="font-mono text-xs text-gray-300 truncate flex-1" x-text="ciLockupTxid"></span>
                                     <button @click="copyText(ciLockupTxid)" class="text-gray-500 hover:text-neon-green transition-colors" title="Copy transaction ID">
@@ -6661,11 +6664,11 @@
                                 <p class="text-[11px] text-gray-500 mt-1.5 text-center leading-relaxed">
                                     <template x-if="ciLockupConfirmations !== null">
                                         <span>
-                                            <span x-text="ciLockupConfirmations"></span> confirmation<span x-text="ciLockupConfirmations === 1 ? '' : 's'"></span> on Boltz's lockup. Once it has enough, we'll claim it to your wallet.
+                                            <span x-text="ciLockupConfirmations"></span> confirmation<span x-text="ciLockupConfirmations === 1 ? '' : 's'"></span> on the swap service's lockup. Once it has enough, we'll claim it to your wallet.
                                         </span>
                                     </template>
                                     <template x-if="ciLockupConfirmations === null">
-                                        <span>Boltz has locked the funds on-chain. Once the lockup confirms, we'll claim it to your wallet.</span>
+                                        <span><span x-text="ciSwapProviderLabel"></span> has locked the funds on-chain. Once the lockup confirms, we'll claim it to your wallet.</span>
                                     </template>
                                 </p>
                             </div>
@@ -7350,7 +7353,7 @@
                             <h3 class="text-sm font-medium text-white">Lightning → Cold Storage</h3>
                         </div>
                         <p class="text-[11px] text-gray-400">
-                            Trustless reverse swap via <a href="https://boltz.exchange" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-blue-300 underline underline-offset-2">Boltz Exchange</a>. Non-custodial, time-locked contracts.
+                            <span x-text="coldSwapIntroText"></span> Non-custodial, time-locked contracts.
                         </p>
                     </div>
 
@@ -7365,17 +7368,17 @@
                     <!-- Stale pair-info banner. Surfaces when the
                          /cold-storage/fees response is served from
                          the never-expiring fallback cache because
-                         Boltz's API is currently unreachable. The
+                         no swap service is answering right now. The
                          Review Swap button is gated on the
                          "Proceed anyway" checkbox so the operator
                          can't silently accept outdated fees. -->
-                    <template x-if="boltzFees && boltzFees.stale">
+                    <template x-if="boltzFeesStale">
                         <div class="bg-neon-yellow/5 border border-neon-yellow/30 rounded-lg p-3 space-y-2">
                             <p class="text-[11px] text-neon-yellow">
-                                <strong>⚠ Boltz API unreachable.</strong>
+                                <strong>⚠ Swap service unreachable.</strong>
                                 Fees shown are from cache and may be
                                 outdated. Wait a minute and refresh,
-                                or proceed at your own risk — the
+                                or proceed at your own risk: the
                                 actual swap quote may differ from
                                 the preview below.
                             </p>
@@ -7404,11 +7407,17 @@
                         <input type="number" x-model.number="coldBoltzAmount" min="1"
                             :placeholder="boltzPlaceholder()"
                             class="w-full px-3 py-2.5 bg-navy-900/50 border border-navy-600 rounded-lg text-white text-sm font-mono placeholder-gray-600 focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20">
+                        <!-- Limits come from /cold-storage/fees only. While
+                             they are not loaded, say so (Review Swap stays
+                             disabled) rather than showing a made-up range. -->
+                        <template x-if="!boltzFeesUsable">
+                            <p class="text-[10px] text-gray-500 mt-1" x-text="swapLimitsUnavailableText"></p>
+                        </template>
                         <template x-if="coldBoltzAmountBelowMin()">
-                            <p class="text-[10px] text-neon-pink mt-1">Minimum: <span x-text="formatSats(boltzFees.min)"></span> sats</p>
+                            <p class="text-[10px] text-neon-pink mt-1" x-text="coldBoltzLimitError"></p>
                         </template>
                         <template x-if="coldBoltzAmountAboveMax()">
-                            <p class="text-[10px] text-neon-pink mt-1">Maximum: <span x-text="formatSats(boltzFees.max)"></span> sats</p>
+                            <p class="text-[10px] text-neon-pink mt-1" x-text="coldBoltzLimitError"></p>
                         </template>
                         <template x-if="coldBoltzAmount > localBalance">
                             <p class="text-[10px] text-neon-pink mt-1">Exceeds spendable balance (<span x-text="formatSats(localBalance)"></span> sats)</p>
@@ -7419,7 +7428,7 @@
                     <template x-if="isBoltzAmountInRange()">
                         <div class="bg-navy-900/30 border border-navy-700 rounded-lg p-3 space-y-1.5">
                             <div class="flex justify-between text-xs">
-                                <span class="text-gray-500">Boltz fee (<span x-text="boltzFees.fees_percentage"></span>%)</span>
+                                <span class="text-gray-500">Swap service fee (<span x-text="boltzFees.fees_percentage"></span>%)</span>
                                 <span class="text-gray-300 font-mono" x-text="'-' + formatSats(boltzFeeAmount()) + ' sats'"></span>
                             </div>
                             <div class="flex justify-between text-xs">
@@ -7454,6 +7463,7 @@
                                                 :class="swap.status === 'completed' ? 'text-neon-green bg-neon-green/10' : swap.status === 'failed' || swap.status === 'cancelled' ? 'text-neon-pink bg-neon-pink/10' : 'text-neon-yellow bg-neon-yellow/10'"
                                                 x-text="swap.status"></span>
                                             <span class="text-gray-400 font-mono" x-text="formatSats(swap.invoice_amount_sats || 0) + ' sats'"></span>
+                                            <span class="text-gray-500 text-[10px] truncate" x-show="swapRowProviderName(swap)" x-text="swapRowProviderName(swap)"></span>
                                         </div>
                                         <span class="text-gray-600 text-[10px]" x-text="formatDateStr(swap.created_at)"></span>
                                     </div>
@@ -7477,7 +7487,7 @@
                             <template x-if="boltzFees">
                                 <div class="space-y-2">
                                     <div class="flex justify-between">
-                                        <span class="text-gray-500">Boltz fee (<span x-text="boltzFees.fees_percentage"></span>%)</span>
+                                        <span class="text-gray-500">Swap service fee (<span x-text="boltzFees.fees_percentage"></span>%)</span>
                                         <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzFeeAmount())"></span>
                                     </div>
                                     <div class="flex justify-between">
@@ -7524,6 +7534,11 @@
                         <h3 class="text-sm font-medium text-white">Swap Progress</h3>
                         <span class="w-4 h-4 border-2 border-blue-400 border-t-transparent rounded-full animate-spin inline-block"></span>
                     </div>
+                    <!-- The swap service this swap was made with. Status,
+                         claim and refund always go to that service. -->
+                    <p x-show="activeSwapProviderName" class="text-[11px] text-gray-500">
+                        Swap service: <span class="text-gray-300" x-text="activeSwapProviderName"></span>
+                    </p>
                     <!-- Step tracker -->
                     <div class="space-y-0">
                         <template x-for="(step, idx) in swapSteps" :key="step.key">
@@ -7549,7 +7564,7 @@
                                         x-text="step.label"></p>
                                     <p class="text-[10px]"
                                         :class="idx === activeSwapStep ? 'text-gray-400' : 'text-gray-600'"
-                                        x-text="step.desc"></p>
+                                        x-text="swapStepDesc(step)"></p>
                                 </div>
                             </div>
                         </template>
@@ -7583,7 +7598,7 @@
                          confirmation independently — same policy
                          applied to the onboarding wizard's
                          ``connecting`` step and the inbound dialog. -->
-                    <!-- Boltz lockup tx, surfaced during the wait window
+                    <!-- Swap service lockup tx, surfaced during the wait window
                          between LN payment and our own claim broadcast.
                          Same affordance set as the claim panel below
                          (copy + mempool explorer link) so the user can
@@ -7594,7 +7609,7 @@
                          this hides and the claim panel takes over. -->
                     <template x-if="shouldShowActiveSwapLockupTxid">
                         <div class="bg-navy-900/50 border border-navy-700 rounded-lg p-3 space-y-2.5">
-                            <span class="text-[10px] text-gray-500 uppercase tracking-wider block">Boltz lockup transaction</span>
+                            <span class="text-[10px] text-gray-500 uppercase tracking-wider block">Swap service lockup transaction</span>
                             <p class="font-mono text-xs text-gray-300 break-all select-all" x-text="activeSwapLockupTxid"></p>
                             <div class="flex gap-2 pt-1">
                                 <button @click="copyText(activeSwapLockupTxid)"
@@ -7614,11 +7629,11 @@
                             <p class="text-[11px] text-gray-500 text-center pt-1 leading-relaxed">
                                 <template x-if="activeSwapLockupConfirmations !== null">
                                     <span>
-                                        <span x-text="activeSwapLockupConfirmations"></span> confirmation<span x-text="activeSwapLockupConfirmations === 1 ? '' : 's'"></span> on Boltz's lockup. Once it has enough, we'll claim it to your wallet.
+                                        <span x-text="activeSwapLockupConfirmations"></span> confirmation<span x-text="activeSwapLockupConfirmations === 1 ? '' : 's'"></span> on the swap service's lockup. Once it has enough, we'll claim it to your wallet.
                                     </span>
                                 </template>
                                 <template x-if="activeSwapLockupConfirmations === null">
-                                    <span>Boltz has locked the funds on-chain. Once the lockup confirms, we'll claim it to your wallet.</span>
+                                    <span><span x-text="activeSwapProviderLabel"></span> has locked the funds on-chain. Once the lockup confirms, we'll claim it to your wallet.</span>
                                 </template>
                             </p>
                         </div>

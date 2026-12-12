@@ -47,13 +47,11 @@ const ONBOARDING_PLAN_KEY = 'awOnboardingPlan';
 const ONBOARDING_SAFETY_BUFFER_SATS = 10000;
 const ONBOARDING_SAFETY_BUFFER_PCT = 0.02;
 
-// Inbound-liquidity wizard (Add Receive Capacity). Mirrors the
-// Boltz reverse-swap thresholds enforced server-side in
-// ``app/services/boltz_service.py``. The wizard hides the routing
-// fee limit and amount-bounds chrome behind these constants so the
-// dialog only surfaces one decision (amount).
-const BOLTZ_MIN_AMOUNT_SATS = 25_000;
-const BOLTZ_MAX_AMOUNT_SATS = 25_000_000;
+// Swap amount limits are not hardcoded: they come from the live
+// ``/cold-storage/fees`` response (``min`` is the smallest minimum and
+// ``max`` the largest maximum across the enabled swap services that
+// answer). Until that response lands the wizards treat the limits as
+// unknown and block submit; see ``swapLimitsKnown``.
 // Lightning-leg routing-fee budget reserved on top of the invoice amount.
 // Mirrors ``routing_fee_buffer_pct`` in ``cold_storage_initiate``
 // (app/dashboard/api.py); keep in sync. The wizard caps Max-button amounts
@@ -131,9 +129,9 @@ const GLOSSARY = {
         title: 'Bitcoin chain / on-chain',
         body: 'The main Bitcoin ledger — slower than Lightning (~10 minutes per confirmation) and has a per-transaction fee, but anyone can see and verify the transaction with a block explorer.',
     },
-    'boltz': {
-        title: 'Boltz Exchange',
-        body: 'Boltz is the service we use to convert sats between Lightning and the Bitcoin chain. Your wallet already uses it for the "Cold Storage" and "Add Receive Capacity" features. No account or login — every transaction is independent.',
+    'swap-service': {
+        title: 'Swap service',
+        body: 'A swap service converts sats between Lightning and the Bitcoin chain. Your wallet uses one for the "Cold Storage" and "Add Receive Capacity" features. It tries SATS Routing first and Middle Way second, picking the first one whose current limits fit the amount. No account or login, and every swap is independent. Each swap stays with the service that made it, and the wallet can still claim or refund it from its own stored data if that service goes away.',
     },
     'confirmation': {
         title: 'Confirmation',
@@ -374,13 +372,16 @@ document.addEventListener('alpine:init', () => {
         anonymizeWizardSourceKind: 'lightning-self',
         anonymizeWizardDestinationAddress: '',
         anonymizeWizardRequestedAmountSat: 250000,
-        // Fallback bin-amount ladder used when the operator's policy
-        // hasn't loaded yet OR is misconfigured with an empty
-        // ``amount_bins_sat``. The runtime chip list is exposed via
-        // the ``anonymizeBinPresets`` getter, which prefers the
-        // operator's actual configuration when available.
+        // Fallback bin-amount ladder used only while the policy
+        // hasn't loaded yet (it matches the server's default bins).
+        // Once the policy lands, the chips come from the policy's
+        // ``amount_bins_sat`` (Lightning sources) or
+        // ``onchain_amount_bins_sat`` (on-chain sources), which list
+        // only the bins the enabled swap services' live limits fit.
+        // An empty list then means no bin fits right now. The runtime
+        // chip list is exposed via the ``anonymizeBinPresets`` getter.
         _anonymizeBinPresetsFallback: [
-            10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000,
+            100000, 250000, 500000, 1000000, 2000000,
         ],
         // Debounce timer for the inline-quote auto-fetch.
         _anonymizeQuoteDebounceTimer: null,
@@ -511,6 +512,7 @@ document.addEventListener('alpine:init', () => {
             max_sat: 0,
             bitcoin_network: '',
             amount_bins_sat: [],
+            onchain_amount_bins_sat: [],
             operator_diversity: {},
             disclosures: {},
             clock_skew: null,
@@ -828,6 +830,10 @@ document.addEventListener('alpine:init', () => {
         // briefly flashes the unreachable banner during the
         // initial Tor-routed fetch.
         _boltzFeesFetched: false,
+        // Error detail from the last failed ``/cold-storage/fees``
+        // fetch (for example "No swap service is answering right
+        // now."). Empty after a successful fetch.
+        boltzFeesError: '',
         coldLoading: false,
         coldResultData: null,
         coldResult: '',
@@ -857,6 +863,11 @@ document.addEventListener('alpine:init', () => {
         // user-relevant artifact — the tx that lands in their wallet).
         activeSwapLockupTxid: '',
         activeSwapLockupConfirmations: null,
+        // Display name of the swap service this swap was made with
+        // (``provider_name`` on the initiate and detail responses).
+        // Empty when unknown; ``activeSwapProviderLabel`` falls back
+        // to "the swap service".
+        activeSwapProviderName: '',
         // Recovery hint surfaced by the cold-storage swap detail
         // endpoint. Shape: ``{ state, severity, headline, detail,
         // actions: [...], metadata: {...} }``. ``null`` when the
@@ -868,7 +879,7 @@ document.addEventListener('alpine:init', () => {
         activeSwapRecoveryError: '',
         swapIsFailed: false,
         swapSteps: [
-            { key: 'created', label: 'Created', desc: 'Swap initiated with Boltz' },
+            { key: 'created', label: 'Created', desc: 'Swap initiated with the swap service' },
             { key: 'paying', label: 'Paying Invoice', desc: 'Lightning payment in progress' },
             { key: 'claiming', label: 'Claiming', desc: 'Broadcasting on-chain claim' },
             { key: 'completed', label: 'Complete', desc: 'Funds sent to cold storage' },
@@ -950,6 +961,7 @@ document.addEventListener('alpine:init', () => {
         // we can broadcast our own claim tx (which sets ``ciClaimTxid``).
         ciLockupTxid: '',
         ciLockupConfirmations: null,
+        ciSwapProviderName: '',    // provider_name of the per-channel swap
         ciSwapError: '',
         ciSwapRecovery: null,      // backend recovery hint for a stuck swap
         ciRecoveryBusy: false,
@@ -1245,6 +1257,24 @@ document.addEventListener('alpine:init', () => {
         get shouldShowActiveSwapLockupTxid() {
             return !!this.activeSwapLockupTxid && !this.activeSwapClaimTxid;
         },
+        /** Swap service of the Cold Storage swap in progress, for
+         *  sentences ("SATS Routing has locked the funds"). */
+        get activeSwapProviderLabel() {
+            return this.activeSwapProviderName || 'The swap service';
+        },
+        /** Progress-step description. The "Created" step names the
+         *  swap service the swap was made with, when known. */
+        swapStepDesc(step) {
+            if (step && step.key === 'created') {
+                return 'Swap initiated with ' + (this.activeSwapProviderName || 'the swap service');
+            }
+            return (step && step.desc) || '';
+        },
+        /** Swap service name for a swap-history row ("" when the row
+         *  has none, e.g. a server that predates provider tracking). */
+        swapRowProviderName(swap) {
+            return (swap && swap.provider_name) || '';
+        },
         /** Whether the active swap-recovery banner has actions to render. */
         get swapRecoveryHasActions() {
             const r = this.activeSwapRecovery;
@@ -1277,18 +1307,19 @@ document.addEventListener('alpine:init', () => {
             this.activeSwapClaimConfirmations = null;
             this.activeSwapLockupTxid = '';
             this.activeSwapLockupConfirmations = null;
+            this.activeSwapProviderName = '';
             this.coldBoltzAmount = null;
             this.coldBoltzAddress = '';
             this.coldBoltzAcceptStale = false;
         },
-        /** Set Boltz amount to maximum sendable. Falls back to the
-         *  hard-coded Boltz cap when the fees fetch hasn't returned
-         *  a usable max yet — without this, clicking Send Max during
-         *  the initial loading window would set the amount to
-         *  ``-Infinity`` (the sentinel default for ``boltzFees.max``)
-         *  and the input would display garbage. */
+        /** Set the swap amount to the maximum sendable. Does nothing
+         *  while the swap limits are not loaded: there is no maximum
+         *  to cap at yet (``boltzFees.max`` is the sentinel
+         *  ``-Infinity`` until the fees fetch lands), and the form
+         *  shows that the limits are loading or unavailable. */
         setMaxBoltzAmount() {
-            const max = this.boltzFeesUsable ? this.boltzFees.max : 25000000;
+            if (!this.boltzFeesUsable) return;
+            const max = this.boltzFees.max;
             const raw = Math.min(
                 this.summary?.lightning?.local_balance_sat || 0,
                 max,
@@ -1343,30 +1374,96 @@ document.addEventListener('alpine:init', () => {
         boltzReceiveAmount() {
             return Math.max(0, this.coldBoltzAmount - this.boltzFeeAmount() - this.boltzMinerTotal());
         },
-        /** Whether the entered Boltz amount is within the allowed range. */
+        /** Whether the entered amount is within the live swap limits.
+         *  False while the limits are not loaded. */
         isBoltzAmountInRange() {
-            return this.coldBoltzAmount > 0
-                && this.boltzFees
-                && this.coldBoltzAmount >= (this.boltzFees.min || 0)
-                && this.coldBoltzAmount <= (this.boltzFees.max || 25000000);
+            return this.boltzFeesUsable
+                && this.coldBoltzAmount > 0
+                && this.coldBoltzAmount >= this.boltzFees.min
+                && this.coldBoltzAmount <= this.boltzFees.max;
         },
-        /** Boltz fee range placeholder text. Falls back to the
-         *  hard-coded range while ``boltzFees`` is still at the
-         *  sentinel default \u2014 otherwise the placeholder reads
-         *  "\u221e \u2013 -\u221e" during the initial fetch window. */
+        /** Amount placeholder: the live limit range, or a loading /
+         *  unavailable hint. Never invents a range. */
         boltzPlaceholder() {
-            if (!this.boltzFeesUsable) return '25,000 \u2013 25,000,000';
-            return this.formatSats(this.boltzFees.min) + ' \u2013 ' + this.formatSats(this.boltzFees.max);
+            if (!this.boltzFeesUsable) {
+                return this._boltzFeesFetched ? 'Swap limits unavailable' : 'Loading swap limits...';
+            }
+            return this.formatSats(this.boltzFees.min) + ' to ' + this.formatSats(this.boltzFees.max);
         },
-        /** Whether the Review Swap button should be disabled. */
+        /** Whether the Review Swap button should be disabled. Blocks
+         *  submit while the swap limits are not loaded. */
         get boltzReviewDisabled() {
+            if (!this.boltzFeesUsable) return true;
             var b = this.boltzFees;
             return !this.coldBoltzAddress
                 || this.coldBoltzAddress.length < 26
                 || !this.coldBoltzAmount
-                || (b && (this.coldBoltzAmount < b.min || this.coldBoltzAmount > b.max))
+                || this.coldBoltzAmount < b.min
+                || this.coldBoltzAmount > b.max
                 || this.coldBoltzAmount > this.localBalance
-                || (b && b.stale && !this.coldBoltzAcceptStale);
+                || (b.stale && !this.coldBoltzAcceptStale);
+        },
+        /** True when the fees response came from the stale cache.
+         *  Getter so the template doesn't need ``boltzFees && boltzFees.stale``. */
+        get boltzFeesStale() {
+            const b = this.boltzFees || {};
+            return !!b.stale;
+        },
+
+        // ── Swap limits (from /cold-storage/fees) ──
+        // ``min`` is the smallest minimum and ``max`` the largest
+        // maximum across the enabled swap services that answer.
+        // There are no hardcoded fallbacks: while the limits are not
+        // loaded, the wizards say so and block submit.
+
+        /** Smallest swap the swap services accept, or 0 when unknown. */
+        get swapMinSats() {
+            return this.boltzFeesUsable ? this.boltzFees.min : 0;
+        },
+        /** Largest swap the swap services accept, or 0 when unknown. */
+        get swapMaxSats() {
+            return this.boltzFeesUsable ? this.boltzFees.max : 0;
+        },
+        /** Why the swap limits can't be used right now: still loading,
+         *  or the backend's error detail (for example "No swap service
+         *  is answering right now."). Empty when the limits are usable. */
+        get swapLimitsUnavailableText() {
+            if (this.boltzFeesUsable) return '';
+            if (!this._boltzFeesFetched) return 'Swap limits are still loading.';
+            return this.boltzFeesError
+                || 'No swap service is answering right now, so a swap cannot start. Please try again in a few minutes.';
+        },
+        /** Cold Storage Lightning tab intro line. Names the swap
+         *  service that would be tried first, when the fees response
+         *  says which one. */
+        get coldSwapIntroText() {
+            const b = this.boltzFees || {};
+            if (b.provider_name) {
+                return 'Trustless reverse swap through a swap service ('
+                    + b.provider_name + ' is tried first).';
+            }
+            return 'Trustless reverse swap through a swap service.';
+        },
+        /** Limit message for an amount, shared by the swap wizards.
+         *  Empty when the amount fits the live limits. */
+        _swapAmountLimitError(amount) {
+            if (!this.boltzFeesUsable) return this.swapLimitsUnavailableText;
+            if (amount < this.boltzFees.min) {
+                return 'The smallest swap the swap services accept right now is '
+                    + this.formatSats(this.boltzFees.min) + ' sats.';
+            }
+            if (amount > this.boltzFees.max) {
+                return 'The largest swap the swap services accept right now is '
+                    + this.formatSats(this.boltzFees.max) + ' sats.';
+            }
+            return '';
+        },
+        /** Cold-Storage Lightning tab: inline limit message for the
+         *  typed amount (empty when it fits or nothing is typed). */
+        get coldBoltzLimitError() {
+            if (!this.boltzFeesUsable) return '';
+            if (!(this.coldBoltzAmount > 0)) return '';
+            return this._swapAmountLimitError(this.coldBoltzAmount);
         },
         /** Dismiss the toast notification after a delay. */
         initToastDismiss() {
@@ -2918,8 +3015,12 @@ document.addEventListener('alpine:init', () => {
             // requested bin unaffordable. Snap to the largest
             // still-allowed-AND-affordable bin so the wizard doesn't
             // leave the user staring at a disabled selection.
-            if (this.anonymizeBinDisabled(this.anonymizeWizardRequestedAmountSat)) {
-                const bins = this.anonymizeBinPresets || [];
+            // On-chain and Lightning sources can have different bin
+            // lists, so the current amount may not be a chip any more.
+            const binsNow = this.anonymizeBinPresets || [];
+            if (binsNow.indexOf(this.anonymizeWizardRequestedAmountSat) < 0
+                    || this.anonymizeBinDisabled(this.anonymizeWizardRequestedAmountSat)) {
+                const bins = binsNow;
                 let best = null;
                 for (const amt of bins) {
                     if (this.anonymizeBinDisabled(amt)) continue;
@@ -3024,7 +3125,7 @@ document.addEventListener('alpine:init', () => {
          *  (the getter falls back to the hardcoded ladder, which
          *  always includes 250,000). */
         _anonymizeSnapAmountToPolicyBins(policy) {
-            const bins = (policy || {}).amount_bins_sat;
+            const bins = this._anonymizeBinsForSource(policy, this.anonymizeWizardIsOnchainSource);
             if (!Array.isArray(bins) || bins.length === 0) return;
             const target = Number(this.anonymizeWizardRequestedAmountSat) || 0;
             if (bins.indexOf(target) >= 0) return;
@@ -3056,11 +3157,31 @@ document.addEventListener('alpine:init', () => {
          *  The server quantizes the requested amount on POST in any
          *  case — this getter just keeps the chips honest. */
         get anonymizeBinPresets() {
-            const fromPolicy = (this.anonymizePolicy || {}).amount_bins_sat;
-            if (Array.isArray(fromPolicy) && fromPolicy.length > 0) {
-                return fromPolicy;
+            if (!this.anonymizePolicyLoaded) {
+                return this._anonymizeBinPresetsFallback;
             }
-            return this._anonymizeBinPresetsFallback;
+            return this._anonymizeBinsForSource(
+                this.anonymizePolicy, this.anonymizeWizardIsOnchainSource);
+        },
+
+        /** Bin list for a source kind from a loaded policy. On-chain
+         *  sources use ``onchain_amount_bins_sat``; Lightning sources
+         *  use ``amount_bins_sat``. A server that predates the
+         *  on-chain list only sends ``amount_bins_sat``, so on-chain
+         *  sources fall back to it when the field is missing. */
+        _anonymizeBinsForSource(policy, isOnchain) {
+            const p = policy || {};
+            const list = isOnchain ? p.onchain_amount_bins_sat : p.amount_bins_sat;
+            if (Array.isArray(list)) return list;
+            if (isOnchain && Array.isArray(p.amount_bins_sat)) return p.amount_bins_sat;
+            return [];
+        },
+
+        /** True when the policy has loaded and no bin fits the swap
+         *  services' current limits for the chosen source. Drives the
+         *  "no amount available" note under the chip grid. */
+        get anonymizeNoBinsAvailable() {
+            return this.anonymizePolicyLoaded && this.anonymizeBinPresets.length === 0;
         },
 
         /** Per-source plain-language caption rendered under the
@@ -6071,8 +6192,17 @@ document.addEventListener('alpine:init', () => {
         },
         async fetchBoltzFees() {
             try {
-                this.boltzFees = await this.api('GET', '/cold-storage/fees');
-            } catch (e) {}
+                const fees = await this.api('GET', '/cold-storage/fees');
+                this.boltzFees = fees || { min: Infinity, max: -Infinity };
+                this.boltzFeesError = '';
+            } catch (e) {
+                // 502 carries a plain ``detail`` such as "No swap
+                // service is answering right now." Drop any earlier
+                // limits so the wizards don't keep offering amounts
+                // from a response that no longer holds.
+                this.boltzFees = { min: Infinity, max: -Infinity };
+                this.boltzFeesError = (e && e.message) || '';
+            }
             // Drives the inbound wizard's three-state form. Set
             // *after* the try/catch so the inbound dialog can
             // distinguish "still loading" (flag false) from
@@ -6094,6 +6224,7 @@ document.addEventListener('alpine:init', () => {
                 });
                 this.activeSwapId = data.id;
                 this.activeSwapStatus = data.status;
+                this.activeSwapProviderName = data.provider_name || '';
                 // Pin the swap-id to localStorage so a refresh
                 // mid-swap (or a browser crash) resumes the
                 // progress view rather than losing the in-flight
@@ -6176,6 +6307,9 @@ document.addEventListener('alpine:init', () => {
             this.coldError = '';
             this.activeSwapStatus = data.status;
             this.activeSwapError = data.error_message;
+            if (data.provider_name) {
+                this.activeSwapProviderName = data.provider_name;
+            }
             // Capture the claim txid as soon as it appears on
             // the swap detail. ``claim_txid`` lands the moment
             // the wallet broadcasts the claim — i.e. status
@@ -6310,6 +6444,7 @@ document.addEventListener('alpine:init', () => {
             this.activeSwapLockupTxid = data.lockup_txid || '';
             this.activeSwapLockupConfirmations =
                 (typeof data.lockup_confirmations === 'number') ? data.lockup_confirmations : null;
+            this.activeSwapProviderName = data.provider_name || '';
             this.coldTab = 'lightning';
             this.coldStep = 'progress';
             this.showColdStorage = true;
@@ -6688,7 +6823,9 @@ document.addEventListener('alpine:init', () => {
             const local = this.inboundLocalBalanceSats;
             if (local <= 0) return 0;
             const ceiling = Math.max(0, local - INBOUND_LOCAL_RESERVE_SATS);
-            return Math.min(ceiling, BOLTZ_MAX_AMOUNT_SATS);
+            // Cap by the live swap maximum once it is known.
+            if (this.boltzFeesUsable) return Math.min(ceiling, this.swapMaxSats);
+            return ceiling;
         },
 
         /** True when the user came from the short-warning banner with
@@ -8067,15 +8204,17 @@ document.addEventListener('alpine:init', () => {
         },
 
         /** True when the user has a channel but its local balance is
-         *  below the Boltz minimum — neither "Add capacity" nor any
-         *  other automatic path can help them here. Drives the
-         *  non-actionable variant of the banner copy. */
+         *  below the live swap minimum, so neither "Add capacity" nor
+         *  any other automatic path can help them here. Drives the
+         *  non-actionable variant of the banner copy. False while the
+         *  swap limits are not loaded (we don't guess a minimum). */
         get inboundChannelTooSmall() {
             if (!this.summary) return false;
             const totals = this.summary.totals || {};
             if ((totals.num_active_channels || 0) < 1) return false;
+            if (!this.boltzFeesUsable) return false;
             return (this.inboundLocalBalanceSats > 0
-                    && this.inboundLocalBalanceSats < BOLTZ_MIN_AMOUNT_SATS);
+                    && this.inboundLocalBalanceSats < this.swapMinSats);
         },
 
         /** Default amount for the form. Context-aware:
@@ -8084,12 +8223,15 @@ document.addEventListener('alpine:init', () => {
          *     recv-amount is set, so pick ``recv - inbound + margin``.
          *   - Otherwise default to ``local / 2``.
          *
-         *  Clamped to ``[BOLTZ_MIN, BOLTZ_MAX]`` and to
+         *  Clamped to the live swap limits ``[min, max]`` and to
          *  ``local - reserve`` so we never suggest draining the
-         *  whole channel. */
+         *  whole channel. Returns 0 while the limits are not loaded. */
         get inboundSuggestedAmount() {
             const local = this.inboundLocalBalanceSats;
             if (local <= 0) return 0;
+            if (!this.boltzFeesUsable) return 0;
+            const swapMin = this.swapMinSats;
+            const swapMax = this.swapMaxSats;
             const seedRecv = this.inboundSeedRecvAmount || 0;
             let target;
             if (seedRecv > 0) {
@@ -8099,11 +8241,11 @@ document.addEventListener('alpine:init', () => {
                 target = Math.floor(local / 2);
             }
             const ceiling = Math.max(0, local - INBOUND_LOCAL_RESERVE_SATS);
-            target = Math.min(target, ceiling, BOLTZ_MAX_AMOUNT_SATS);
-            target = Math.max(target, BOLTZ_MIN_AMOUNT_SATS);
-            // If the ceiling itself is below the Boltz floor (tiny
-            // channel), prefer 0 over a bogus "25,000" suggestion.
-            if (ceiling < BOLTZ_MIN_AMOUNT_SATS) return 0;
+            target = Math.min(target, ceiling, swapMax);
+            target = Math.max(target, swapMin);
+            // If the ceiling itself is below the swap minimum (tiny
+            // channel), prefer 0 over a suggestion that can't run.
+            if (ceiling < swapMin) return 0;
             return target;
         },
 
@@ -8115,7 +8257,7 @@ document.addEventListener('alpine:init', () => {
             return !this._boltzFeesFetched;
         },
 
-        /** True when we have a usable Boltz fees payload from a
+        /** True when we have a usable swap fees payload from a
          *  completed fetch. Becomes definitively false only after
          *  the fetch has attempted at least once *and* the
          *  response didn't carry ``fees_percentage`` (i.e. a real
@@ -8128,11 +8270,12 @@ document.addEventListener('alpine:init', () => {
             // ``fees_percentage`` is always non-null on a successful
             // ``/cold-storage/fees`` response (see cold_storage.py).
             // Its absence after a completed fetch is the cleanest
-            // signal of an unreachable Boltz.
-            return typeof fees.fees_percentage === 'number';
+            // signal that no swap service answered. Finite limits are
+            // required too: without them we can't check the amount.
+            return typeof fees.fees_percentage === 'number' && this.boltzFeesUsable;
         },
 
-        /** Boltz percentage fee in sats for the current amount. */
+        /** Swap service percentage fee in sats for the current amount. */
         get inboundBoltzPercentageFeeSats() {
             const amount = Number(this.inboundAmountSats) || 0;
             const fees = this.boltzFees || {};
@@ -8140,7 +8283,7 @@ document.addEventListener('alpine:init', () => {
             return Math.ceil(amount * pct / 100);
         },
 
-        /** Total miner fees Boltz charges (lockup + claim). */
+        /** Total miner fees the swap service charges (lockup + claim). */
         get inboundBoltzMinerFeeSats() {
             const fees = this.boltzFees || {};
             return (fees.fees_miner_lockup || 0) + (fees.fees_miner_claim || 0);
@@ -8162,9 +8305,10 @@ document.addEventListener('alpine:init', () => {
         get inboundCanSubmit() {
             if (this.inboundLoading) return false;
             if (!this.inboundBoltzReachable) return false;
+            if (!this.boltzFeesUsable) return false;
             const amount = Number(this.inboundAmountSats) || 0;
-            if (amount < BOLTZ_MIN_AMOUNT_SATS) return false;
-            if (amount > BOLTZ_MAX_AMOUNT_SATS) return false;
+            if (amount < this.swapMinSats) return false;
+            if (amount > this.swapMaxSats) return false;
             if (amount > this.inboundLocalBalanceSats) return false;
             return true;
         },
@@ -8176,12 +8320,10 @@ document.addEventListener('alpine:init', () => {
         get inboundAmountError() {
             const amount = Number(this.inboundAmountSats) || 0;
             if (amount <= 0) return '';
-            if (amount < BOLTZ_MIN_AMOUNT_SATS) {
-                return 'Minimum is ' + this.formatSats(BOLTZ_MIN_AMOUNT_SATS) + ' sats.';
-            }
-            if (amount > BOLTZ_MAX_AMOUNT_SATS) {
-                return 'Maximum is ' + this.formatSats(BOLTZ_MAX_AMOUNT_SATS) + ' sats.';
-            }
+            // The loading / unreachable state has its own banner.
+            if (!this.boltzFeesUsable) return '';
+            const limitError = this._swapAmountLimitError(amount);
+            if (limitError) return limitError;
             if (amount > this.inboundLocalBalanceSats) {
                 return 'You only have ' + this.formatSats(this.inboundLocalBalanceSats) +
                        ' sats available on your channel.';
@@ -8279,9 +8421,11 @@ document.addEventListener('alpine:init', () => {
             // Make sure we have current Boltz fees — same pattern as
             // the Cold Storage dialog. ``fetchBoltzFees`` is idempotent
             // and caches the result.
-            this.fetchBoltzFees();
             this.showInboundCapacity = true;
+            // The suggested amount depends on the live swap limits,
+            // so prefill again once the fees fetch lands.
             this._maybePrefillInboundAmount();
+            this.fetchBoltzFees().then(() => this._maybePrefillInboundAmount());
             this.$nextTick(() => this.initIcons());
         },
 
@@ -8559,7 +8703,7 @@ document.addEventListener('alpine:init', () => {
             return Math.max(0, amount - this.ciTotalFeeSats);
         },
         /** Upper bound the user may move out of this channel: the
-         *  channel's own spendable, capped by the live Boltz maximum,
+         *  channel's own spendable, capped by the live swap maximum,
          *  then reduced by the Lightning routing-fee buffer the backend
          *  reserves at confirm time. Without the buffer step, Max would
          *  fill a value that always trips the post-confirm "this channel
@@ -8567,17 +8711,16 @@ document.addEventListener('alpine:init', () => {
         get ciAmountCeiling() {
             const freeable = this.ciMaxFreeable || 0;
             // ``boltzFees.max`` is the sentinel ``-Infinity`` until the
-            // fees fetch lands (and ``-Infinity`` is still ``typeof
-            // 'number'``), so guard on finiteness and fall back to the
-            // constant — otherwise the Max button would fill -Infinity.
-            const fees = this.boltzFees || {};
-            const boltzMax = (Number.isFinite(fees.max) && fees.max > 0) ? fees.max : BOLTZ_MAX_AMOUNT_SATS;
-            const raw = Math.min(freeable, boltzMax);
+            // fees fetch lands. Until the live maximum is known, cap
+            // only by the channel; submit stays blocked by
+            // ``ciCanSubmit`` and the form says the limits are loading.
+            const raw = this.boltzFeesUsable ? Math.min(freeable, this.swapMaxSats) : freeable;
             return _withBoltzBuffer(raw);
         },
         get ciBoltzReachable() {
             if (!this._boltzFeesFetched) return false;
-            return typeof (this.boltzFees || {}).fees_percentage === 'number';
+            return typeof (this.boltzFees || {}).fees_percentage === 'number'
+                && this.boltzFeesUsable;
         },
         get ciFeesLoading() {
             return !this._boltzFeesFetched;
@@ -8585,9 +8728,10 @@ document.addEventListener('alpine:init', () => {
         get ciAmountError() {
             const amount = Number(this.ciAmountSats) || 0;
             if (amount <= 0) return '';
-            if (amount < BOLTZ_MIN_AMOUNT_SATS) {
-                return 'Minimum is ' + this.formatSats(BOLTZ_MIN_AMOUNT_SATS) + ' sats.';
-            }
+            // The loading / unreachable state has its own banner.
+            if (!this.boltzFeesUsable) return '';
+            const limitError = this._swapAmountLimitError(amount);
+            if (limitError) return limitError;
             const ceiling = this.ciAmountCeiling;
             if (amount > ceiling) {
                 return 'This channel can free up at most ' + this.formatSats(ceiling) + ' sats right now.';
@@ -8598,8 +8742,10 @@ document.addEventListener('alpine:init', () => {
             if (this.ciLoading || this.ciGenerating) return false;
             if (!this.ciBoltzReachable) return false;
             if (!this.ciAddress) return false;
+            if (!this.boltzFeesUsable) return false;
             const amount = Number(this.ciAmountSats) || 0;
-            if (amount < BOLTZ_MIN_AMOUNT_SATS) return false;
+            if (amount < this.swapMinSats) return false;
+            if (amount > this.swapMaxSats) return false;
             if (amount > this.ciAmountCeiling) return false;
             return true;
         },
@@ -8613,20 +8759,24 @@ document.addEventListener('alpine:init', () => {
             if (!this.ciClaimTxid) return false;
             return (this.ciSwapStatus === 'claimed' || this.ciSwapStatus === 'completed');
         },
-        /** Show the Boltz lockup-tx Mempool link IFF:
+        /** Show the swap service's lockup-tx Mempool link IFF:
          *
-         *    1. we know the lockup txid (Boltz has reported it), and
+         *    1. we know the lockup txid (the swap service reported it), and
          *    2. our claim hasn't yet broadcast — once ``claim_txid`` is
          *       set, the claim tx is the more user-relevant link (it's
          *       the one that lands in the user's wallet); we hide the
          *       lockup link so the progress panel doesn't show two
          *       parallel mempool entries that confuse the user.
          *
-         *  Result: during the "we paid LN, waiting for Boltz's lockup to
+         *  Result: during the "we paid LN, waiting for the lockup to
          *  confirm before we can claim" window the user sees a working
          *  Mempool link instead of a blank wait. */
         get ciShouldShowLockupTxid() {
             return !!this.ciLockupTxid && !this.ciClaimTxid;
+        },
+        /** Swap service of the per-channel swap, for sentences. */
+        get ciSwapProviderLabel() {
+            return this.ciSwapProviderName || 'The swap service';
         },
         /** Recovery banner gates — computed in JS because the CSP
          *  evaluator can't short-circuit dotted access on a null. */
@@ -8647,14 +8797,17 @@ document.addEventListener('alpine:init', () => {
         },
 
         /** Suggested default amount: half of what's freeable, clamped
-         *  to ``[BOLTZ_MIN, ceiling]``. Returns 0 when the channel
-         *  can't free at least the Boltz minimum. */
+         *  to ``[live swap min, ceiling]``. Returns 0 when the channel
+         *  can't free at least the swap minimum, or while the swap
+         *  limits are not loaded. */
         get ciSuggestedAmount() {
+            if (!this.boltzFeesUsable) return 0;
+            const swapMin = this.swapMinSats;
             const ceiling = this.ciAmountCeiling;
-            if (ceiling < BOLTZ_MIN_AMOUNT_SATS) return 0;
+            if (ceiling < swapMin) return 0;
             let target = Math.floor((this.ciMaxFreeable || 0) / 2);
             target = Math.min(target, ceiling);
-            target = Math.max(target, BOLTZ_MIN_AMOUNT_SATS);
+            target = Math.max(target, swapMin);
             return target;
         },
 
@@ -8699,6 +8852,7 @@ document.addEventListener('alpine:init', () => {
             this.ciClaimConfirmations = null;
             this.ciLockupTxid = '';
             this.ciLockupConfirmations = null;
+            this.ciSwapProviderName = '';
             this.ciSwapError = '';
             // Clear any prior (terminal) swap identity so a fresh start
             // can't be confused with a stale completed/failed swap.
@@ -8718,9 +8872,9 @@ document.addEventListener('alpine:init', () => {
             // source channel so the payment leaves through this channel.
             this.resetSendPayment();
             this.pay.source = ch;
-            this.fetchBoltzFees();
             this.showChannelInbound = true;
             this._ciMaybePrefillAmount();
+            this.fetchBoltzFees().then(() => this._ciMaybePrefillAmount());
             this.$nextTick(() => this.initIcons());
         },
 
@@ -8808,12 +8962,13 @@ document.addEventListener('alpine:init', () => {
                 // Backend ships ``suggested_amount_sats`` on the
                 // insufficient-balance rejection so the UI can offer a
                 // one-click retry. Only surface it when it's actually
-                // submittable (≥ Boltz minimum) — otherwise the button
-                // would lead to a "below the minimum" rejection.
+                // submittable (at least the live swap minimum), otherwise
+                // the button would lead to a "below the minimum" rejection.
                 const detail = e && e.detail;
                 const suggested = detail && Number(detail.suggested_amount_sats);
                 if (Number.isFinite(suggested)
-                    && suggested >= BOLTZ_MIN_AMOUNT_SATS
+                    && this.boltzFeesUsable
+                    && suggested >= this.swapMinSats
                     && suggested < (this.ciAmountSats || 0)) {
                     this.ciSuggestedRetryAmount = Math.floor(suggested);
                 }
@@ -8860,7 +9015,7 @@ document.addEventListener('alpine:init', () => {
                 try {
                     data = await this.api('GET', '/cold-storage/swaps/' + encodeURIComponent(swapId));
                 } catch (_e) {
-                    // Boltz is Tor-routed; tolerate a missed tick.
+                    // The swap service is Tor-routed; tolerate a missed tick.
                     return;
                 }
                 if (!data || !data.status) return;
@@ -8871,6 +9026,7 @@ document.addEventListener('alpine:init', () => {
                 this.ciLockupTxid = data.lockup_txid || '';
                 this.ciLockupConfirmations = (typeof data.lockup_confirmations === 'number')
                     ? data.lockup_confirmations : null;
+                if (data.provider_name) this.ciSwapProviderName = data.provider_name;
                 // Backend recovery classifier hint — drives the
                 // one-tap "Retry claim" / "Recover on-chain" banner
                 // for a stuck swap.

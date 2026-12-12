@@ -20,8 +20,14 @@ from typing import Optional
 import pytest
 
 # ── Constants mirrored from dashboard.js ────────────────────────────
+# The dialog has no hardcoded swap limits: ``min`` / ``max`` come from
+# the ``/cold-storage/fees`` response. These are the limits of the
+# loaded fees fixtures below.
 BOLTZ_MIN_AMOUNT_SATS = 25_000
 BOLTZ_MAX_AMOUNT_SATS = 25_000_000
+# Channel-card "Open Inbound" button gate in dashboard.html
+# (``(ch.local_balance || 0) >= 10000``).
+CI_BUTTON_MIN_LOCAL_SATS = 10_000
 
 SWAP_USER_STEP_INDEX = {
     "created": 0,
@@ -50,21 +56,34 @@ def _num(v) -> float:
 
 
 # ── Mirrored getters ────────────────────────────────────────────────
-def ci_amount_ceiling(max_freeable: int, boltz_fees: Optional[dict]) -> float:
-    """min(maxFreeable, live-boltz-max) with a finiteness guard so the
-    ``-Infinity`` sentinel can't poison the ceiling (regression: the
-    Max button once filled -Infinity before fees loaded)."""
-    freeable = max_freeable or 0
+def fees_usable(boltz_fees: Optional[dict], fetched: bool = True) -> bool:
+    """Mirror of ``boltzFeesUsable``: fetched, with finite min and max."""
+    if not fetched:
+        return False
     fees = boltz_fees or {}
-    fmax = fees.get("max")
-    boltz_max = fmax if (isinstance(fmax, (int, float)) and math.isfinite(fmax) and fmax > 0) else BOLTZ_MAX_AMOUNT_SATS
-    return min(freeable, boltz_max)
+    fmin, fmax = fees.get("min"), fees.get("max")
+    return (
+        isinstance(fmin, (int, float))
+        and math.isfinite(fmin)
+        and isinstance(fmax, (int, float))
+        and math.isfinite(fmax)
+    )
+
+
+def ci_amount_ceiling(max_freeable: int, boltz_fees: Optional[dict]) -> float:
+    """min(maxFreeable, live swap max). While the live limits are not
+    loaded only the channel caps it (the ``-Infinity`` sentinel can't
+    poison the ceiling; submit stays blocked by ``ci_can_submit``)."""
+    freeable = max_freeable or 0
+    if not fees_usable(boltz_fees):
+        return freeable
+    return min(freeable, boltz_fees["max"])
 
 
 def ci_boltz_reachable(boltz_fees: Optional[dict], fetched: bool = True) -> bool:
     if not fetched:
         return False
-    return isinstance((boltz_fees or {}).get("fees_percentage"), (int, float))
+    return isinstance((boltz_fees or {}).get("fees_percentage"), (int, float)) and fees_usable(boltz_fees)
 
 
 def ci_fees_loading(fetched: bool) -> bool:
@@ -95,8 +114,13 @@ def ci_amount_error(amount: int, max_freeable: int, boltz_fees: Optional[dict]) 
     amt = _num(amount)
     if amt <= 0:
         return ""
-    if amt < BOLTZ_MIN_AMOUNT_SATS:
-        return f"Minimum is {BOLTZ_MIN_AMOUNT_SATS:,} sats."
+    if not fees_usable(boltz_fees):
+        # The loading / unreachable banner covers this state.
+        return ""
+    if amt < boltz_fees["min"]:
+        return f"The smallest swap the swap services accept right now is {boltz_fees['min']:,} sats."
+    if amt > boltz_fees["max"]:
+        return f"The largest swap the swap services accept right now is {boltz_fees['max']:,} sats."
     ceiling = ci_amount_ceiling(max_freeable, boltz_fees)
     if amt > ceiling:
         return f"This channel can free up at most {int(ceiling):,} sats right now."
@@ -119,8 +143,12 @@ def ci_can_submit(
         return False
     if not address:
         return False
+    if not fees_usable(boltz_fees, fetched):
+        return False
     amt = _num(amount)
-    if amt < BOLTZ_MIN_AMOUNT_SATS:
+    if amt < boltz_fees["min"]:
+        return False
+    if amt > boltz_fees["max"]:
         return False
     if amt > ci_amount_ceiling(max_freeable, boltz_fees):
         return False
@@ -128,12 +156,15 @@ def ci_can_submit(
 
 
 def ci_suggested_amount(max_freeable: int, boltz_fees: Optional[dict]) -> int:
+    if not fees_usable(boltz_fees):
+        return 0
+    swap_min = boltz_fees["min"]
     ceiling = ci_amount_ceiling(max_freeable, boltz_fees)
-    if ceiling < BOLTZ_MIN_AMOUNT_SATS:
+    if ceiling < swap_min:
         return 0
     target = math.floor((max_freeable or 0) / 2)
     target = min(target, ceiling)
-    target = max(target, BOLTZ_MIN_AMOUNT_SATS)
+    target = max(target, swap_min)
     return int(target)
 
 
@@ -174,8 +205,8 @@ def ci_recovery_action_label(action: str) -> str:
 
 def ci_button_visible(active: bool, local_balance: int) -> bool:
     """Mirror of the channel-card ``Open Inbound`` button gate:
-    ``ch.active && (ch.local_balance||0) >= BOLTZ_MIN_AMOUNT_SATS``."""
-    return bool(active) and (local_balance or 0) >= BOLTZ_MIN_AMOUNT_SATS
+    ``ch.active && (ch.local_balance || 0) >= 10000``."""
+    return bool(active) and (local_balance or 0) >= CI_BUTTON_MIN_LOCAL_SATS
 
 
 def ci_open_inactive_notice(active: bool) -> bool:
@@ -225,53 +256,50 @@ def ci_restore_decision(pin_raw: Optional[str], fetched_status: Optional[str]) -
 #  Amount ceiling — incl. the -Infinity sentinel regression
 # ─────────────────────────────────────────────────────────────────────
 class TestAmountCeiling:
-    def test_clamps_to_freeable_when_below_boltz_max(self):
-        fees = {"max": 25_000_000, "fees_percentage": 0.5}
+    def test_clamps_to_freeable_when_below_swap_max(self):
+        fees = {"min": 25_000, "max": 25_000_000, "fees_percentage": 0.5}
         assert ci_amount_ceiling(480_000, fees) == 480_000
 
-    def test_clamps_to_boltz_max_when_freeable_higher(self):
-        fees = {"max": 1_000_000, "fees_percentage": 0.5}
+    def test_clamps_to_swap_max_when_freeable_higher(self):
+        fees = {"min": 2_000, "max": 1_000_000, "fees_percentage": 0.5}
         assert ci_amount_ceiling(50_000_000, fees) == 1_000_000
 
-    def test_sentinel_max_falls_back_to_constant(self):
+    def test_sentinel_max_caps_by_channel_only(self):
         # Before the fees fetch resolves, boltzFees.max is -Infinity; the
-        # guard must fall back to BOLTZ_MAX so the Max button can't fill
-        # -Infinity.
+        # guard must not let it poison the ceiling, and there is no
+        # hardcoded maximum to fall back to.
         assert ci_amount_ceiling(480_000, BOLTZ_FEES_SENTINEL) == 480_000
-        assert ci_amount_ceiling(50_000_000, BOLTZ_FEES_SENTINEL) == BOLTZ_MAX_AMOUNT_SATS
+        assert ci_amount_ceiling(50_000_000, BOLTZ_FEES_SENTINEL) == 50_000_000
 
-    def test_missing_fees_falls_back_to_constant(self):
+    def test_missing_fees_caps_by_channel_only(self):
         assert ci_amount_ceiling(480_000, None) == 480_000
-        assert ci_amount_ceiling(50_000_000, {}) == BOLTZ_MAX_AMOUNT_SATS
-
-    def test_zero_or_negative_max_falls_back(self):
-        assert ci_amount_ceiling(480_000, {"max": 0}) == 480_000
+        assert ci_amount_ceiling(50_000_000, {}) == 50_000_000
 
 
 class TestSuggestedAmount:
     def test_half_of_freeable(self):
-        fees = {"max": 25_000_000}
+        fees = {"min": 25_000, "max": 25_000_000}
         assert ci_suggested_amount(480_000, fees) == 240_000
 
     def test_clamped_up_to_floor(self):
-        # Half of freeable is below the Boltz minimum → bumped to the floor
+        # Half of freeable is below the swap minimum → bumped to the floor
         # (still <= ceiling because freeable is above the floor).
-        fees = {"max": 25_000_000}
+        fees = {"min": 25_000, "max": 25_000_000}
         assert ci_suggested_amount(40_000, fees) == BOLTZ_MIN_AMOUNT_SATS
 
     def test_zero_when_ceiling_below_floor(self):
-        # Channel can free up less than the Boltz minimum → no usable
-        # default; the form shows empty rather than a bogus 25k.
-        fees = {"max": 25_000_000}
+        # Channel can free up less than the swap minimum → no usable
+        # default; the form shows empty rather than an amount that can't run.
+        fees = {"min": 25_000, "max": 25_000_000}
         assert ci_suggested_amount(20_000, fees) == 0
 
     def test_clamped_down_to_boltz_max(self):
-        fees = {"max": 1_000_000}
+        fees = {"min": 25_000, "max": 1_000_000}
         assert ci_suggested_amount(50_000_000, fees) == 1_000_000
 
 
 class TestAmountError:
-    FEES = {"max": 25_000_000, "fees_percentage": 0.5}
+    FEES = {"min": 25_000, "max": 25_000_000, "fees_percentage": 0.5}
 
     def test_empty_when_unset(self):
         assert ci_amount_error(0, 480_000, self.FEES) == ""
@@ -279,7 +307,15 @@ class TestAmountError:
 
     def test_below_minimum(self):
         msg = ci_amount_error(10_000, 480_000, self.FEES)
-        assert "Minimum" in msg
+        assert msg == "The smallest swap the swap services accept right now is 25,000 sats."
+
+    def test_above_swap_max(self):
+        fees = {"min": 100_000, "max": 10_000_000, "fees_percentage": 0.59}
+        msg = ci_amount_error(12_000_000, 50_000_000, fees)
+        assert msg == "The largest swap the swap services accept right now is 10,000,000 sats."
+
+    def test_no_error_while_limits_unknown(self):
+        assert ci_amount_error(10, 480_000, BOLTZ_FEES_SENTINEL) == ""
 
     def test_above_channel_ceiling(self):
         msg = ci_amount_error(500_000, 480_000, self.FEES)
@@ -290,7 +326,7 @@ class TestAmountError:
 
 
 class TestCanSubmit:
-    FEES = {"max": 25_000_000, "fees_percentage": 0.5}
+    FEES = {"min": 25_000, "max": 25_000_000, "fees_percentage": 0.5}
 
     def _base(self, **over):
         kw = dict(
@@ -407,11 +443,11 @@ class TestRecoveryBanner:
 class TestEntryPoint:
     """Channel-card button gate + inactive-channel notice."""
 
-    def test_button_hidden_below_boltz_minimum(self):
-        assert ci_button_visible(True, 24_999) is False
+    def test_button_hidden_below_minimum(self):
+        assert ci_button_visible(True, 9_999) is False
 
     def test_button_visible_at_minimum(self):
-        assert ci_button_visible(True, BOLTZ_MIN_AMOUNT_SATS) is True
+        assert ci_button_visible(True, CI_BUTTON_MIN_LOCAL_SATS) is True
 
     def test_button_hidden_when_inactive(self):
         assert ci_button_visible(False, 1_000_000) is False
@@ -475,9 +511,12 @@ class TestReachableAndLoading:
         assert ci_fees_loading(False) is True
         assert ci_fees_loading(True) is False
 
-    def test_reachable_requires_fetched_and_percentage(self):
-        assert ci_boltz_reachable({"fees_percentage": 0.5}, fetched=True) is True
-        assert ci_boltz_reachable({"fees_percentage": 0.5}, fetched=False) is False
+    def test_reachable_requires_fetched_percentage_and_limits(self):
+        live = {"min": 2_000, "max": 2_000_000, "fees_percentage": 0.7}
+        assert ci_boltz_reachable(live, fetched=True) is True
+        assert ci_boltz_reachable(live, fetched=False) is False
+        # Fees without finite limits can't validate an amount.
+        assert ci_boltz_reachable({"fees_percentage": 0.5}, fetched=True) is False
         # Sentinel has no fees_percentage → unreachable even once "fetched".
         assert ci_boltz_reachable(BOLTZ_FEES_SENTINEL, fetched=True) is False
         assert ci_boltz_reachable(None, fetched=True) is False

@@ -641,7 +641,9 @@ class TestInboundDialogTemplate:
         html = resp.text
         assert "inboundFeesLoading" in html
         assert "Looking up current rates" in html
-        assert "Our liquidity service is temporarily unreachable" in html
+        # The unreachable copy is the backend's reason (or a generic
+        # "No swap service is answering" line) via the shared getter.
+        assert 'x-text="swapLimitsUnavailableText"' in html
 
     @pytest.mark.asyncio
     async def test_progress_view_carries_txid_affordance(self, dashboard_client, auth_cookies):

@@ -1,20 +1,25 @@
-# Boltz swap recovery
+# Swap recovery
 
-The wallet uses Boltz swaps to move sats between Lightning and
-on-chain Bitcoin (Cold Storage, Anonymize). Most
-swaps complete in a few minutes without any operator interaction. This page describes what happens when one
-doesn't, and how to get unstuck.
+The wallet uses swaps, made through a swap service, to move sats between
+Lightning and on-chain Bitcoin (Cold Storage, Add Receive Capacity,
+Anonymize). Every swap service runs the Boltz backend, and every swap row
+records the service it was made with (its provider): status, claim and
+refund calls for a swap always go to that provider. See
+[swaps.md](./swaps.md) for the list of services. Most swaps complete in a
+few minutes without any operator interaction. This page describes what
+happens when one doesn't, and how to get unstuck.
 
 > **Funds-safety bottom line.** A "stuck" swap is almost never a
 > funds-loss event. Reverse swaps (Lightning → on-chain) use a hold
 > invoice — your Lightning sats are not debited until the on-chain
-> claim broadcasts a preimage. If the on-chain leg fails, Boltz
-> refunds itself on chain and your Lightning HTLC is cancelled.
+> claim broadcasts a preimage. If the on-chain leg fails, the swap
+> service refunds itself on chain and your Lightning HTLC is cancelled.
 > Submarine swaps (on-chain → Lightning) can always be refunded
-> back to the wallet after the swap's `timeout_block_height`. The
-> recovery surface described here exists to surface those refund
-> and retry paths to you when the wallet's automatic loop has
-> exhausted its options.
+> back to the wallet after the swap's `timeout_block_height`. Both
+> work without the provider: the swap row keeps what the script-path
+> claim and refund need. The recovery surface described here exists
+> to surface those refund and retry paths to you when the wallet's
+> automatic loop has exhausted its options.
 
 ---
 
@@ -58,7 +63,7 @@ normal "in progress" copy.
 
 ### `stuck_in_paying_invoice`
 
-The wallet has been trying to pay the Boltz hold invoice for more
+The wallet has been trying to pay the provider's hold invoice for more
 than 10 minutes without a definitive success or failure. Usually
 caused by a transient routing problem.
 
@@ -79,7 +84,7 @@ and the next reconciliation tick will retry.
 
 ### `awaiting_lockup_confirmation`
 
-Boltz (reverse) or the wallet (submarine) has broadcast the lockup
+The provider (reverse) or the wallet (submarine) has broadcast the lockup
 transaction and it is sitting in the mempool. With normal fee
 markets this clears in a block or two. If the mempool is
 congested, the banner may also flag `fee_bump_recommended` (see
@@ -128,7 +133,7 @@ count; the recovery surface only flags this as actionable if
 
 ### `refunded`
 
-Boltz reclaimed the on-chain lockup via the timeout-script path.
+The provider reclaimed the on-chain lockup via the timeout-script path.
 For reverse swaps this means the on-chain leg never completed and
 your Lightning HTLC will be cancelled, and your Lightning sats stay
 in your channel balance. For submarine swaps this is the
@@ -176,17 +181,32 @@ recorded in the audit log.
 
 | Action ID                | What it does                                                                                                    |
 |--------------------------|-----------------------------------------------------------------------------------------------------------------|
-| `retry_payment`          | Re-queue the Boltz invoice payment for a swap stuck in `paying_invoice`.                                        |
-| `cooperative_claim`      | Re-run the cooperative (Musig2) claim against Boltz for a reverse swap whose lockup has confirmed.              |
-| `cooperative_refund`     | Ask Boltz to cooperatively refund a submarine lockup that hasn't been picked up.                                |
-| `unilateral_refund`      | Script-path spend of the submarine lockup back to the wallet after `timeout_block_height` has passed.           |
-| `unilateral_claim`       | Script-path spend of the reverse lockup to the wallet's claim address (revealing the preimage on-chain).        |
+| `retry_payment`          | Re-queue the provider's invoice payment for a swap stuck in `paying_invoice`.                                   |
+| `cooperative_claim`      | Re-run the cooperative (Musig2) claim with the swap's provider for a reverse swap whose lockup has confirmed.   |
+| `cooperative_refund`     | Ask the swap's provider to cooperatively refund a submarine lockup that hasn't been picked up.                  |
+| `unilateral_refund`      | Script-path spend of the submarine lockup back to the wallet after `timeout_block_height` has passed. Works without the provider. |
+| `unilateral_claim`       | Script-path spend of the reverse lockup to the wallet's claim address (revealing the preimage on-chain). Works without the provider, before the timeout. |
 | `bump_fee`               | RBF or CPFP fee-bump of a stuck wallet broadcast — see §3.                                                      |
 
 All buttons require the dashboard's admin gesture (same as
 initiating a new swap) before they fire. They are intentionally
 not auto-triggered: each one is irreversible on-chain or
 fee-bearing.
+
+### When the provider does not answer
+
+A swap stays with its provider even after the provider leaves the
+registry or stops answering. The wallet then finishes or undoes the swap
+on its own, from the swap's stored data:
+
+- **Reverse swap, before the timeout:** the fallback claim (the
+  `unilateral_claim` action, a script-path spend with the preimage)
+  sweeps the lockup to your destination.
+- **Submarine swap, after the timeout:** the script-path refund (the
+  `unilateral_refund` action) sends the lockup back to the wallet.
+- **Lockup transaction:** when the provider does not answer, the wallet
+  finds the lockup transaction on the chain through its own chain
+  backend, from the lockup address stored on the row.
 
 ---
 
@@ -254,8 +274,8 @@ the chain backend could not be asked about every swap.
 
 - [Encryption-key backup](./secret_key_backup.md): `SECRET_KEY`
   handling.
-- [Boltz integration overview](./boltz.md) — how the wallet talks to
-  Boltz under the hood.
-- [Anonymize troubleshooting](./anonymize_troubleshooting.md) —
+- [Swaps and swap services](./swaps.md): how the wallet talks to
+  the swap services under the hood.
+- [Anonymize troubleshooting](./anonymize_troubleshooting.md):
   Anonymize-specific stuck-state diagnostics that don't map neatly
-  to the Boltz recovery banner.
+  to the swap recovery banner.

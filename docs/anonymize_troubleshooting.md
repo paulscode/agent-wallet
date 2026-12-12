@@ -55,7 +55,7 @@ per-reason blocks below.
 ### Lightning routing failed (`mpp_k_floor_exhausted`)
 
 **What it means.** The reverse-leg's Lightning payment couldn't
-find a route to Boltz at any of the configured MPP K values. By
+find a route to the swap operator at any of the configured MPP K values. By
 default the wallet tries K=4, K=3, K=2 in sequence (the
 randomized-K plus the K-fallback). All three failed with
 `FAILURE_REASON_NO_ROUTE`.
@@ -77,7 +77,7 @@ On exhaustion, escalates to `failed`.
 sessions points to a structural liquidity issue:
 - Your largest channel can't carry the bin amount single-shot AND
   your MPP-K range can't split small enough.
-- Boltz operator's LN node has limited inbound for your direction.
+- The swap operator's LN node has limited inbound for your direction.
 - A peer on every viable route is congested or offline.
 
 The fix is **outbound liquidity** (open channels, rebalance) or
@@ -109,8 +109,8 @@ of an outage event.
 to one of:
 - Tor entry-guard congestion (try restarting the wallet's Tor
   container after a few minutes of downtime).
-- Boltz operator (or a hardcoded onion endpoint) is genuinely
-  unreachable — see [Boltz reverse swap stuck](#boltz-reverse-swap-stuck-in-transactionmempool).
+- The swap operator is genuinely unreachable. See
+  [Can't reach operator](#cant-reach-operator-external_state_unknown).
 - The budget is set too tight for the deployment's
   workload; bump `ANONYMIZE_CIRCUIT_REBUILD_TOKENS_PER_HOUR`.
 
@@ -162,7 +162,7 @@ tick without making forward progress).
 Details panel and check the **Was:** line:
 - `sending to your address` (`exiting`) — funds may be in flight on
   Lightning. Refund is available.
-- `mixing` (`hopping`) — Boltz reverse swap may already have your
+- `mixing` (`hopping`): the reverse swap may already have your
   LN payment. Refund is available.
 - `received funding` (`funding`) / earlier — no funds moved.
 
@@ -211,13 +211,13 @@ affected session, then start fresh ones under the new schema.
 
 ### Can't reach operator (`external_state_unknown`)
 
-**What it means.** The wallet couldn't query Boltz (or the chain
-backend) for the session's external state. Common causes: Boltz
+**What it means.** The wallet couldn't query the swap operator (or the chain
+backend) for the session's external state. Common causes: the swap operator
 onion endpoint is down, Tor circuit churn, deep mempool/index lag
 on the chain backend.
 
 **Funds.** **Funds may be in flight.** Depending on
-pre-reconciliation status, Boltz may already be holding LN funds
+pre-reconciliation status, the swap operator may already be holding LN funds
 or have published the on-chain claim. Until the external state can
 be queried, the wallet doesn't know.
 
@@ -232,13 +232,13 @@ with backoff so guard correlation doesn't get fingerprinted.
 
 **Escalate when.** Class A budget exhausts. The wallet escalates
 to `failed` automatically. At that point the operator must:
-1. Verify Boltz reachability via the dashboard's health card.
+1. Verify the swap operator's reachability via the dashboard's health card.
 2. Check the operator-registry signature matches what the
    wallet expects.
 3. If the swap state is recoverable (the swap row is still in
-   Boltz's database), the swap proceeds independently of the
+   the operator's database), the swap proceeds independently of the
    wallet's session and the operator should manually reconcile by
-   reading the Boltz response.
+   reading the swap operator's response.
 
 <a id="trouble-economy-feerate-unavailable"></a>
 
@@ -271,7 +271,7 @@ for related recovery.
 reverse-leg LN payment has been in-flight at LND for longer than
 the documented threshold without settling or failing.
 
-**Funds.** **In flight on Lightning.** LND holds the HTLC; Boltz
+**Funds.** **In flight on Lightning.** LND holds the HTLC; the swap operator
 hasn't received the preimage yet.
 
 **Wallet does.** Class B — bounded auto-retry by re-polling LN
@@ -283,7 +283,7 @@ the HTLC stays stuck past the class budget, the wallet escalates.
   CLTV expiry window.
 - **Refund** if you don't want to wait. Note: a refund cannot
   cancel an in-flight HTLC; it only initiates the on-chain refund
-  path on the Boltz side. Lightning fees already paid are not
+  path on the operator side. Lightning fees already paid are not
   recoverable.
 
 **Escalate when.** Repeated stuck-HTLC alarms across sessions
@@ -295,12 +295,12 @@ them — consider adding that peer to
 
 ### Operator changed fees (`claim_feerate_outlier`)
 
-**What it means.** Boltz returned a claim feerate outside the
+**What it means.** The swap operator returned a claim feerate outside the
 configured tolerance band (`ANONYMIZE_CLAIM_FEERATE_TOLERANCE_LO/HI`)
 relative to the wallet's live economy estimate. The wallet refuses
 to claim at the operator's quoted feerate.
 
-**Funds.** **Funds in flight at the operator.** Boltz has your
+**Funds.** **Funds in flight at the operator.** The swap operator has your
 LN payment; the on-chain claim is pending. The
 `ANONYMIZE_CLAIM_FEERATE_OUTLIER_GRACE_S` grace window allows the
 wallet to re-request a fresh quote before escalating to refund.
@@ -322,13 +322,13 @@ from your operator pair set until their pricing recovers.
 
 ### Operator security check failed (`operator_signature_mismatch`)
 
-**What it means.** A response from a Boltz operator failed the
+**What it means.** A response from a swap operator failed the
  signature check against the registry's pinned public key.
 **This is a security-critical event** — either the operator has
 rotated keys without coordinating a registry update OR the
 response was tampered with in transit.
 
-**Funds.** **Funds in flight.** Boltz has your LN payment; the
+**Funds.** **Funds in flight.** The swap operator has your LN payment; the
 wallet is refusing to act on the operator's claim response.
 
 **Wallet does.** Class C — **no automated retry**. The wallet
@@ -347,7 +347,7 @@ attack.
    rotation announcement.
 2. If no announcement: this is a potential incident. Halt new
    anonymize sessions, contact the project, and audit recent
-   sessions against the Boltz operator's published swap database.
+   sessions against the swap operator's published swap database.
 
 <a id="trouble-claim-tx-validation-failed"></a>
 
@@ -357,7 +357,7 @@ attack.
 a transaction that failed the wallet's local validation gate
 . The wallet refuses to broadcast it.
 
-**Funds.** **Funds in flight.** Boltz has your LN payment; the
+**Funds.** **Funds in flight.** The swap operator has your LN payment; the
 on-chain claim hasn't broadcast.
 
 **Wallet does.** Class C — **no automated retry**. Re-running
@@ -369,7 +369,7 @@ same outcome.
   Musig2 ceremony entirely.
 
 **Escalate when.** Always. The validation failure points to either
-a Boltz-side ceremony bug OR a wallet-side gate mis-configuration.
+a operator-side ceremony bug OR a wallet-side gate mis-configuration.
 Capture the redacted `last_error` from the Details panel and the
 session's audit log before clicking Refund.
 
@@ -381,9 +381,9 @@ session's audit log before clicking Refund.
 the session forward because the host's clock has drifted past the
 safe deadline margin. Allowing the session to continue would risk
 broadcasting a claim transaction after the swap's
-`timeout_block_height`, which would let Boltz refund itself.
+`timeout_block_height`, which would let the swap operator refund itself.
 
-**Funds.** **Funds in flight.** Boltz has your LN payment.
+**Funds.** **Funds in flight.** The swap operator has your LN payment.
 
 **Wallet does.** Class C — **no automated retry**. The wallet
 won't resume until the operator confirms the clock is correct.

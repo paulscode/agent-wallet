@@ -61,19 +61,22 @@ def cold_boltz_amount_above_max(amount: int, boltz_fees: Optional[dict], fetched
 
 
 def boltz_placeholder(boltz_fees: Optional[dict], fetched: bool = True) -> str:
-    """Mirror of ``boltzPlaceholder()`` in dashboard.js."""
+    """Mirror of ``boltzPlaceholder()`` in dashboard.js. No hardcoded
+    range: while the limits are not loaded it says so."""
     if not boltz_fees_usable(boltz_fees, fetched):
-        return "25,000 – 25,000,000"
+        return "Swap limits unavailable" if fetched else "Loading swap limits..."
     fmin = boltz_fees["min"]
     fmax = boltz_fees["max"]
-    return f"{fmin:,} – {fmax:,}"
+    return f"{fmin:,} to {fmax:,}"
 
 
-def set_max_boltz_amount(local_balance: int, boltz_fees: Optional[dict], fetched: bool = True) -> int:
+def set_max_boltz_amount(local_balance: int, boltz_fees: Optional[dict], fetched: bool = True) -> Optional[int]:
     """Mirror of ``setMaxBoltzAmount()`` in dashboard.js. Returns the
-    value the function would assign to ``coldBoltzAmount``."""
-    max_cap = boltz_fees["max"] if boltz_fees_usable(boltz_fees, fetched) else 25_000_000
-    return min(local_balance or 0, max_cap)
+    value the function would assign to ``coldBoltzAmount``, or None
+    when it leaves the amount alone (limits not loaded)."""
+    if not boltz_fees_usable(boltz_fees, fetched):
+        return None
+    return min(local_balance or 0, boltz_fees["max"])
 
 
 # ── Fixtures ─────────────────────────────────────────────────────
@@ -193,42 +196,43 @@ class TestColdBoltzAmountAboveMax:
 class TestBoltzPlaceholder:
     """The amount input's placeholder text."""
 
-    def test_unfetched_returns_hardcoded_fallback(self):
-        # The original bug: returned "∞ – -∞" because the early-
+    def test_unfetched_says_loading(self):
+        # The original bug: returned "∞ to -∞" because the early-
         # return only caught ``!boltzFees`` (truthy check), not
-        # the sentinel's bogus values.
-        assert boltz_placeholder(_SENTINEL, fetched=False) == "25,000 – 25,000,000"
+        # the sentinel's bogus values. There is no hardcoded range
+        # any more: the placeholder says the limits are loading.
+        assert boltz_placeholder(_SENTINEL, fetched=False) == "Loading swap limits..."
 
-    def test_fetched_but_sentinel_returns_hardcoded(self):
-        assert boltz_placeholder(_SENTINEL, fetched=True) == "25,000 – 25,000,000"
+    def test_fetched_but_sentinel_says_unavailable(self):
+        assert boltz_placeholder(_SENTINEL, fetched=True) == "Swap limits unavailable"
 
-    def test_none_payload_returns_hardcoded(self):
-        assert boltz_placeholder(None, fetched=True) == "25,000 – 25,000,000"
+    def test_none_payload_says_unavailable(self):
+        assert boltz_placeholder(None, fetched=True) == "Swap limits unavailable"
 
     def test_valid_payload_returns_formatted_range(self):
         # Once fees are loaded, surface the actual values with
         # thousand separators.
-        assert boltz_placeholder(_VALID) == "25,000 – 25,000,000"
+        assert boltz_placeholder(_VALID) == "25,000 to 25,000,000"
 
     def test_valid_payload_with_different_range(self):
-        # Sanity: thousand separators work for non-default values.
-        assert boltz_placeholder({"min": 100_000, "max": 5_000_000}, fetched=True) == "100,000 – 5,000,000"
+        # Sanity: thousand separators work for other values.
+        assert boltz_placeholder({"min": 100_000, "max": 5_000_000}, fetched=True) == "100,000 to 5,000,000"
 
 
 class TestSetMaxBoltzAmount:
     """The Send Max button's handler."""
 
-    def test_unfetched_falls_back_to_hardcoded_cap(self):
+    def test_unfetched_does_nothing(self):
         # The original bug: ``Math.min(local, -Infinity) = -Infinity``,
         # so the amount input would show garbage if the user
-        # clicked Send Max during the loading window.
-        # With the fix, we fall back to the hardcoded 25M cap and
-        # the user's local balance is the actual constraint.
-        assert set_max_boltz_amount(local_balance=500_000, boltz_fees=_SENTINEL, fetched=False) == 500_000
+        # clicked Send Max during the loading window. There is no
+        # hardcoded cap to fall back to, so Send Max does nothing
+        # until the live limits land.
+        assert set_max_boltz_amount(local_balance=500_000, boltz_fees=_SENTINEL, fetched=False) is None
 
-    def test_fetched_but_sentinel_falls_back(self):
-        # Failed fetch behaviour — same fallback.
-        assert set_max_boltz_amount(local_balance=500_000, boltz_fees=_SENTINEL, fetched=True) == 500_000
+    def test_fetched_but_sentinel_does_nothing(self):
+        # Failed fetch behaviour: same, no made-up maximum.
+        assert set_max_boltz_amount(local_balance=500_000, boltz_fees=_SENTINEL, fetched=True) is None
 
     def test_valid_payload_capped_by_local(self):
         # Local is the constraint when local < Boltz max.
@@ -260,11 +264,14 @@ def boltz_review_disabled(
     response carries ``stale: True`` and the Review Swap button is
     gated on the operator explicitly ticking "Proceed anyway".
     """
+    if not boltz_fees_usable(boltz_fees, True):
+        # Limits not loaded: never submittable.
+        return True
     if not address or len(address) < 26:
         return True
     if not amount:
         return True
-    if boltz_fees and (amount < boltz_fees.get("min", 0) or amount > boltz_fees.get("max", 0)):
+    if amount < boltz_fees["min"] or amount > boltz_fees["max"]:
         return True
     if amount > local_balance:
         return True
