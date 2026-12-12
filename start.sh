@@ -474,6 +474,65 @@ PYEOF
 }
 
 # ══════════════════════════════════════════════════════════════════════
+# Upgrade: drop the Boltz URLs older releases wrote into .env
+#
+# Up to 0.4.x this script wrote BOLTZ_API_URL / BOLTZ_ONION_URL (and, for
+# Anonymize, BOLTZ_SUBMARINE_ONION_URL / BOLTZ_REVERSE_ONION_URL, plus the
+# *_API_URL variants if someone set them) into .env. From 0.5.0 the swap
+# providers come from the signed registry (app/services/anonymize/
+# operators.json), or from SWAP_PROVIDERS_OVERRIDE, so these lines are
+# removed. Each swap remembers its own provider, so existing swaps are not
+# affected. A note is printed when something was removed.
+# ══════════════════════════════════════════════════════════════════════
+_upgrade_env_drop_boltz_urls() {
+    [[ -f "$ENV_FILE" ]] || return 0
+    grep -Eq '^(BOLTZ_API_URL|BOLTZ_ONION_URL|BOLTZ_SUBMARINE_API_URL|BOLTZ_SUBMARINE_ONION_URL|BOLTZ_REVERSE_API_URL|BOLTZ_REVERSE_ONION_URL)=' "$ENV_FILE" || return 0
+    local removed
+    removed="$(python3 - "$ENV_FILE" << 'PYEOF'
+import os
+import sys
+
+DROP = (
+    "BOLTZ_API_URL",
+    "BOLTZ_ONION_URL",
+    "BOLTZ_SUBMARINE_API_URL",
+    "BOLTZ_SUBMARINE_ONION_URL",
+    "BOLTZ_REVERSE_API_URL",
+    "BOLTZ_REVERSE_ONION_URL",
+)
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines(keepends=True)
+out = []
+removed = []
+for line in lines:
+    key = line.split("=", 1)[0].strip()
+    if "=" in line and key in DROP:
+        value = line.split("=", 1)[1].strip()
+        if value:
+            removed.append(f"{key}={value}")
+        continue
+    out.append(line)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+os.chmod(tmp, os.stat(path).st_mode & 0o777)
+os.replace(tmp, path)
+print("\n".join(removed))
+PYEOF
+)"
+    info "Removed the old Boltz URL settings from .env: the swap providers now come from the"
+    info "signed provider registry (SATS Routing, then Middle Way). Existing swaps keep their"
+    info "own provider. To use other providers, set SWAP_PROVIDERS_OVERRIDE (see docs/swaps.md)."
+    if [[ -n "$removed" ]]; then
+        echo -e "  ${DIM}Removed:${RESET}"
+        while IFS= read -r _line; do
+            echo -e "    ${DIM}${_line}${RESET}"
+        done <<< "$removed"
+    fi
+}
+
+# ══════════════════════════════════════════════════════════════════════
 # Configuration wizard
 # ══════════════════════════════════════════════════════════════════════
 run_config() {
@@ -876,7 +935,6 @@ ANONYMIZE_LIQUID_SEED_FERNET=${anonymize_liquid_seed_fernet}
     local anonymize_enabled anonymize_require_tor anonymize_enforce_onion_only_egress
     local anonymize_min_sat anonymize_max_sat anonymize_amount_bins_sat
     local anonymize_tor_socks_ports
-    local boltz_submarine_onion_url boltz_reverse_onion_url
     local anonymize_destination_retention_days anonymize_hard_delete_after_days
     local anonymize_tier_concurrency_cap
     local anonymize_decoy_seed_required
@@ -1012,12 +1070,10 @@ ANONYMIZE_LIQUID_SEED_FERNET=${anonymize_liquid_seed_fernet}
     anonymize_enabled="$anonymize_enabled_initial"
     anonymize_require_tor="$(get_env ANONYMIZE_REQUIRE_TOR "true")"
     anonymize_enforce_onion_only_egress="$(get_env ANONYMIZE_ENFORCE_ONION_ONLY_EGRESS "true")"
-    anonymize_min_sat="$(get_env ANONYMIZE_MIN_SAT "50000")"
+    anonymize_min_sat="$(get_env ANONYMIZE_MIN_SAT "100000")"
     anonymize_max_sat="$(get_env ANONYMIZE_MAX_SAT "10000000")"
-    anonymize_amount_bins_sat="$(get_env ANONYMIZE_AMOUNT_BINS_SAT "10000,25000,50000,100000,250000,500000,1000000,2500000,5000000,10000000")"
+    anonymize_amount_bins_sat="$(get_env ANONYMIZE_AMOUNT_BINS_SAT "100000,250000,500000,1000000,2000000")"
     anonymize_tor_socks_ports="$(get_env ANONYMIZE_TOR_SOCKS_PORTS "boltz_submarine=9050,boltz_reverse=9051,chain_backend=9053,bip353_dns=9054,quote_cache_refresh=9055,chain_backend_general=9056,chain_backend_anonymize=9057")"
-    boltz_submarine_onion_url="$(get_env BOLTZ_SUBMARINE_ONION_URL "")"
-    boltz_reverse_onion_url="$(get_env BOLTZ_REVERSE_ONION_URL "")"
     # Chain-composition env vars (blank → default-computation rule).
     anonymize_submarine_operator_primary="$(get_env ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY "")"
     anonymize_submarine_operator_secondary="$(get_env ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY "")"
@@ -1100,82 +1156,17 @@ ANONYMIZE_LIQUID_SEED_FERNET=${anonymize_liquid_seed_fernet}
             echo ""
             echo -e " ${DIM}Operator-diversity: one operator per swap leg avoids${RESET}"
             echo -e "  ${DIM}giving either operator both ends of the mix. The default chain${RESET}"
-            echo -e "  ${DIM}puts canonical Boltz on the REVERSE leg (where it sees only${RESET}"
-            echo -e "  ${DIM}the destination address) and curated alt operators on the${RESET}"
-            echo -e "  ${DIM}SUBMARINE leg, with a pre-funding fallback chain so a single${RESET}"
-            echo -e "  ${DIM}alt outage doesn't force you to abandon a session.${RESET}"
+            echo -e "  ${DIM}puts each on-chain session's two legs at two different${RESET}"
+            echo -e "  ${DIM}operators from the provider registry (SATS Routing and Middle${RESET}"
+            echo -e "  ${DIM}Way), chosen per session among those whose limits fit the amount.${RESET}"
+            echo -e "  ${DIM}With two operators, on-chain sessions are capped at moderate.${RESET}"
             echo -e "  ${DIM}See docs/anonymize_operator_diversity.md for the full rationale.${RESET}"
-
-            # ── Curated alt-operator picks (offered when both URLs are blank
-            # AND no explicit ANONYMIZE_*_OPERATOR_* override is set).
-            #
-            # IMPORTANT: the default install leaves both BOLTZ_*_ONION_URL vars
-            # blank so the chain-selection logic (operator_selection.py)
-            # governs the picks. Setting either URL var bypasses the chain
-            # and disables the fallback — exposed below as a power-user
-            # override only.
-            local _mw_onion="http://middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2"
-            local _eldamar_onion="http://mnyazp2duhs3jewqzw7g6vv44g73ijiujdmk5z6js72fn3epybup2yqd.onion/v2"
-            local acknowledge_chain="false"
-
-            if [[ -z "$boltz_submarine_onion_url" && -z "$boltz_reverse_onion_url" \
-                  && -z "$anonymize_submarine_operator_primary" \
-                  && -z "$anonymize_submarine_operator_secondary" \
-                  && -z "$anonymize_reverse_operator" ]]; then
-                echo ""
-                echo -e "  ${BOLD}Default operator chain (as of 2026-05-13):${RESET}"
-                echo ""
-                echo -e "  ${BOLD}Submarine leg, primary:${RESET}  ${DIM}Middle Way${RESET}"
-                echo -e "     ${DIM}6 channels, 300M sat capacity, max-send 25M${RESET}"
-                echo -e "     ${YELLOW}!${RESET} contact link (igit.me/middleway) is unreachable —"
-                echo -e "       ${DIM}if a session stalls, you have no operator-side recourse${RESET}"
-                echo ""
-                echo -e "  ${BOLD}Submarine leg, secondary:${RESET}  ${DIM}Eldamar${RESET}"
-                echo -e "     ${GREEN}✓${RESET} operator is contactable"
-                echo -e "     ${YELLOW}!${RESET} sessions ≥ 2.5M sat will fail at this operator —"
-                echo -e "       ${DIM}the chain logic skips Eldamar for unsupported bins${RESET}"
-                echo ""
-                echo -e "  ${BOLD}Reverse leg:${RESET}  ${DIM}Boltz canonical${RESET}"
-                echo -e "     ${GREEN}✓${RESET} highest volume; sees only the destination address"
-                echo ""
-                echo -e "  ${DIM}If both alts are unreachable at quote time, the wizard${RESET}"
-                echo -e "  ${DIM}asks you whether to fall back to single-operator (Boltz on${RESET}"
-                echo -e "  ${DIM}both legs, capped at moderate tier) or try again later.${RESET}"
-                echo ""
-                prompt_bool acknowledge_chain "Use the default chain (recommended)?" "true"
-
-                if [[ "$acknowledge_chain" == "true" ]]; then
-                    info "Default chain acknowledged. No env vars written — the chain logic"
-                    info "in app/services/anonymize/operator_selection.py picks Middleway →"
-                    info "Eldamar → single-operator-with-consent at quote time."
-                    info "After install, verify reachability via:"
-                    echo -e "    ${DIM}curl --socks5-hostname 127.0.0.1:9050 ${_mw_onion}/version${RESET}"
-                    echo -e "    ${DIM}curl --socks5-hostname 127.0.0.1:9050 ${_eldamar_onion}/version${RESET}"
-                else
-                    echo ""
-                    echo -e "  ${DIM}Skipped — you'll be prompted to set explicit operator IDs${RESET}"
-                    echo -e "  ${DIM}below, or you can leave them blank to pick the defaults${RESET}"
-                    echo -e "  ${DIM}at runtime regardless.${RESET}"
-                fi
-            else
-                echo ""
-                echo -e "  ${DIM}Existing operator configuration detected — skipping curated${RESET}"
-                echo -e "  ${DIM}defaults. Manual override below.${RESET}"
-            fi
 
             # Explicit operator-id override (registry-aware, fallback-preserving).
             echo ""
-            prompt_value anonymize_submarine_operator_primary "Submarine primary operator_id (blank=Middleway via default-rule)" "$anonymize_submarine_operator_primary"
-            prompt_value anonymize_submarine_operator_secondary "Submarine secondary operator_id (blank=Eldamar via default-rule)" "$anonymize_submarine_operator_secondary"
-            prompt_value anonymize_reverse_operator "Reverse operator_id (blank=boltz-canonical via default-rule)" "$anonymize_reverse_operator"
-
-            # Power-user URL pin (DISABLES the chain logic for that leg).
-            echo ""
-            echo -e "  ${DIM}WARNING: setting either URL below pins that leg to a single${RESET}"
-            echo -e "  ${DIM}operator and disables the pre-funding fallback chain. Leave${RESET}"
-            echo -e "  ${DIM}blank to keep the chain-driven defaults.${RESET}"
-            prompt_value boltz_submarine_onion_url "Submarine-leg Boltz onion URL pin (disables chain — blank recommended)" "$boltz_submarine_onion_url"
-            prompt_value boltz_reverse_onion_url   "Reverse-leg Boltz onion URL pin (disables chain — blank recommended)" "$boltz_reverse_onion_url"
+            prompt_value anonymize_submarine_operator_primary "Submarine primary operator_id (blank=picked per session)" "$anonymize_submarine_operator_primary"
+            prompt_value anonymize_submarine_operator_secondary "Submarine secondary operator_id (blank=picked per session)" "$anonymize_submarine_operator_secondary"
+            prompt_value anonymize_reverse_operator "Reverse operator_id (blank=picked per session)" "$anonymize_reverse_operator"
 
             echo ""
             echo -e "  ${DIM}BIP-353 deposit handles: when a domain is configured, ext-lightning${RESET}"
@@ -1370,9 +1361,10 @@ LND_VELOCITY_WINDOW_SECONDS=${lnd_velocity_window}
 # "open" allows them through. Leave as "closed" for production.
 RATE_LIMIT_FAIL_POLICY=${rate_limit_fail_policy}
 
-# ── Boltz Exchange ──
-BOLTZ_API_URL=https://api.boltz.exchange/v2
-BOLTZ_ONION_URL=http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2
+# ── Swap services ──
+# The providers come from the signed registry (app/services/anonymize/
+# operators.json). SWAP_PROVIDERS_OVERRIDE (a JSON list in the same format)
+# replaces it; see docs/swaps.md.
 BOLTZ_USE_TOR=${boltz_use_tor}
 BOLTZ_FALLBACK_CLEARNET=${boltz_fallback_clearnet}
 
@@ -1563,19 +1555,16 @@ ANONYMIZE_AMOUNT_BINS_SAT=${anonymize_amount_bins_sat}
 # listener ports MUST match your tor daemon's torrc — see
 # docs/anonymize.md "Per-call-site Tor isolation".
 ANONYMIZE_TOR_SOCKS_PORTS=${anonymize_tor_socks_ports}
-# Distinct-operator splitting. The default policy puts canonical
-# Boltz on the REVERSE leg and curated alt operators on the SUBMARINE leg
-# (Middleway → Eldamar → user-consented single-operator-Boltz). Set the
-# operator_id env vars below to override the default chain; setting either
-# BOLTZ_*_ONION_URL pins that leg to a single operator and DISABLES the
-# fallback chain. See docs/anonymize_operator_diversity.md.
+# Distinct-operator splitting. By default each on-chain session puts its
+# two legs at two different operators enabled in the provider registry,
+# chosen at random among those whose limits fit the amount. Set the
+# operator_id env vars below to pin them. See
+# docs/anonymize_operator_diversity.md.
 ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY=${anonymize_submarine_operator_primary}
 ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY=${anonymize_submarine_operator_secondary}
 ANONYMIZE_REVERSE_OPERATOR=${anonymize_reverse_operator}
 ANONYMIZE_OPERATOR_PROBE_TIMEOUT_S=${anonymize_operator_probe_timeout_s}
 ANONYMIZE_OPERATOR_PROBE_CACHE_TTL_S=${anonymize_operator_probe_cache_ttl_s}
-BOLTZ_SUBMARINE_ONION_URL=${boltz_submarine_onion_url}
-BOLTZ_REVERSE_ONION_URL=${boltz_reverse_onion_url}
 ANONYMIZE_DESTINATION_RETENTION_DAYS=${anonymize_destination_retention_days}
 ANONYMIZE_HARD_DELETE_AFTER_DAYS=${anonymize_hard_delete_after_days}
 ANONYMIZE_TIER_CONCURRENCY_CAP=${anonymize_tier_concurrency_cap}
@@ -1822,6 +1811,7 @@ main() {
 
     if [[ -f "$ENV_FILE" ]]; then
         _upgrade_env_drop_liquid_listener
+        _upgrade_env_drop_boltz_urls
         load_env
         echo ""
         info "Existing .env found"
