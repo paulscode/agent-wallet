@@ -617,40 +617,206 @@ async def test_signed_registry_offers_nothing_off_mainnet(monkeypatch, tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_fallback_never_charges_more_than_shown(monkeypatch, two_providers, db_session) -> None:
-    """P2: the fees shown are the first answering provider's; a later
-    provider with a higher percentage or miner fee is not used."""
+async def test_provider_for_amount_is_first_fitting_one(monkeypatch, two_providers) -> None:
+    """F2: the provider for an amount is the first enabled one whose live
+    limits fit it and whose fees pass the ceilings; the quote gives its
+    name and total fee."""
+    router = _Router()
+    router.limits["a.test"] = (2_000, 1_000_000)
+    router.limits["b.test"] = (100_000, 10_000_000)
+    router.fees["a.test"] = (0.5, 200, 300)
+    router.fees["b.test"] = (0.9, 400, 600)
+    svc = _service(router)
+    q, err = await svc.quote_reverse_swap(500_000)
+    assert err is None
+    assert q["provider_id"] == "a" and q["provider_name"] == "A"
+    assert q["total_fee_sats"] == 2_500 + 500 and q["percentage_fee_sats"] == 2_500
+    assert q["miner_fee_sats"] == 500 and q["amount_sats"] == 500_000
+    q, err = await svc.quote_reverse_swap(5_000_000)
+    assert err is None and q["provider_id"] == "b"
+    assert q["total_fee_sats"] == 45_000 + 1_000
+    # No provider fits: the error names the limits.
+    q, err = await svc.quote_reverse_swap(20_000_000)
+    assert q is None and "10,000,000 sats" in err
+
+
+@pytest.mark.asyncio
+async def test_failover_only_within_the_fee_shown(monkeypatch, two_providers, db_session) -> None:
+    """F2: with the total fee shown, failover goes on only to a provider
+    whose total for the amount is no higher; otherwise a clear error."""
+    from app.services.boltz_service import public_swap_error
+
     router = _Router()
     router.fees["a.test"] = (0.5, 200, 200)
     router.fees["b.test"] = (0.9, 200, 200)
     svc = _service(router)
-    info, _ = await svc.get_reverse_pair_info()
-    assert info["provider_id"] == "a" and info["fees_percentage"] == 0.5
+    q, _ = await svc.quote_reverse_swap(100_000)
+    assert q["provider_id"] == "a"
+    shown = q["total_fee_sats"]
+    assert shown == 500 + 400
 
     async def _fail_a(db, endpoint, pair_info, **kw):
+        assert kw["max_total_fee_sats"] == shown
         if endpoint.provider_id == "a":
             return None, "refused"
         return MagicMock(provider_id=endpoint.provider_id), None
 
     with patch.object(svc, "_create_reverse_swap_at", side_effect=_fail_a) as at:
-        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest", max_total_fee_sats=shown)
     assert swap is None
     assert [c.args[1].provider_id for c in at.call_args_list] == ["a"]
-    assert "fees higher than the ones shown" in err
+    assert "Swap creation failed at every swap service" in err
 
-    # Higher miner fees only: also refused.
-    router.fees["b.test"] = (0.5, 200, 900)
+    # Only b fits the amount, and it costs more than shown: refused with
+    # the fee in the message, nothing created.
+    router.limits["a.test"] = (2_000, 50_000)
     svc2 = _service(router)
     with patch.object(svc2, "_create_reverse_swap_at", side_effect=_fail_a) as at2:
-        swap, err = await svc2.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
-    assert swap is None and [c.args[1].provider_id for c in at2.call_args_list] == ["a"]
+        swap, err = await svc2.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest", max_total_fee_sats=shown)
+    assert swap is None and at2.call_count == 0
+    assert public_swap_error(err) == (
+        "No swap service can take this swap within the fee shown of 900 sats right now; check the fee again."
+    )
 
-    # Same or lower fees: the fallback is used.
-    router.fees["b.test"] = (0.4, 100, 200)
+    # Same total or lower: the fallback is used.
+    router.limits["a.test"] = (25_000, 25_000_000)
+    router.fees["b.test"] = (0.4, 100, 300)
     svc3 = _service(router)
     with patch.object(svc3, "_create_reverse_swap_at", side_effect=_fail_a):
-        swap, err = await svc3.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+        swap, err = await svc3.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest", max_total_fee_sats=shown)
     assert err is None and swap.provider_id == "b"
+
+    # No bound (automated callers): the ceilings alone apply.
+    router.fees["b.test"] = (0.9, 200, 200)
+    svc4 = _service(router)
+    with patch.object(svc4, "_create_reverse_swap_at", side_effect=_fail_a_unbound(shown)):
+        swap, err = await svc4.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+    assert err is None and swap.provider_id == "b"
+
+
+def _fail_a_unbound(_shown: int):
+    async def _at(db, endpoint, pair_info, **kw):
+        assert kw["max_total_fee_sats"] is None
+        if endpoint.provider_id == "a":
+            return None, "refused"
+        return MagicMock(provider_id=endpoint.provider_id), None
+
+    return _at
+
+
+@pytest.mark.asyncio
+async def test_huge_miner_fee_is_never_used(monkeypatch, two_providers, db_session) -> None:
+    """F1: a provider declaring miner fees above SWAP_MAX_MINER_FEE_SATS
+    (default 25,000) is never used or shown, also by callers that pass no
+    fee bound (bootstrap)."""
+    assert settings.swap_max_miner_fee_sats == 25_000
+    router = _Router()
+    router.fees["a.test"] = (0.1, 20_000, 90_000)
+    router.fees["b.test"] = (0.5, 200, 200)
+    svc = _service(router)
+    info, _ = await svc.get_reverse_pair_info()
+    assert info["provider_id"] == "b" and [p["provider_id"] for p in info["providers"]] == ["b"]
+    seen: list[str] = []
+
+    async def _at(db, endpoint, pair_info, **kw):
+        seen.append(endpoint.provider_id)
+        return MagicMock(provider_id=endpoint.provider_id), None
+
+    with patch.object(svc, "_create_reverse_swap_at", side_effect=_at):
+        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 200_000, "bcrt1qdest")
+    assert err is None and seen == ["b"]
+
+    router.fees["b.test"] = (0.5, 25_000, 1)
+    svc2 = _service(router)
+    seen.clear()
+    with patch.object(svc2, "_create_reverse_swap_at", side_effect=_at):
+        swap, err = await svc2.create_reverse_swap(db_session, uuid4(), 200_000, "bcrt1qdest")
+    assert swap is None and seen == []
+    assert "SWAP_MAX_MINER_FEE_SATS" in err
+
+
+def _pair_response(pct, lockup, claim, lo=25_000, hi=25_000_000) -> httpx.Response:
+    body = (
+        '{"BTC": {"BTC": {"limits": {"minimal": %s, "maximal": %s}, '
+        '"fees": {"percentage": %s, "minerFees": {"lockup": %s, "claim": %s}}, "hash": "h"}}}'
+        % (lo, hi, pct, lockup, claim)
+    )
+    return httpx.Response(200, content=body.encode(), headers={"content-type": "application/json"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ("NaN", 200, 200, 25_000, 25_000_000),
+        ("Infinity", 200, 200, 25_000, 25_000_000),
+        (-0.5, 200, 200, 25_000, 25_000_000),
+        ('"0.5"', 200, 200, 25_000, 25_000_000),
+        (0.5, "NaN", 200, 25_000, 25_000_000),
+        (0.5, 200, "Infinity", 25_000, 25_000_000),
+        (0.5, -200, 200, 25_000, 25_000_000),
+        (0.5, 200.5, 200, 25_000, 25_000_000),
+        (0.5, 200, 200, "NaN", 25_000_000),
+        (0.5, 200, 200, 25_000, "Infinity"),
+        (0.5, 200, 200, 30_000, 20_000),
+        (0.5, 200, 200, 25_000, 1e400),
+    ],
+)
+async def test_pair_info_numbers_must_be_finite_and_non_negative(monkeypatch, two_providers, fields) -> None:
+    """F1: a NaN percentage used to pass the ceiling (NaN > x is False);
+    every number in a provider's pair info must be finite and
+    non-negative, else the provider is not used."""
+    svc = BoltzSwapService()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "a.test":
+            return _pair_response(*fields)
+        return _pair_response(0.5, 200, 200)
+
+    svc._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    info, err = await svc.get_reverse_pair_info()
+    assert err is None
+    assert [p["provider_id"] for p in info["providers"]] == ["b"]
+    q, err = await svc.quote_reverse_swap(100_000)
+    assert q["provider_id"] == "b"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_fees_endpoint_quotes_the_amount(monkeypatch, two_providers) -> None:
+    """F2: ``/cold-storage/fees?amount_sats=N`` returns the provider for N
+    and its total fee; an amount no provider takes is a 400 naming the
+    limit."""
+    from app.dashboard import api as dash_api
+
+    router = _Router()
+    router.limits["a.test"] = (2_000, 1_000_000)
+    router.limits["b.test"] = (100_000, 10_000_000)
+    svc = _service(router)
+    monkeypatch.setattr(dash_api, "boltz_service", svc)
+    body = await dash_api.cold_storage_fees(amount_sats=2_000_000)
+    assert body["provider_name"] == "B" and body["total_fee_sats"] == 10_000 + 400
+    resp = await dash_api.cold_storage_fees(amount_sats=20_000_000)
+    assert resp.status_code == 400
+    assert b"10,000,000 sats" in resp.body
+    agg = await dash_api.cold_storage_fees(amount_sats=None)
+    assert (agg["min"], agg["max"]) == (2_000, 10_000_000)
+
+
+@pytest.mark.asyncio
+async def test_v1_fees_endpoint_quotes_the_amount(monkeypatch, two_providers) -> None:
+    from fastapi import HTTPException
+
+    from app.api import cold_storage as cs_api
+
+    router = _Router()
+    router.limits["a.test"] = (2_000, 1_000_000)
+    svc = _service(router)
+    monkeypatch.setattr(cs_api, "boltz_service", svc)
+    body = await cs_api.get_swap_fees(amount_sats=500_000, api_key=MagicMock())
+    assert body["provider_id"] == "a" and body["total_fee_sats"] == 2_500 + 400
+    with pytest.raises(HTTPException) as exc:
+        await cs_api.get_swap_fees(amount_sats=30_000_000, api_key=MagicMock())
+    assert exc.value.status_code == 400
 
 
 @pytest.mark.asyncio

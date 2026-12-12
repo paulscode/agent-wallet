@@ -6120,6 +6120,10 @@
                          already tells the user we're waiting. -->
                     <template x-if="inboundBoltzReachable">
                         <div class="bg-navy-900 border border-navy-700 rounded-lg p-4 space-y-2">
+                            <div class="flex items-center justify-between text-sm" x-show="inboundSwapProviderName">
+                                <span class="text-gray-400">Swap service</span>
+                                <span class="text-white" x-text="inboundSwapProviderName"></span>
+                            </div>
                             <div class="flex items-center justify-between text-sm">
                                 <span class="text-gray-400">You'll pay</span>
                                 <span class="font-mono text-white"><span x-text="formatSats(inboundTotalFeeSats)"></span> sats</span>
@@ -6508,6 +6512,10 @@
                         <!-- Fee preview -->
                         <template x-if="ciBoltzReachable">
                             <div class="bg-navy-900 border border-navy-700 rounded-lg p-4 space-y-2">
+                                <div class="flex items-center justify-between text-sm" x-show="ciSwapProviderName">
+                                    <span class="text-gray-400">Swap service</span>
+                                    <span class="text-white" x-text="ciSwapProviderName"></span>
+                                </div>
                                 <div class="flex items-center justify-between text-sm">
                                     <span class="text-gray-400">You'll pay</span>
                                     <span class="font-mono text-white"><span x-text="formatSats(ciTotalFeeSats)"></span> sats</span>
@@ -7424,11 +7432,19 @@
                         </template>
                     </div>
 
-                    <!-- Fee preview -->
+                    <template x-if="coldSwapQuoteError">
+                        <p class="text-[10px] text-neon-pink" x-text="coldSwapQuoteError"></p>
+                    </template>
+
+                    <!-- Fee preview: the quote for this amount -->
                     <template x-if="isBoltzAmountInRange()">
                         <div class="bg-navy-900/30 border border-navy-700 rounded-lg p-3 space-y-1.5">
+                            <div class="flex justify-between text-xs" x-show="coldSwapProviderName">
+                                <span class="text-gray-500">Swap service</span>
+                                <span class="text-gray-300" x-text="coldSwapProviderName"></span>
+                            </div>
                             <div class="flex justify-between text-xs">
-                                <span class="text-gray-500">Swap service fee (<span x-text="boltzFees.fees_percentage"></span>%)</span>
+                                <span class="text-gray-500">Swap service fee (<span x-text="coldSwapFeePercent"></span>%)</span>
                                 <span class="text-gray-300 font-mono" x-text="'-' + formatSats(boltzFeeAmount()) + ' sats'"></span>
                             </div>
                             <div class="flex justify-between text-xs">
@@ -7487,12 +7503,16 @@
                             <template x-if="boltzFees">
                                 <div class="space-y-2">
                                     <div class="flex justify-between">
-                                        <span class="text-gray-500">Swap service fee (<span x-text="boltzFees.fees_percentage"></span>%)</span>
+                                        <span class="text-gray-500">Swap service</span>
+                                        <span class="text-gray-400" x-text="coldSwapProviderName"></span>
+                                    </div>
+                                    <div class="flex justify-between">
+                                        <span class="text-gray-500">Swap service fee (<span x-text="coldSwapFeePercent"></span>%)</span>
                                         <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzFeeAmount())"></span>
                                     </div>
                                     <div class="flex justify-between">
                                         <span class="text-gray-500">Miner fees</span>
-                                        <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzFees.fees_miner_lockup + boltzFees.fees_miner_claim)"></span>
+                                        <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzMinerTotal())"></span>
                                     </div>
                                     <div class="border-t border-navy-600 pt-2 flex justify-between">
                                         <span class="text-gray-300 font-medium">Receive on-chain</span>

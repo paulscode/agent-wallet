@@ -7,7 +7,7 @@ Includes comprehensive Bitcoin address validation for mainnet/testnet/signet.
 """
 
 import logging
-from typing import Any
+from typing import Any, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -61,6 +61,15 @@ class InitiateSwapRequest(BaseModel):
         ge=0.1,
         le=10.0,
         description="Maximum Lightning routing fee as % of amount",
+    )
+    max_total_fee_sats: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Most the swap may cost in swap service fees (the ``total_fee_sats`` of "
+            "GET /fees?amount_sats=...). A service charging more is skipped, and a "
+            "created swap costing more is refused before it is paid."
+        ),
     )
 
     @field_validator("destination_address")
@@ -177,16 +186,42 @@ async def _augment_with_chain_data(resp: dict, swap: Any) -> dict:
 
 
 @router.get("/fees")
-async def get_swap_fees(api_key: APIKey = Depends(get_api_key)) -> Any:
+async def get_swap_fees(
+    amount_sats: Optional[int] = Query(default=None, gt=0, description="Quote this amount"),
+    api_key: APIKey = Depends(get_api_key),
+) -> Any:
     """Current reverse swap fees and limits.
 
-    Fees are those of the first swap service that would be tried; the
-    limits span every enabled swap service that is answering (smallest
-    minimum, largest maximum)."""
+    Without ``amount_sats``: the limits span every enabled swap service
+    that is answering within the fee ceilings (smallest minimum, largest
+    maximum), and the fees are those of the first of them.
+
+    With ``amount_sats``: the quote for that amount, from the swap service
+    that would take it (the first enabled one whose live limits fit the
+    amount and whose fees pass the ceilings): its name, fees and
+    ``total_fee_sats``. Pass ``total_fee_sats`` back as
+    ``max_total_fee_sats`` on ``POST /initiate`` so the swap never costs
+    more than quoted."""
+    if amount_sats is not None:
+        quote_info, qerr = await boltz_service.quote_reverse_swap(amount_sats)
+        if qerr:
+            public = public_swap_error(qerr)
+            status_code = 400 if public is not None and public.startswith("Amount ") else 503
+            raise HTTPException(status_code=status_code, detail=public or sanitize_upstream_error(qerr, "Swap"))
+        assert quote_info is not None
+        return _fees_body(quote_info) | {
+            "amount_sats": quote_info["amount_sats"],
+            "percentage_fee_sats": quote_info["percentage_fee_sats"],
+            "total_fee_sats": quote_info["total_fee_sats"],
+        }
     pair_info, error = await boltz_service.get_reverse_pair_info()
     if error:
         raise HTTPException(status_code=503, detail=public_swap_error(error) or sanitize_upstream_error(error, "Swap"))
     assert pair_info is not None
+    return _fees_body(pair_info) | {"providers": pair_info.get("providers", [])}
+
+
+def _fees_body(pair_info: dict) -> dict[str, Any]:
     return {
         "min_amount_sats": pair_info["min"],
         "max_amount_sats": pair_info["max"],
@@ -197,7 +232,6 @@ async def get_swap_fees(api_key: APIKey = Depends(get_api_key)) -> Any:
         "tor_enabled": settings.boltz_use_tor and bool(settings.lnd_tor_proxy),
         "provider_id": pair_info.get("provider_id"),
         "provider_name": pair_info.get("provider_name"),
-        "providers": pair_info.get("providers", []),
     }
 
 
@@ -315,6 +349,7 @@ async def _initiate_swap_inner(
         api_key_id=api_key.id,
         invoice_amount_sats=req.amount_sats,
         destination_address=req.destination_address,
+        max_total_fee_sats=req.max_total_fee_sats,
     )
     if error:
         await rollback_payment_limits(reservation)

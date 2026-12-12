@@ -55,23 +55,35 @@ refused with a message that gives the limit, for example "Amount
 right now (10,000,000 sats)." An amount that falls between two
 services' ranges is refused with each service's range.
 
-Two rules keep the fee within what you agreed to:
+The service for an amount is the first enabled service, in registry
+order, whose live limits fit the amount and whose fees pass the fee
+ceilings. Two rules keep the fee within what you agreed to:
 
-- **Fee ceiling.** A service whose live percentage fee is above
-  `SWAP_MAX_FEE_PERCENT` (default 1.5) is never used for a new swap, and
-  its fees are not shown.
-- **No higher fee than shown.** The fee breakdown shows the fees of the
-  first service that answers. The wallet moves on to a later service
-  only when that service's percentage fee and its miner fees are no
-  higher than the ones shown. When no service qualifies, the swap is
-  refused ("No swap service is available within the fees shown and the
-  1.5% fee ceiling").
+- **Fee ceilings.** A service whose live percentage fee is above
+  `SWAP_MAX_FEE_PERCENT` (default 1.5), or whose miner fees (lockup plus
+  claim) are above `SWAP_MAX_MINER_FEE_SATS` (default 25,000), is never
+  used for a new swap, and its fees are not shown. The total fee for the
+  amount (percentage plus miner fees) must be within
+  `SWAP_MAX_FEE_PERCENT` of the amount plus `SWAP_MAX_MINER_FEE_SATS`,
+  and so must the swap the service creates (the invoice less the
+  on-chain amount), or the swap is refused before anything is paid.
+  Every number a service sends must be a finite, non-negative number.
+- **No higher fee than shown.** The dashboard asks for a quote for the
+  amount (`GET /dashboard/api/cold-storage/fees?amount_sats=N`), shows
+  that service's name and total fee, and sends that total with the swap
+  (`max_total_fee_sats`). The wallet then skips any service whose total
+  fee for the amount is above it (failover goes on to the next service
+  only within that bound), and refuses a created swap whose invoice less
+  on-chain amount is above it, before paying. When no service qualifies,
+  the swap is refused with the reason (the limits, or the fee shown).
 
 The dashboard reads the limits from `GET /dashboard/api/cold-storage/fees`:
 `min` is the smallest minimum and `max` the largest maximum across the
 enabled services that answer, and `providers` lists each one with its
-own limits and fee. The fee breakdown shows the fee of the service that
-would be tried first (`provider_name`). The dashboard has no built-in
+own limits and fee. The fee breakdown shows the quote for the amount
+typed (the service that takes it and its total fee). The REST API has the
+same quote (`GET /v1/cold-storage/fees?amount_sats=N`, and
+`max_total_fee_sats` on `POST /v1/cold-storage/initiate`). The dashboard has no built-in
 limits: until that response arrives it says the limits are loading, and
 it does not let you start a swap.
 
@@ -244,7 +256,8 @@ API process.
 | Variable                  | Description | Default |
 | ------------------------- | ----------- | ------- |
 | `SWAP_PROVIDERS_OVERRIDE` | JSON list that replaces the signed registry (see above). The only source of services on testnet, signet and regtest. | `""` (use the signed registry) |
-| `SWAP_MAX_FEE_PERCENT`    | Fee ceiling for new swaps, in percent. A service whose percentage fee is above it is not used. | `1.5` |
+| `SWAP_MAX_FEE_PERCENT`    | Fee ceiling for new swaps, in percent (above 0, at most 10). A service whose percentage fee is above it is not used. | `1.5` |
+| `SWAP_MAX_MINER_FEE_SATS` | Miner fee ceiling for new swaps, in sats (0 to 200,000). A service whose miner fees are above it is not used; a swap's total fee must stay within `SWAP_MAX_FEE_PERCENT` of the amount plus this. | `25000` |
 | `BOLTZ_USE_TOR`           | Route swap service calls through `LND_TOR_PROXY`, to each service's onion. Strongly recommended: swap traffic reveals swap intent. | `true` |
 | `BOLTZ_FALLBACK_CLEARNET` | If Tor is unreachable, retry against the service's clearnet URL. Less private but more reliable. | `false` |
 | `LND_TOR_PROXY`           | SOCKS5 proxy used when `BOLTZ_USE_TOR=true`. Shared with LND and Mempool egress. | `""` |

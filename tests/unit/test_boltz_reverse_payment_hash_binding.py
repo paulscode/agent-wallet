@@ -94,6 +94,19 @@ async def test_reverse_swap_rejects_unfair_onchain_amount(monkeypatch, db_sessio
         destination_address="bc1qdestdestdestdestdestdestdestdestdes",
     )
     assert swap is None
+    # Half the amount kept: above the fee ceiling (1.5% + 25,000 sats).
+    assert error is not None and "fee ceiling" in error
+
+    # Within the ceiling but below what the declared fees allow: the
+    # fairness band refuses it.
+    unfair["onchainAmount"] = 99_000
+    swap, error = await boltz_service.create_reverse_swap(
+        db_session,
+        api_key_id=__import__("uuid").uuid4(),
+        invoice_amount_sats=101_920,
+        destination_address="bc1qdestdestdestdestdestdestdestdestdes",
+    )
+    assert swap is None
     assert error is not None and "fair minimum" in error
 
 
@@ -133,3 +146,70 @@ async def test_reverse_swap_rejects_lockup_not_committing_to_claim_key(monkeypat
     )
     assert swap is None
     assert error is not None and "lockup address failed verification" in error
+
+
+def _create_with_response(monkeypatch, response: dict):
+    async def _fake_request(self, method, path, body=None, **_kw):
+        return dict(response), None
+
+    monkeypatch.setattr(boltz_module.BoltzSwapService, "_request", _fake_request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -5, 1.5, True, "101000", None])
+async def test_reverse_swap_refuses_bad_onchain_amount(monkeypatch, db_session, bad) -> None:
+    """F1: the created swap's onchainAmount must be a whole, finite,
+    non-negative number of sats (NaN, infinity, negatives, fractions,
+    booleans and strings are refused before anything is paid)."""
+    _patch_common(monkeypatch, preimage_hash=_INVOICE_PAYMENT_HASH)
+    _create_with_response(monkeypatch, {**_BOLTZ_RESPONSE, "onchainAmount": bad})
+    swap, error = await boltz_service.create_reverse_swap(
+        db_session,
+        api_key_id=__import__("uuid").uuid4(),
+        invoice_amount_sats=101_920,
+        destination_address="bc1qdestdestdestdestdestdestdestdestdes",
+    )
+    assert swap is None
+    assert error is not None and "onchainAmount" in error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1, 800_000.5, True])
+async def test_reverse_swap_refuses_bad_timeout_height(monkeypatch, db_session, bad) -> None:
+    """F1: a non-finite, negative or fractional timeoutBlockHeight is
+    refused by the timeout check (int(inf) used to raise OverflowError)."""
+    from app.services.boltz_lockup_verify import check_swap_timeout
+
+    assert check_swap_timeout("reverse", bad, 700_000)[0] is False
+    assert check_swap_timeout("submarine", bad, 700_000)[0] is False
+    assert check_swap_timeout("reverse", 800_000, 700_000)[0] is True
+
+
+@pytest.mark.asyncio
+async def test_reverse_swap_bound_to_the_fee_shown(monkeypatch, db_session) -> None:
+    """F2: with ``max_total_fee_sats`` (the total the dashboard showed), a
+    created swap whose invoice less on-chain amount is above it is refused
+    before paying; at or below it the swap is made."""
+    _patch_common(monkeypatch, preimage_hash=_INVOICE_PAYMENT_HASH)
+    # Declared: ceil(101,920 * 0.5%) = 510 + 200 miner = 710 total.
+    _create_with_response(monkeypatch, {**_BOLTZ_RESPONSE, "onchainAmount": 101_000})  # charges 920
+    swap, error = await boltz_service.create_reverse_swap(
+        db_session,
+        api_key_id=__import__("uuid").uuid4(),
+        invoice_amount_sats=101_920,
+        destination_address="bc1qdestdestdestdestdestdestdestdestdes",
+        max_total_fee_sats=900,
+    )
+    # The pair info's own total (710) fits 900, so the provider is tried,
+    # but the swap it made costs 920.
+    assert swap is None
+    assert error is not None and "above the 900 sats shown" in error
+
+    swap, error = await boltz_service.create_reverse_swap(
+        db_session,
+        api_key_id=__import__("uuid").uuid4(),
+        invoice_amount_sats=101_920,
+        destination_address="bc1qdestdestdestdestdestdestdestdestdes",
+        max_total_fee_sats=920,
+    )
+    assert error is None and swap is not None

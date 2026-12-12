@@ -15,6 +15,7 @@ refund leaf's timeout, or add a leaf of its own.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -46,9 +47,18 @@ def check_swap_timeout(
 
     if current_block_height is None:
         return False, "timeout_unchecked_tip_unknown"
+    # A whole, finite, non-negative block height: a bool, a fraction, NaN
+    # or an infinity (which int() overflows on) is refused, not coerced.
+    if isinstance(timeout_block_height, bool):
+        return False, "timeout_missing"
+    if isinstance(timeout_block_height, float):
+        if not math.isfinite(timeout_block_height) or not timeout_block_height.is_integer():
+            return False, "timeout_missing"
     try:
         timeout = int(timeout_block_height)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return False, "timeout_missing"
+    if timeout < 0:
         return False, "timeout_missing"
     delta = timeout - int(current_block_height)
     if kind == "reverse":

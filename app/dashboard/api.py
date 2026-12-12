@@ -421,6 +421,11 @@ class ColdStorageRequest(BaseModel):
     # local balance and raising its inbound (remote) balance — the
     # mechanism behind opening receive capacity on a chosen channel.
     outgoing_chan_id: Optional[str] = Field(default=None, min_length=1, max_length=20)
+    # The total swap service fee the dashboard showed for this amount (the
+    # quote's ``total_fee_sats``). A service charging more is skipped and a
+    # created swap costing more is refused before it is paid. Optional so an
+    # older page still works (the fee ceilings then still apply).
+    max_total_fee_sats: Optional[int] = Field(default=None, ge=0)
 
     @field_validator("destination_address")
     @classmethod
@@ -2226,7 +2231,25 @@ async def rebalance_recent(
 
 
 @router.get("/cold-storage/fees", dependencies=[Depends(_require_auth)])
-async def cold_storage_fees() -> Any:
+async def cold_storage_fees(amount_sats: Optional[int] = Query(default=None, gt=0)) -> Any:
+    """Swap limits and fees.
+
+    Without ``amount_sats``: the limits across the enabled swap services
+    answering within the fee ceilings, and the first one's fees (a
+    preview). With it: the quote for that amount, from the service that
+    would take it (``provider_name``, its fees and ``total_fee_sats``).
+    The dashboard shows that total and sends it back as
+    ``max_total_fee_sats`` when it starts the swap."""
+    if amount_sats is not None:
+        quote, qerr = await boltz_service.quote_reverse_swap(amount_sats)
+        if qerr:
+            public = public_swap_error(qerr)
+            status_code = 400 if public is not None and public.startswith("Amount ") else 502
+            return JSONResponse(
+                status_code=status_code,
+                content={"detail": public or sanitize_upstream_error(qerr, "Swap")},
+            )
+        return quote
     data, error = await boltz_service.get_reverse_pair_info()
     if error:
         return JSONResponse(
@@ -2919,6 +2942,7 @@ async def cold_storage_initiate(
         invoice_amount_sats=body.amount_sats,
         destination_address=body.destination_address,
         outgoing_chan_id=body.outgoing_chan_id,
+        max_total_fee_sats=body.max_total_fee_sats,
     )
     if error:
         # No swap service took the swap (amount out of range, none

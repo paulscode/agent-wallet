@@ -834,6 +834,19 @@ document.addEventListener('alpine:init', () => {
         // fetch (for example "No swap service is answering right
         // now."). Empty after a successful fetch.
         boltzFeesError: '',
+        // Fee quote for the amount typed in a swap form (``GET
+        // /cold-storage/fees?amount_sats=N``): the swap service that would
+        // take that amount and its total fee. The fee lines show it, and a
+        // swap starts with ``max_total_fee_sats`` set to its
+        // ``total_fee_sats``, so the swap can never cost more than shown.
+        // ``amount_sats`` 0 means no quote. Flat fields only (CSP build).
+        swapQuote: { amount_sats: 0, total_fee_sats: 0, percentage_fee_sats: 0, miner_fee_sats: 0, fees_percentage: 0, provider_name: '' },
+        swapQuoteError: '',
+        swapQuoteErrorAmount: 0,
+        swapQuoteLoading: false,
+        _swapQuoteAt: 0,
+        _swapQuoteTimer: null,
+        _swapQuoteSeq: 0,
         coldLoading: false,
         coldResultData: null,
         coldResult: '',
@@ -1362,13 +1375,114 @@ document.addEventListener('alpine:init', () => {
                 && this.coldBoltzAmount > this.boltzFees.max;
         },
 
-        /** Boltz service fee in sats. */
+        /** Swap service percentage fee in sats for the typed amount
+         *  (from the quote for it; a preview from the first service
+         *  until the quote arrives). */
         boltzFeeAmount() {
-            return Math.ceil(this.coldBoltzAmount * this.boltzFees.fees_percentage / 100);
+            return this._swapPctFeeFor(this.coldBoltzAmount);
         },
-        /** Total Boltz miner fees (lockup + claim). */
+        /** Miner fees (lockup + claim) of the service quoted. */
         boltzMinerTotal() {
-            return this.boltzFees.fees_miner_lockup + this.boltzFees.fees_miner_claim;
+            return this._swapMinerFeeFor(this.coldBoltzAmount);
+        },
+        /** Percentage fee rate shown next to the fee line. */
+        get coldSwapFeePercent() {
+            return this._swapFeePercentFor(this.coldBoltzAmount);
+        },
+        /** Name of the swap service quoted for the typed amount. */
+        get coldSwapProviderName() {
+            return this._swapProviderNameFor(this.coldBoltzAmount);
+        },
+        /** Quote error for the typed amount (no service qualifies). */
+        get coldSwapQuoteError() {
+            return this._swapQuoteErrorFor(this.coldBoltzAmount);
+        },
+
+        // ── Fee quote for an amount (shared by the swap forms) ──
+
+        _emptySwapQuote() {
+            return { amount_sats: 0, total_fee_sats: 0, percentage_fee_sats: 0, miner_fee_sats: 0, fees_percentage: 0, provider_name: '' };
+        },
+        /** Ask for a quote for ``amount`` after the typing settles. */
+        _scheduleSwapQuote(amount) {
+            if (this._swapQuoteTimer) clearTimeout(this._swapQuoteTimer);
+            this._swapQuoteTimer = null;
+            const a = Math.floor(Number(amount) || 0);
+            if (!(a > 0)) return;
+            if (this.swapQuote.amount_sats === a && Date.now() - this._swapQuoteAt < 60000) return;
+            this._swapQuoteTimer = setTimeout(() => { this.fetchSwapQuote(a); }, 400);
+        },
+        /** Fetch the quote for ``amount``. A later request wins. */
+        async fetchSwapQuote(amount) {
+            const a = Math.floor(Number(amount) || 0);
+            if (!(a > 0)) return;
+            this._swapQuoteSeq += 1;
+            const seq = this._swapQuoteSeq;
+            this.swapQuoteLoading = true;
+            try {
+                const q = (await this.api('GET', '/cold-storage/fees?amount_sats=' + a)) || {};
+                if (seq !== this._swapQuoteSeq) return;
+                this.swapQuote = {
+                    amount_sats: a,
+                    total_fee_sats: Number(q.total_fee_sats) || 0,
+                    percentage_fee_sats: Number(q.percentage_fee_sats) || 0,
+                    miner_fee_sats: Number(q.miner_fee_sats) || 0,
+                    fees_percentage: Number(q.fees_percentage) || 0,
+                    provider_name: q.provider_name || '',
+                };
+                this._swapQuoteAt = Date.now();
+                this.swapQuoteError = '';
+                this.swapQuoteErrorAmount = 0;
+            } catch (e) {
+                if (seq !== this._swapQuoteSeq) return;
+                this.swapQuote = this._emptySwapQuote();
+                this.swapQuoteError = (e && e.message) || 'Could not get a fee quote for this amount.';
+                this.swapQuoteErrorAmount = a;
+            } finally {
+                if (seq === this._swapQuoteSeq) this.swapQuoteLoading = false;
+            }
+        },
+        /** Whether the quote on screen is for ``amount``. */
+        swapQuoteReady(amount) {
+            const a = Math.floor(Number(amount) || 0);
+            return a > 0 && this.swapQuote.amount_sats === a;
+        },
+        /** Re-check a quote older than a minute just before starting the
+         *  swap. False (with the new fee on screen) when the fee changed:
+         *  the user confirms again. */
+        async _swapQuoteStillHolds(amount) {
+            if (!this.swapQuoteReady(amount)) return false;
+            if (Date.now() - this._swapQuoteAt < 60000) return true;
+            const shown = this.swapQuote.total_fee_sats;
+            await this.fetchSwapQuote(amount);
+            return this.swapQuoteReady(amount) && this.swapQuote.total_fee_sats === shown;
+        },
+        _swapPctFeeFor(amount) {
+            if (this.swapQuoteReady(amount)) return this.swapQuote.percentage_fee_sats;
+            const fees = this.boltzFees || {};
+            return Math.ceil((Number(amount) || 0) * (fees.fees_percentage || 0) / 100);
+        },
+        _swapMinerFeeFor(amount) {
+            if (this.swapQuoteReady(amount)) return this.swapQuote.miner_fee_sats;
+            const fees = this.boltzFees || {};
+            return (fees.fees_miner_lockup || 0) + (fees.fees_miner_claim || 0);
+        },
+        _swapTotalFeeFor(amount) {
+            if (this.swapQuoteReady(amount)) return this.swapQuote.total_fee_sats;
+            return this._swapPctFeeFor(amount) + this._swapMinerFeeFor(amount);
+        },
+        _swapFeePercentFor(amount) {
+            if (this.swapQuoteReady(amount)) return this.swapQuote.fees_percentage;
+            return (this.boltzFees || {}).fees_percentage || 0;
+        },
+        _swapProviderNameFor(amount) {
+            if (this.swapQuoteReady(amount)) return this.swapQuote.provider_name;
+            return '';
+        },
+        _swapQuoteErrorFor(amount) {
+            const a = Math.floor(Number(amount) || 0);
+            if (a > 0 && this.swapQuoteErrorAmount === a) return this.swapQuoteError;
+            return '';
         },
         /** Estimated sats received on-chain after Boltz fees. */
         boltzReceiveAmount() {
@@ -1401,6 +1515,7 @@ document.addEventListener('alpine:init', () => {
                 || this.coldBoltzAmount < b.min
                 || this.coldBoltzAmount > b.max
                 || this.coldBoltzAmount > this.localBalance
+                || !this.swapQuoteReady(this.coldBoltzAmount)
                 || (b.stale && !this.coldBoltzAcceptStale);
         },
         /** True when the fees response came from the stale cache.
@@ -1433,15 +1548,9 @@ document.addEventListener('alpine:init', () => {
             return this.boltzFeesError
                 || 'No swap service is answering right now, so a swap cannot start. Please try again in a few minutes.';
         },
-        /** Cold Storage Lightning tab intro line. Names the swap
-         *  service that would be tried first, when the fees response
-         *  says which one. */
+        /** Cold Storage Lightning tab intro line. The service that
+         *  takes the swap depends on the amount; the fee box names it. */
         get coldSwapIntroText() {
-            const b = this.boltzFees || {};
-            if (b.provider_name) {
-                return 'Trustless reverse swap through a swap service ('
-                    + b.provider_name + ' is tried first).';
-            }
             return 'Trustless reverse swap through a swap service.';
         },
         /** Limit message for an amount, shared by the swap wizards.
@@ -1456,7 +1565,7 @@ document.addEventListener('alpine:init', () => {
                 return 'The largest swap the swap services accept right now is '
                     + this.formatSats(this.boltzFees.max) + ' sats.';
             }
-            return '';
+            return this._swapQuoteErrorFor(amount);
         },
         /** Cold-Storage Lightning tab: inline limit message for the
          *  typed amount (empty when it fits or nothing is typed). */
@@ -1976,6 +2085,10 @@ document.addEventListener('alpine:init', () => {
             // recreated whenever pendingChannels changes shape.
             this._refreshChannelsTimer();
             this.$watch('pendingChannels', () => this._refreshChannelsTimer());
+            // Each swap form asks for a fee quote for the amount typed.
+            this.$watch('coldBoltzAmount', (v) => this._scheduleSwapQuote(v));
+            this.$watch('inboundAmountSats', (v) => this._scheduleSwapQuote(v));
+            this.$watch('ciAmountSats', (v) => this._scheduleSwapQuote(v));
             this._poll('activity',
                 () => Promise.all([this.fetchPayments(), this.fetchInvoices()]),
                 { intervalMs: 30000, immediate: false });
@@ -2128,7 +2241,7 @@ document.addEventListener('alpine:init', () => {
                         this.coldStep = 'progress';
                         if (!this._isPolling('coldSwap')) this.startSwapPoll();
                     }
-                    this.fetchBoltzFees();
+                    this.fetchBoltzFees().then(() => this._scheduleSwapQuote(this.coldBoltzAmount));
                     this.fetchSwapHistory();
                     this.$nextTick(() => this.initIcons());
                 }
@@ -6217,10 +6330,18 @@ document.addEventListener('alpine:init', () => {
         async initiateBoltzSwap() {
             this.coldLoading = true;
             try {
+                if (!(await this._swapQuoteStillHolds(this.coldBoltzAmount))) {
+                    // The fee changed (or no service takes the amount any
+                    // more): back to the form, which shows the new quote.
+                    this.coldStep = 'form';
+                    this.coldLoading = false;
+                    return;
+                }
                 const data = await this.api('POST', '/cold-storage/initiate', {
                     amount_sats: this.coldBoltzAmount,
                     destination_address: this.coldBoltzAddress,
                     purpose: 'cold_storage',
+                    max_total_fee_sats: this._swapTotalFeeFor(this.coldBoltzAmount),
                 });
                 this.activeSwapId = data.id;
                 this.activeSwapStatus = data.status;
@@ -8275,24 +8396,26 @@ document.addEventListener('alpine:init', () => {
             return typeof fees.fees_percentage === 'number' && this.boltzFeesUsable;
         },
 
-        /** Swap service percentage fee in sats for the current amount. */
+        /** Swap service percentage fee in sats for the current amount
+         *  (from the quote for it). */
         get inboundBoltzPercentageFeeSats() {
-            const amount = Number(this.inboundAmountSats) || 0;
-            const fees = this.boltzFees || {};
-            const pct = fees.fees_percentage || 0;
-            return Math.ceil(amount * pct / 100);
+            return this._swapPctFeeFor(this.inboundAmountSats);
         },
 
-        /** Total miner fees the swap service charges (lockup + claim). */
+        /** Miner fees the quoted swap service charges (lockup + claim). */
         get inboundBoltzMinerFeeSats() {
-            const fees = this.boltzFees || {};
-            return (fees.fees_miner_lockup || 0) + (fees.fees_miner_claim || 0);
+            return this._swapMinerFeeFor(this.inboundAmountSats);
         },
 
-        /** Combined fee the user pays — the headline number on the
-         * form view (combined + expandable details). */
+        /** Combined fee the user pays (the quote's total), the headline
+         *  number on the form view, and the most the swap may cost. */
         get inboundTotalFeeSats() {
-            return this.inboundBoltzPercentageFeeSats + this.inboundBoltzMinerFeeSats;
+            return this._swapTotalFeeFor(this.inboundAmountSats);
+        },
+
+        /** Name of the swap service quoted for the amount. */
+        get inboundSwapProviderName() {
+            return this._swapProviderNameFor(this.inboundAmountSats);
         },
 
         /** Sats the user will receive on-chain after fees. */
@@ -8310,6 +8433,7 @@ document.addEventListener('alpine:init', () => {
             if (amount < this.swapMinSats) return false;
             if (amount > this.swapMaxSats) return false;
             if (amount > this.inboundLocalBalanceSats) return false;
+            if (!this.swapQuoteReady(amount)) return false;
             return true;
         },
 
@@ -8425,7 +8549,10 @@ document.addEventListener('alpine:init', () => {
             // The suggested amount depends on the live swap limits,
             // so prefill again once the fees fetch lands.
             this._maybePrefillInboundAmount();
-            this.fetchBoltzFees().then(() => this._maybePrefillInboundAmount());
+            this.fetchBoltzFees().then(() => {
+                this._maybePrefillInboundAmount();
+                this._scheduleSwapQuote(this.inboundAmountSats);
+            });
             this.$nextTick(() => this.initIcons());
         },
 
@@ -8476,11 +8603,17 @@ document.addEventListener('alpine:init', () => {
                 return;
             }
             this.inboundDestinationAddress = address;
+            if (!(await this._swapQuoteStillHolds(this.inboundAmountSats))) {
+                this.inboundError = 'The swap fee changed. Check the new fee and try again.';
+                this.inboundLoading = false;
+                return;
+            }
             try {
                 const data = await this.api('POST', '/cold-storage/initiate', {
                     amount_sats: this.inboundAmountSats,
                     destination_address: address,
                     purpose: 'inbound_liquidity',
+                    max_total_fee_sats: this._swapTotalFeeFor(this.inboundAmountSats),
                 });
                 this.inboundActiveSwapId = (data || {}).id || null;
                 this.inboundSwapStatus = (data || {}).status || 'created';
@@ -8684,19 +8817,20 @@ document.addEventListener('alpine:init', () => {
             return this.ciChannel ? this.channelAlias(this.ciChannel) : '';
         },
 
-        /** Percentage fee in sats for the typed amount. */
+        /** Percentage fee in sats for the typed amount (from the
+         *  quote for it). */
         get ciBoltzPercentageFeeSats() {
-            const amount = Number(this.ciAmountSats) || 0;
-            const fees = this.boltzFees || {};
-            const pct = fees.fees_percentage || 0;
-            return Math.ceil(amount * pct / 100);
+            return this._swapPctFeeFor(this.ciAmountSats);
         },
         get ciBoltzMinerFeeSats() {
-            const fees = this.boltzFees || {};
-            return (fees.fees_miner_lockup || 0) + (fees.fees_miner_claim || 0);
+            return this._swapMinerFeeFor(this.ciAmountSats);
         },
+        /** The quote's total: shown, and the most the swap may cost. */
         get ciTotalFeeSats() {
-            return this.ciBoltzPercentageFeeSats + this.ciBoltzMinerFeeSats;
+            return this._swapTotalFeeFor(this.ciAmountSats);
+        },
+        get ciSwapProviderName() {
+            return this._swapProviderNameFor(this.ciAmountSats);
         },
         get ciReceiveOnchainSats() {
             const amount = Number(this.ciAmountSats) || 0;
@@ -8747,6 +8881,7 @@ document.addEventListener('alpine:init', () => {
             if (amount < this.swapMinSats) return false;
             if (amount > this.swapMaxSats) return false;
             if (amount > this.ciAmountCeiling) return false;
+            if (!this.swapQuoteReady(amount)) return false;
             return true;
         },
         get ciProgressStepIndex() {
@@ -8874,7 +9009,10 @@ document.addEventListener('alpine:init', () => {
             this.pay.source = ch;
             this.showChannelInbound = true;
             this._ciMaybePrefillAmount();
-            this.fetchBoltzFees().then(() => this._ciMaybePrefillAmount());
+            this.fetchBoltzFees().then(() => {
+                this._ciMaybePrefillAmount();
+                this._scheduleSwapQuote(this.ciAmountSats);
+            });
             this.$nextTick(() => this.initIcons());
         },
 
@@ -8943,12 +9081,19 @@ document.addEventListener('alpine:init', () => {
             this.ciLoading = true;
             this.ciError = '';
             this.ciSuggestedRetryAmount = 0;
+            if (!(await this._swapQuoteStillHolds(this.ciAmountSats))) {
+                this.ciError = 'The swap fee changed. Check the new fee and confirm again.';
+                this.ciStep = 'form';
+                this.ciLoading = false;
+                return;
+            }
             try {
                 const data = await this.api('POST', '/cold-storage/initiate', {
                     amount_sats: this.ciAmountSats,
                     destination_address: this.ciAddress,
                     purpose: 'inbound_liquidity',
                     outgoing_chan_id: String(this.ciChannel.chan_id),
+                    max_total_fee_sats: this._swapTotalFeeFor(this.ciAmountSats),
                 });
                 this.ciActiveSwapId = (data || {}).id || null;
                 this.ciSwapStatus = (data || {}).status || 'created';

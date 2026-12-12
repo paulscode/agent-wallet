@@ -323,7 +323,7 @@ class TestColdStorageFees:
             new_callable=AsyncMock,
             return_value=(None, "unreachable"),
         ):
-            resp = await cold_storage_fees()
+            resp = await cold_storage_fees(amount_sats=None)
         assert resp.status_code == 502
 
 
@@ -403,6 +403,35 @@ class TestColdStorageInitiate:
         assert resp["id"] == str(swap.id)
         mock_create.assert_awaited_once()
         assert mock_create.await_args.kwargs["outgoing_chan_id"] == "123"
+        # No fee shown (an older page): no bound, the ceilings apply.
+        assert mock_create.await_args.kwargs["max_total_fee_sats"] is None
+
+    @pytest.mark.asyncio
+    async def test_fee_shown_is_forwarded_as_the_bound(self, db_session):
+        """F2: the dashboard sends the total fee it showed; it reaches
+        create_reverse_swap as ``max_total_fee_sats``."""
+        request = _mock_request()
+        body = ColdStorageRequest(amount_sats=200_000, destination_address=_CS_ADDR, max_total_fee_sats=1_400)
+        swap = _mock_swap()
+        with (
+            patch("app.dashboard.api.settings") as mock_settings,
+            patch(
+                "app.dashboard.api.lnd_service.get_channel_balance",
+                new_callable=AsyncMock,
+                return_value=({"local_balance_sat": 900_000}, None),
+            ),
+            patch(
+                "app.dashboard.api.boltz_service.create_reverse_swap",
+                new_callable=AsyncMock,
+                return_value=(swap, None),
+            ) as mock_create,
+            patch("app.tasks.boltz_tasks.process_boltz_swap"),
+        ):
+            mock_settings.dashboard_max_payment_sats = -1
+            await cold_storage_initiate(request, body, db_session)
+        assert mock_create.await_args.kwargs["max_total_fee_sats"] == 1_400
+        with pytest.raises(ValueError):
+            ColdStorageRequest(amount_sats=200_000, destination_address=_CS_ADDR, max_total_fee_sats=-1)
 
     @pytest.mark.asyncio
     async def test_pinned_amount_exceeding_channel_spendable_rejected(self, db_session):

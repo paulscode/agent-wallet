@@ -197,8 +197,14 @@ class Settings(BaseSettings):
     boltz_fallback_clearnet: bool = False
     # Fee ceiling for new swaps, in percent of the amount. A provider whose
     # live percentage fee is above it is never used for a new swap (it is
-    # not shown either).
-    swap_max_fee_percent: float = 1.5
+    # not shown either). Finite, above 0 and at most 10.
+    swap_max_fee_percent: float = Field(default=1.5, gt=0, le=10, allow_inf_nan=False)
+    # Miner fee ceiling for new swaps, in sats. A provider whose declared
+    # miner fees (lockup + claim) are above it is never used, and a swap's
+    # total fee (percentage plus miner fees, and the invoice less the
+    # on-chain amount of the created swap) must stay within
+    # SWAP_MAX_FEE_PERCENT of the amount plus this. 0 to 200,000.
+    swap_max_miner_fee_sats: int = Field(default=25_000, ge=0, le=200_000)
     # Max MPP parts for the Boltz swap LN payment. >1 lets LND split the
     # invoice across several channels (multi-path payment), so a node
     # whose total outbound spans multiple small channels can still pay a

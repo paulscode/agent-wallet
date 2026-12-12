@@ -404,7 +404,15 @@ async def test_wallet_fee_rate_is_clamped_and_optional():
 @pytest.mark.real_chain_lookups
 @pytest.mark.parametrize(
     ("info", "err", "expected"),
-    [({"min": 1}, None, True), ({"min": 1, "stale": True}, None, False), (None, "down", False)],
+    [
+        ({"min": 1, "max": 9, "fees_percentage": 0.5, "fees_miner_lockup": 1, "fees_miner_claim": 1}, None, True),
+        (
+            {"min": 1, "max": 9, "fees_percentage": 0.5, "fees_miner_lockup": 1, "fees_miner_claim": 1, "stale": True},
+            None,
+            False,
+        ),
+        (None, "down", False),
+    ],
 )
 async def test_boltz_available_means_answering_now(info, err, expected):
     from app.api import channel_mix

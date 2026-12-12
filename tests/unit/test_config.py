@@ -4,6 +4,8 @@
 import warnings
 from unittest.mock import patch
 
+import pytest
+
 from app.core.config import _parse_str_list
 
 
@@ -280,3 +282,52 @@ class TestTorSocksPortsRemovedListener:
 
     def test_old_listener_dropped_from_json(self):
         assert self._ports('{"boltz_reverse": 9051, "liquid": 9052}') == {"boltz_reverse": 9051}
+
+
+class TestSwapFeeCeilings:
+    """F1: SWAP_MAX_FEE_PERCENT finite and in (0, 10];
+    SWAP_MAX_MINER_FEE_SATS in [0, 200000]."""
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        return {
+            "SECRET_KEY": "a" * 64,
+            "DATABASE_URL": "postgresql+asyncpg://u:p@localhost/db",
+            "BITCOIN_NETWORK": "regtest",
+            **extra,
+        }
+
+    def test_defaults(self):
+        from app.core.config import Settings
+
+        with patch.dict("os.environ", self._env(), clear=True):
+            s = Settings(_env_file=None)
+        assert s.swap_max_fee_percent == 1.5
+        assert s.swap_max_miner_fee_sats == 25_000
+
+    @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "0", "-1", "10.01", "abc"])
+    def test_bad_fee_percent_refused(self, value):
+        from pydantic import ValidationError
+
+        from app.core.config import Settings
+
+        with patch.dict("os.environ", self._env(SWAP_MAX_FEE_PERCENT=value), clear=True):
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None)
+
+    @pytest.mark.parametrize("value", ["-1", "200001", "1e9", "nan"])
+    def test_bad_miner_fee_refused(self, value):
+        from pydantic import ValidationError
+
+        from app.core.config import Settings
+
+        with patch.dict("os.environ", self._env(SWAP_MAX_MINER_FEE_SATS=value), clear=True):
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None)
+
+    @pytest.mark.parametrize(("pct", "miner"), [("10", "0"), ("0.01", "200000")])
+    def test_edges_accepted(self, pct, miner):
+        from app.core.config import Settings
+
+        with patch.dict("os.environ", self._env(SWAP_MAX_FEE_PERCENT=pct, SWAP_MAX_MINER_FEE_SATS=miner), clear=True):
+            s = Settings(_env_file=None)
+        assert s.swap_max_fee_percent == float(pct) and s.swap_max_miner_fee_sats == int(miner)
