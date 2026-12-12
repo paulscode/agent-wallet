@@ -71,6 +71,16 @@ class InitiateSwapRequest(BaseModel):
             "created swap costing more is refused before it is paid."
         ),
     )
+    claim_fee_estimate_sats: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "The ``claim_fee_estimate_sats`` of the same quote: our own claim "
+            "transaction, part of ``total_fee_sats``. The swap service may keep at "
+            "most ``max_total_fee_sats`` less this (the claim is paid from the "
+            "lockup). Without it, the current claim estimate is taken off."
+        ),
+    )
 
     @field_validator("destination_address")
     @classmethod
@@ -199,9 +209,12 @@ async def get_swap_fees(
     With ``amount_sats``: the quote for that amount, from the swap service
     that would take it (the first enabled one whose live limits fit the
     amount and whose fees pass the ceilings): its name, fees and
-    ``total_fee_sats``. Pass ``total_fee_sats`` back as
-    ``max_total_fee_sats`` on ``POST /initiate`` so the swap never costs
-    more than quoted."""
+    ``total_fee_sats``: the service's own fee (``provider_fee_sats``:
+    percentage plus its lockup miner fee) and our own claim transaction
+    (``claim_fee_estimate_sats``, an estimate we pay from the lockup). Pass
+    ``total_fee_sats`` back as ``max_total_fee_sats`` and
+    ``claim_fee_estimate_sats`` as is on ``POST /initiate`` so the swap
+    never costs more than quoted."""
     if amount_sats is not None:
         quote_info, qerr = await boltz_service.quote_reverse_swap(amount_sats)
         if qerr:
@@ -212,6 +225,9 @@ async def get_swap_fees(
         return _fees_body(quote_info) | {
             "amount_sats": quote_info["amount_sats"],
             "percentage_fee_sats": quote_info["percentage_fee_sats"],
+            "miner_fee_sats": quote_info["miner_fee_sats"],
+            "provider_fee_sats": quote_info["provider_fee_sats"],
+            "claim_fee_estimate_sats": quote_info["claim_fee_estimate_sats"],
             "total_fee_sats": quote_info["total_fee_sats"],
         }
     pair_info, error = await boltz_service.get_reverse_pair_info()
@@ -350,6 +366,7 @@ async def _initiate_swap_inner(
         invoice_amount_sats=req.amount_sats,
         destination_address=req.destination_address,
         max_total_fee_sats=req.max_total_fee_sats,
+        claim_fee_estimate_sats=req.claim_fee_estimate_sats,
     )
     if error:
         await rollback_payment_limits(reservation)

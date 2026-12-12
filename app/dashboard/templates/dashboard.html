@@ -6167,8 +6167,12 @@
                                     <span class="font-mono text-gray-300"><span x-text="formatSats(inboundBoltzPercentageFeeSats)"></span> sats</span>
                                 </div>
                                 <div class="flex items-center justify-between text-[11px]">
-                                    <span class="text-gray-500">Bitcoin network fees</span>
+                                    <span class="text-gray-500">Service's lockup transaction fee</span>
                                     <span class="font-mono text-gray-300"><span x-text="formatSats(inboundBoltzMinerFeeSats)"></span> sats</span>
+                                </div>
+                                <div class="flex items-center justify-between text-[11px]">
+                                    <span class="text-gray-500">Your claim transaction (estimate)</span>
+                                    <span class="font-mono text-gray-300"><span x-text="formatSats(inboundClaimFeeSats)"></span> sats</span>
                                 </div>
                             </div>
                         </div>
@@ -6560,8 +6564,12 @@
                                         <span class="font-mono text-gray-300"><span x-text="formatSats(ciBoltzPercentageFeeSats)"></span> sats</span>
                                     </div>
                                     <div class="flex items-center justify-between text-[11px]">
-                                        <span class="text-gray-500">Bitcoin network fees</span>
+                                        <span class="text-gray-500">Service's lockup transaction fee</span>
                                         <span class="font-mono text-gray-300"><span x-text="formatSats(ciBoltzMinerFeeSats)"></span> sats</span>
+                                    </div>
+                                    <div class="flex items-center justify-between text-[11px]">
+                                        <span class="text-gray-500">Your claim transaction (estimate)</span>
+                                        <span class="font-mono text-gray-300"><span x-text="formatSats(ciClaimFeeSats)"></span> sats</span>
                                     </div>
                                 </div>
                             </div>
@@ -7471,8 +7479,12 @@
                                 <span class="text-gray-300 font-mono" x-text="'-' + formatSats(boltzFeeAmount()) + ' sats'"></span>
                             </div>
                             <div class="flex justify-between text-xs">
-                                <span class="text-gray-500">Miner fees (lockup + claim)</span>
+                                <span class="text-gray-500">Swap service miner fee (lockup)</span>
                                 <span class="text-gray-300 font-mono" x-text="'-' + formatSats(boltzMinerTotal()) + ' sats'"></span>
+                            </div>
+                            <div class="flex justify-between text-xs">
+                                <span class="text-gray-500">Your claim transaction (estimate)</span>
+                                <span class="text-gray-300 font-mono" x-text="'-' + formatSats(boltzClaimFeeEstimate()) + ' sats'"></span>
                             </div>
                             <div class="border-t border-navy-600 pt-1.5 flex justify-between text-xs">
                                 <span class="text-gray-400 font-medium">You receive on-chain</span>
@@ -7534,8 +7546,12 @@
                                         <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzFeeAmount())"></span>
                                     </div>
                                     <div class="flex justify-between">
-                                        <span class="text-gray-500">Miner fees</span>
+                                        <span class="text-gray-500">Swap service miner fee (lockup)</span>
                                         <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzMinerTotal())"></span>
+                                    </div>
+                                    <div class="flex justify-between">
+                                        <span class="text-gray-500">Your claim transaction (estimate)</span>
+                                        <span class="text-gray-400 font-mono" x-text="'-' + formatSats(boltzClaimFeeEstimate())"></span>
                                     </div>
                                     <div class="border-t border-navy-600 pt-2 flex justify-between">
                                         <span class="text-gray-300 font-medium">Receive on-chain</span>

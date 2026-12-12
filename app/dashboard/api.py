@@ -438,6 +438,10 @@ class ColdStorageRequest(BaseModel):
     # created swap costing more is refused before it is paid. Optional so an
     # older page still works (the fee ceilings then still apply).
     max_total_fee_sats: Optional[int] = Field(default=None, ge=0)
+    # The part of that total that is our own claim transaction (the
+    # quote's ``claim_fee_estimate_sats``): the service may keep at most
+    # the total less this, since we pay the claim from the lockup.
+    claim_fee_estimate_sats: Optional[int] = Field(default=None, ge=0)
 
     @field_validator("destination_address")
     @classmethod
@@ -2250,8 +2254,10 @@ async def cold_storage_fees(amount_sats: Optional[int] = Query(default=None, gt=
     answering within the fee ceilings, and the first one's fees (a
     preview). With it: the quote for that amount, from the service that
     would take it (``provider_name``, its fees and ``total_fee_sats``).
-    The dashboard shows that total and sends it back as
-    ``max_total_fee_sats`` when it starts the swap."""
+    The total is the service's own fee plus our own claim transaction
+    (``claim_fee_estimate_sats``). The dashboard shows both and sends them
+    back as ``max_total_fee_sats`` and ``claim_fee_estimate_sats`` when it
+    starts the swap."""
     if amount_sats is not None:
         quote, qerr = await boltz_service.quote_reverse_swap(amount_sats)
         if qerr:
@@ -2955,6 +2961,7 @@ async def cold_storage_initiate(
         destination_address=body.destination_address,
         outgoing_chan_id=body.outgoing_chan_id,
         max_total_fee_sats=body.max_total_fee_sats,
+        claim_fee_estimate_sats=body.claim_fee_estimate_sats,
     )
     if error:
         # No swap service took the swap (amount out of range, none

@@ -109,9 +109,14 @@ class _Router:
         return [h for h, _m, _p in self.calls]
 
 
+# Our own claim fee shown with a quote: 111 vB at this rate (2 sat/vB).
+_CLAIM_FEE = 222
+
+
 def _service(router: _Router) -> BoltzSwapService:
     svc = BoltzSwapService()
     svc._client = httpx.AsyncClient(transport=httpx.MockTransport(router.handler))
+    svc._wallet_fee_rate = AsyncMock(return_value=2.0)  # type: ignore[method-assign]
     return svc
 
 
@@ -730,7 +735,8 @@ async def test_signed_registry_offers_nothing_off_mainnet(monkeypatch, tmp_path,
 async def test_provider_for_amount_is_first_fitting_one(monkeypatch, two_providers) -> None:
     """F2: the provider for an amount is the first enabled one whose live
     limits fit it and whose fees pass the ceilings; the quote gives its
-    name and total fee."""
+    name and total fee: its own fee (percentage and lockup miner fee) plus
+    our claim, not its declared claim fee (H6)."""
     router = _Router()
     router.limits["a.test"] = (2_000, 1_000_000)
     router.limits["b.test"] = (100_000, 10_000_000)
@@ -740,11 +746,12 @@ async def test_provider_for_amount_is_first_fitting_one(monkeypatch, two_provide
     q, err = await svc.quote_reverse_swap(500_000)
     assert err is None
     assert q["provider_id"] == "a" and q["provider_name"] == "A"
-    assert q["total_fee_sats"] == 2_500 + 500 and q["percentage_fee_sats"] == 2_500
-    assert q["miner_fee_sats"] == 500 and q["amount_sats"] == 500_000
+    assert q["total_fee_sats"] == 2_500 + 200 + _CLAIM_FEE and q["percentage_fee_sats"] == 2_500
+    assert q["miner_fee_sats"] == 200 and q["amount_sats"] == 500_000
+    assert q["provider_fee_sats"] == 2_700 and q["claim_fee_estimate_sats"] == _CLAIM_FEE
     q, err = await svc.quote_reverse_swap(5_000_000)
     assert err is None and q["provider_id"] == "b"
-    assert q["total_fee_sats"] == 45_000 + 1_000
+    assert q["total_fee_sats"] == 45_000 + 400 + _CLAIM_FEE
     # No provider fits: the error names the limits.
     q, err = await svc.quote_reverse_swap(20_000_000)
     assert q is None and "10,000,000 sats" in err
@@ -763,7 +770,7 @@ async def test_failover_only_within_the_fee_shown(monkeypatch, two_providers, db
     q, _ = await svc.quote_reverse_swap(100_000)
     assert q["provider_id"] == "a"
     shown = q["total_fee_sats"]
-    assert shown == 500 + 400
+    assert shown == 500 + 200 + _CLAIM_FEE
 
     async def _fail_a(db, endpoint, pair_info, **kw):
         assert kw["max_total_fee_sats"] == shown
@@ -785,7 +792,7 @@ async def test_failover_only_within_the_fee_shown(monkeypatch, two_providers, db
         swap, err = await svc2.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest", max_total_fee_sats=shown)
     assert swap is None and at2.call_count == 0
     assert public_swap_error(err) == (
-        "No swap service can take this swap within the fee shown of 900 sats right now; check the fee again."
+        "No swap service can take this swap within the fee shown of 922 sats right now; check the fee again."
     )
 
     # Same total or lower: the fallback is used.
@@ -904,7 +911,8 @@ async def test_dashboard_fees_endpoint_quotes_the_amount(monkeypatch, two_provid
     svc = _service(router)
     monkeypatch.setattr(dash_api, "boltz_service", svc)
     body = await dash_api.cold_storage_fees(amount_sats=2_000_000)
-    assert body["provider_name"] == "B" and body["total_fee_sats"] == 10_000 + 400
+    assert body["provider_name"] == "B" and body["total_fee_sats"] == 10_000 + 200 + _CLAIM_FEE
+    assert body["claim_fee_estimate_sats"] == _CLAIM_FEE
     resp = await dash_api.cold_storage_fees(amount_sats=20_000_000)
     assert resp.status_code == 400
     assert b"10,000,000 sats" in resp.body
@@ -923,7 +931,8 @@ async def test_v1_fees_endpoint_quotes_the_amount(monkeypatch, two_providers) ->
     svc = _service(router)
     monkeypatch.setattr(cs_api, "boltz_service", svc)
     body = await cs_api.get_swap_fees(amount_sats=500_000, api_key=MagicMock())
-    assert body["provider_id"] == "a" and body["total_fee_sats"] == 2_500 + 400
+    assert body["provider_id"] == "a" and body["total_fee_sats"] == 2_500 + 200 + _CLAIM_FEE
+    assert body["claim_fee_estimate_sats"] == _CLAIM_FEE and body["provider_fee_sats"] == 2_700
     with pytest.raises(HTTPException) as exc:
         await cs_api.get_swap_fees(amount_sats=30_000_000, api_key=MagicMock())
     assert exc.value.status_code == 400
@@ -1048,3 +1057,61 @@ def test_override_needs_full_urls(field):
         _parse_registry_entry(entry, require_onion=False)
     entry[field] = ("http://" + "a" * 56 + ".onion/v2") if field == "onion" else "https://boltz.local/v2"
     assert _parse_registry_entry(entry, require_onion=False).operator_id == "local"
+
+
+# ── automated swaps (channel mix): fee bound from the real quote ─────
+
+
+@pytest.mark.asyncio
+async def test_automated_swap_fee_bound_uses_the_quoted_provider(monkeypatch, two_providers) -> None:
+    """H2: the percentage part of an automated swap's fee bound is the
+    percentage of the provider the quote picks for the amount, not the
+    highest any provider declares."""
+    from app.tasks import channel_mix_tasks as cmix
+
+    router = _Router()
+    router.fees["a.test"] = (0.1, 200, 200)
+    router.fees["b.test"] = (1.4, 200, 200)
+    svc = _service(router)
+    fees = MagicMock()
+    fees.get_recommended_fees = AsyncMock(return_value=({"fastestFee": 1}, None))
+    monkeypatch.setattr("app.services.boltz_service.boltz_service", svc)
+    monkeypatch.setattr("app.services.mempool_fee_service.mempool_fee_service", fees)
+    # a is quoted: 0.1% of 200,000 = 200 x 1.5 = 300; miner floor 1,500 x 1.5.
+    # (The dearest declared, 1.4%, would give 4,200 + 2,250.)
+    assert await cmix._automated_swap_fee_bound(200_000) == 300 + 2_250
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fastest", [10_000_000, 1e12, float("inf")])
+async def test_automated_swap_fee_bound_clamps_the_feerate(monkeypatch, two_providers, fastest) -> None:
+    """H2: a chain backend's huge (or non-finite) fastestFee is clamped,
+    and the miner part is bounded on its own by SWAP_MAX_MINER_FEE_SATS: the
+    bound is not simply the whole global fee cap."""
+    from app.services.boltz_service import fee_cap_sats
+    from app.services.chain.backend import MAX_SANE_FEERATE_SAT_PER_VB
+    from app.services.channel_mix_planner import bootstrap_swap_miner_fee_sats
+    from app.tasks import channel_mix_tasks as cmix
+
+    router = _Router()
+    router.fees["a.test"] = (0.5, 200, 200)
+    svc = _service(router)
+    fees = MagicMock()
+    fees.get_recommended_fees = AsyncMock(return_value=({"fastestFee": fastest}, None))
+    monkeypatch.setattr("app.services.boltz_service.boltz_service", svc)
+    monkeypatch.setattr("app.services.mempool_fee_service.mempool_fee_service", fees)
+    amount = 2_000_000
+    pct_part = 15_000  # 0.5% = 10,000 x 1.5
+    clamped_miner = min(
+        int(bootstrap_swap_miner_fee_sats(MAX_SANE_FEERATE_SAT_PER_VB) * 1.5), settings.swap_max_miner_fee_sats
+    )
+    bound = await cmix._automated_swap_fee_bound(amount)
+    if fastest == float("inf"):
+        # Not a feerate at all: the planner's fallback rate is used.
+        from app.services.channel_mix_planner import FALLBACK_SAT_PER_VB
+
+        assert bound == pct_part + int(bootstrap_swap_miner_fee_sats(FALLBACK_SAT_PER_VB) * 1.5)
+    else:
+        assert bound == pct_part + clamped_miner
+    assert bound - pct_part <= settings.swap_max_miner_fee_sats
+    assert bound < fee_cap_sats(amount)

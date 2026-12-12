@@ -175,6 +175,28 @@ def total_fee_sats(pair_info: dict, amount_sats: int) -> int:
     return percentage_fee_sats(pair_info, amount_sats) + _miner_fees(pair_info)
 
 
+def provider_fee_sats(pair_info: dict, amount_sats: int) -> int:
+    """What the provider itself keeps from a reverse swap of
+    ``amount_sats``: its percentage fee plus its lockup miner fee. An honest
+    swap's invoice less its ``onchainAmount`` is this. The declared
+    ``fees_miner_claim`` is not part of it: the claim is our transaction,
+    paid by us from the lockup (see :func:`claim_fee_estimate_sats`)."""
+    return percentage_fee_sats(pair_info, amount_sats) + int(pair_info["fees_miner_lockup"])
+
+
+# Size of our claim of a reverse swap lockup (one Taproot key-path input,
+# one output), for the claim fee shown with a quote. The rate is the one the
+# claim script is given (``_wallet_fee_rate``), else the script's 2 sat/vB.
+CLAIM_TX_VBYTES_ESTIMATE = 111
+_CLAIM_FALLBACK_SAT_PER_VB = 2.0
+
+
+def claim_fee_estimate_sats(fee_rate_sat_vb: Optional[float]) -> int:
+    """Our own claim transaction's miner fee at ``fee_rate_sat_vb``."""
+    rate = float(fee_rate_sat_vb) if fee_rate_sat_vb and fee_rate_sat_vb > 0 else _CLAIM_FALLBACK_SAT_PER_VB
+    return math.ceil(CLAIM_TX_VBYTES_ESTIMATE * rate)
+
+
 def fee_cap_sats(amount_sats: int) -> int:
     """The most any new swap of ``amount_sats`` may cost:
     ``SWAP_MAX_FEE_PERCENT`` of the amount plus ``SWAP_MAX_MINER_FEE_SATS``."""
@@ -902,12 +924,15 @@ class BoltzSwapService:
         self,
         amount_sats: int,
         max_total_fee_sats: Optional[int] = None,
+        max_provider_fee_sats: Optional[int] = None,
     ) -> tuple[list[tuple[ProviderEndpoint, dict]], Optional[str]]:
         """The providers that may take a reverse swap of ``amount_sats``,
         in registry order: enabled, answering now, live limits fitting the
         amount, fees within the ceilings (:func:`_fee_problem_for_amount`)
-        and, when ``max_total_fee_sats`` is given, a total fee for the
-        amount no higher than it. The first one is *the* provider for the
+        and, when ``max_provider_fee_sats`` is given (the fee shown,
+        ``max_total_fee_sats``, less our own claim fee shown with it), a
+        provider fee (:func:`provider_fee_sats`) for the amount no higher
+        than it. The first one is *the* provider for the
         amount (the quote); the rest are the failover. Empty with a
         user-facing reason (the limits, the fee shown, the ceilings) when
         none qualifies."""
@@ -935,10 +960,11 @@ class BoltzSwapService:
                 reasons.append(f"{ep.display_name}: {problem}")
                 fee_refusals += 1
                 continue
-            total = total_fee_sats(info, amount_sats)
-            if max_total_fee_sats is not None and total > int(max_total_fee_sats):
+            charge = provider_fee_sats(info, amount_sats)
+            if max_provider_fee_sats is not None and charge > int(max_provider_fee_sats):
                 reasons.append(
-                    f"{ep.display_name}: total fee {total:,} sats is above the {int(max_total_fee_sats):,} shown"
+                    f"{ep.display_name}: swap service fee {charge:,} sats is above the "
+                    f"{int(max_provider_fee_sats):,} shown"
                 )
                 above_shown += 1
                 continue
@@ -981,22 +1007,51 @@ class BoltzSwapService:
     async def quote_reverse_swap(self, amount_sats: int) -> tuple[Optional[dict], Optional[str]]:
         """The provider that would take a reverse swap of ``amount_sats``
         now and its fees: its pair info plus ``amount_sats``,
-        ``percentage_fee_sats``, ``miner_fee_sats`` and ``total_fee_sats``
-        (the number a client shows and sends back as
-        ``max_total_fee_sats``). ``(None, reason)`` when none qualifies."""
+        ``percentage_fee_sats``, ``miner_fee_sats`` (the provider's lockup
+        miner fee), ``provider_fee_sats`` (the two: what the provider
+        keeps), ``claim_fee_estimate_sats`` (our own claim transaction, at
+        the rate the claim will use; not the provider's declared claim fee)
+        and ``total_fee_sats`` (provider fee plus our claim: the number a
+        client shows and sends back as ``max_total_fee_sats``, with
+        ``claim_fee_estimate_sats``). ``(None, reason)`` when none
+        qualifies."""
         candidates, err = await self._providers_for_amount(int(amount_sats))
         if not candidates:
             return None, err
         ep, info = candidates[0]
+        provider_fee = provider_fee_sats(info, amount_sats)
+        claim_fee = await self._claim_fee_estimate()
         return {
             **info,
             "provider_id": ep.provider_id,
             "provider_name": ep.display_name,
             "amount_sats": int(amount_sats),
             "percentage_fee_sats": percentage_fee_sats(info, amount_sats),
-            "miner_fee_sats": _miner_fees(info),
-            "total_fee_sats": total_fee_sats(info, amount_sats),
+            "miner_fee_sats": int(info["fees_miner_lockup"]),
+            "provider_fee_sats": provider_fee,
+            "claim_fee_estimate_sats": claim_fee,
+            "total_fee_sats": provider_fee + claim_fee,
         }, None
+
+    async def _claim_fee_estimate(self) -> int:
+        """Our claim transaction's fee now (:func:`claim_fee_estimate_sats`
+        at the rate a claim would be given)."""
+        return claim_fee_estimate_sats(await self._wallet_fee_rate())
+
+    async def _max_provider_fee(
+        self, max_total_fee_sats: Optional[int], claim_fee_estimate_sats: Optional[int]
+    ) -> Optional[int]:
+        """The most the provider may keep (invoice less on-chain amount)
+        when the fee shown was ``max_total_fee_sats``: that total less the
+        claim fee shown with it, which is ours to pay from the lockup, not
+        the provider's to deduct. A caller that did not send the claim fee
+        shown (an API client, an automated bound) gets our current
+        estimate taken off. ``None`` without a fee shown."""
+        if max_total_fee_sats is None:
+            return None
+        if claim_fee_estimate_sats is None:
+            claim_fee_estimate_sats = await self._claim_fee_estimate()
+        return max(0, int(max_total_fee_sats) - max(0, int(claim_fee_estimate_sats)))
 
     async def create_reverse_swap(
         self,
@@ -1007,6 +1062,7 @@ class BoltzSwapService:
         outgoing_chan_id: Optional[str] = None,
         managed_by: Optional[str] = None,
         max_total_fee_sats: Optional[int] = None,
+        claim_fee_estimate_sats: Optional[int] = None,
     ) -> tuple[Optional[BoltzSwap], Optional[str]]:
         """Create a reverse swap at the provider for the amount, failing
         over to the next qualifying one.
@@ -1018,16 +1074,21 @@ class BoltzSwapService:
         checks) is skipped for the next. The row records the provider used.
 
         ``max_total_fee_sats`` is the total fee the user was shown (the
-        dashboard sends it): a provider whose total fee for the amount is
-        above it is skipped, and a created swap whose invoice less on-chain
-        amount is above it is refused before paying. Automated callers pass
+        dashboard sends it) and ``claim_fee_estimate_sats`` the part of it
+        that is our own claim transaction (when not sent, our current
+        estimate): a provider whose own fee for the amount is above the
+        total less the claim fee is skipped, and a created swap whose
+        invoice less on-chain amount is above it is refused before paying. Automated callers pass
         none and rely on the fee ceilings, which every created swap must
         also meet.
 
         ``managed_by=MANAGED_BY_EXTERNAL_PAYER`` when someone other than our
         LND pays the invoice, so the processor never pays it.
         """
-        candidates, err = await self._providers_for_amount(int(invoice_amount_sats), max_total_fee_sats)
+        max_provider_fee = await self._max_provider_fee(max_total_fee_sats, claim_fee_estimate_sats)
+        candidates, err = await self._providers_for_amount(
+            int(invoice_amount_sats), max_total_fee_sats, max_provider_fee
+        )
         if not candidates:
             return None, err
 
@@ -1043,6 +1104,7 @@ class BoltzSwapService:
                 outgoing_chan_id=outgoing_chan_id,
                 managed_by=managed_by,
                 max_total_fee_sats=max_total_fee_sats,
+                max_provider_fee_sats=max_provider_fee,
             )
             if swap is not None:
                 return swap, None
@@ -1062,6 +1124,7 @@ class BoltzSwapService:
         outgoing_chan_id: Optional[str],
         managed_by: Optional[str],
         max_total_fee_sats: Optional[int] = None,
+        max_provider_fee_sats: Optional[int] = None,
     ) -> tuple[Optional[BoltzSwap], Optional[str]]:
         """Create the swap at one provider.
 
@@ -1156,18 +1219,24 @@ class BoltzSwapService:
                 f"{name} reverse swap would cost {charged:,} sats (invoice {invoice_amount_sats:,} less "
                 f"on-chain {onchain_amount:,}), above the {cap:,}-sat fee ceiling; refusing"
             )
-        if max_total_fee_sats is not None and charged > int(max_total_fee_sats):
+        # The fee shown includes our own claim transaction, which we pay
+        # from the lockup on top of what the provider keeps: the provider's
+        # part is bounded by the total less that claim fee
+        # (``max_provider_fee_sats``), so it cannot deduct the claim too.
+        if max_total_fee_sats is not None and max_provider_fee_sats is None:
+            max_provider_fee_sats = await self._max_provider_fee(max_total_fee_sats, None)
+        if max_provider_fee_sats is not None and charged > int(max_provider_fee_sats):
             return None, (
-                f"{name} reverse swap would cost {charged:,} sats, above the {int(max_total_fee_sats):,} "
-                + _FEE_ABOVE_SHOWN_MARK
+                f"{name} reverse swap would keep {charged:,} sats (our claim fee not included), above the "
+                f"{int(max_provider_fee_sats):,} " + _FEE_ABOVE_SHOWN_MARK
             )
 
         # Fairness band: the on-chain amount the provider will lock up must
-        # be at least (invoice minus declared fees), or a malicious operator
-        # could quote a fair LN invoice but deliver far less on-chain.
-        pct_fee = percentage_fee_sats(pair_info, invoice_amount_sats)
-        miner_fee = _miner_fees(pair_info)
-        fair_min = invoice_amount_sats - pct_fee - miner_fee
+        # be at least (invoice minus the provider's declared percentage and
+        # lockup fees), or a malicious operator could quote a fair LN invoice
+        # but deliver far less on-chain. Its declared claim fee is not taken
+        # off: our claim pays that from the lockup.
+        fair_min = invoice_amount_sats - provider_fee_sats(pair_info, invoice_amount_sats)
         slack = max(1000, int(invoice_amount_sats * 0.01))  # tolerate fee-estimate drift
         if onchain_amount < fair_min - slack:
             return None, (

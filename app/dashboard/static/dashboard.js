@@ -839,11 +839,14 @@ document.addEventListener('alpine:init', () => {
         boltzFeesError: '',
         // Fee quote for the amount typed in a swap form (``GET
         // /cold-storage/fees?amount_sats=N``): the swap service that would
-        // take that amount and its total fee. The fee lines show it, and a
-        // swap starts with ``max_total_fee_sats`` set to its
-        // ``total_fee_sats``, so the swap can never cost more than shown.
+        // take that amount and its total fee: the service's own fee plus our
+        // own claim transaction (``claim_fee_sats``, an estimate we pay from
+        // the lockup). The fee lines show both, and a swap starts with
+        // ``max_total_fee_sats`` set to its ``total_fee_sats`` and
+        // ``claim_fee_estimate_sats`` to ``claim_fee_sats``, so the service
+        // can never keep more than the total less our claim.
         // ``amount_sats`` 0 means no quote. Flat fields only (CSP build).
-        swapQuote: { amount_sats: 0, total_fee_sats: 0, percentage_fee_sats: 0, miner_fee_sats: 0, fees_percentage: 0, provider_name: '' },
+        swapQuote: { amount_sats: 0, total_fee_sats: 0, percentage_fee_sats: 0, miner_fee_sats: 0, claim_fee_sats: 0, fees_percentage: 0, provider_name: '' },
         swapQuoteError: '',
         swapQuoteErrorAmount: 0,
         swapQuoteLoading: false,
@@ -1395,9 +1398,13 @@ document.addEventListener('alpine:init', () => {
         boltzFeeAmount() {
             return this._swapPctFeeFor(this.coldBoltzAmount);
         },
-        /** Miner fees (lockup + claim) of the service quoted. */
+        /** The quoted service's lockup miner fee. */
         boltzMinerTotal() {
             return this._swapMinerFeeFor(this.coldBoltzAmount);
+        },
+        /** Our own claim transaction's fee (estimate). */
+        boltzClaimFeeEstimate() {
+            return this._swapClaimFeeFor(this.coldBoltzAmount);
         },
         /** Percentage fee rate shown next to the fee line. */
         get coldSwapFeePercent() {
@@ -1415,7 +1422,7 @@ document.addEventListener('alpine:init', () => {
         // ── Fee quote for an amount (shared by the swap forms) ──
 
         _emptySwapQuote() {
-            return { amount_sats: 0, total_fee_sats: 0, percentage_fee_sats: 0, miner_fee_sats: 0, fees_percentage: 0, provider_name: '' };
+            return { amount_sats: 0, total_fee_sats: 0, percentage_fee_sats: 0, miner_fee_sats: 0, claim_fee_sats: 0, fees_percentage: 0, provider_name: '' };
         },
         /** Ask for a quote for ``amount`` after the typing settles. */
         _scheduleSwapQuote(amount) {
@@ -1455,6 +1462,7 @@ document.addEventListener('alpine:init', () => {
                     total_fee_sats: Number(q.total_fee_sats) || 0,
                     percentage_fee_sats: Number(q.percentage_fee_sats) || 0,
                     miner_fee_sats: Number(q.miner_fee_sats) || 0,
+                    claim_fee_sats: Number(q.claim_fee_estimate_sats) || 0,
                     fees_percentage: Number(q.fees_percentage) || 0,
                     provider_name: q.provider_name || '',
                 };
@@ -1537,14 +1545,23 @@ document.addEventListener('alpine:init', () => {
             const fees = this.boltzFees || {};
             return Math.ceil((Number(amount) || 0) * (fees.fees_percentage || 0) / 100);
         },
+        /** The service's lockup miner fee (part of what it keeps). */
         _swapMinerFeeFor(amount) {
             if (this.swapQuoteReady(amount)) return this.swapQuote.miner_fee_sats;
             const fees = this.boltzFees || {};
-            return (fees.fees_miner_lockup || 0) + (fees.fees_miner_claim || 0);
+            return fees.fees_miner_lockup || 0;
+        },
+        /** Our own claim transaction's fee (an estimate; we pay it from
+         *  the lockup). Before the quote arrives, the service's declared
+         *  claim fee stands in for it. */
+        _swapClaimFeeFor(amount) {
+            if (this.swapQuoteReady(amount)) return this.swapQuote.claim_fee_sats;
+            const fees = this.boltzFees || {};
+            return fees.fees_miner_claim || 0;
         },
         _swapTotalFeeFor(amount) {
             if (this.swapQuoteReady(amount)) return this.swapQuote.total_fee_sats;
-            return this._swapPctFeeFor(amount) + this._swapMinerFeeFor(amount);
+            return this._swapPctFeeFor(amount) + this._swapMinerFeeFor(amount) + this._swapClaimFeeFor(amount);
         },
         _swapFeePercentFor(amount) {
             if (this.swapQuoteReady(amount)) return this.swapQuote.fees_percentage;
@@ -1561,7 +1578,7 @@ document.addEventListener('alpine:init', () => {
         },
         /** Estimated sats received on-chain after Boltz fees. */
         boltzReceiveAmount() {
-            return Math.max(0, this.coldBoltzAmount - this.boltzFeeAmount() - this.boltzMinerTotal());
+            return Math.max(0, this.coldBoltzAmount - this._swapTotalFeeFor(this.coldBoltzAmount));
         },
         /** Whether the entered amount is within the live swap limits.
          *  False while the limits are not loaded. */
@@ -6486,6 +6503,7 @@ document.addEventListener('alpine:init', () => {
                     destination_address: this.coldBoltzAddress,
                     purpose: 'cold_storage',
                     max_total_fee_sats: this._swapTotalFeeFor(this.coldBoltzAmount),
+                    claim_fee_estimate_sats: this._swapClaimFeeFor(this.coldBoltzAmount),
                 });
                 this.activeSwapId = data.id;
                 this.activeSwapStatus = data.status;
@@ -8549,9 +8567,14 @@ document.addEventListener('alpine:init', () => {
             return this._swapPctFeeFor(this.inboundAmountSats);
         },
 
-        /** Miner fees the quoted swap service charges (lockup + claim). */
+        /** The quoted swap service's lockup miner fee. */
         get inboundBoltzMinerFeeSats() {
             return this._swapMinerFeeFor(this.inboundAmountSats);
+        },
+
+        /** Our own claim transaction's fee (estimate). */
+        get inboundClaimFeeSats() {
+            return this._swapClaimFeeFor(this.inboundAmountSats);
         },
 
         /** Combined fee the user pays (the quote's total), the headline
@@ -8761,6 +8784,7 @@ document.addEventListener('alpine:init', () => {
                     destination_address: address,
                     purpose: 'inbound_liquidity',
                     max_total_fee_sats: this._swapTotalFeeFor(this.inboundAmountSats),
+                    claim_fee_estimate_sats: this._swapClaimFeeFor(this.inboundAmountSats),
                 });
                 this.inboundActiveSwapId = (data || {}).id || null;
                 this.inboundSwapStatus = (data || {}).status || 'created';
@@ -8972,6 +8996,10 @@ document.addEventListener('alpine:init', () => {
         },
         get ciBoltzMinerFeeSats() {
             return this._swapMinerFeeFor(this.ciAmountSats);
+        },
+        /** Our own claim transaction's fee (estimate). */
+        get ciClaimFeeSats() {
+            return this._swapClaimFeeFor(this.ciAmountSats);
         },
         /** The quote's total: shown, and the most the swap may cost. */
         get ciTotalFeeSats() {
@@ -9242,6 +9270,7 @@ document.addEventListener('alpine:init', () => {
                     purpose: 'inbound_liquidity',
                     outgoing_chan_id: String(this.ciChannel.chan_id),
                     max_total_fee_sats: this._swapTotalFeeFor(this.ciAmountSats),
+                    claim_fee_estimate_sats: this._swapClaimFeeFor(this.ciAmountSats),
                 });
                 this.ciActiveSwapId = (data || {}).id || null;
                 this.ciSwapStatus = (data || {}).status || 'created';

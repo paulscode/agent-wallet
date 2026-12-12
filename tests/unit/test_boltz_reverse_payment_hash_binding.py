@@ -199,6 +199,7 @@ async def test_reverse_swap_bound_to_the_fee_shown(monkeypatch, db_session) -> N
         invoice_amount_sats=101_920,
         destination_address="bc1qdestdestdestdestdestdestdestdestdes",
         max_total_fee_sats=900,
+        claim_fee_estimate_sats=0,
     )
     # The pair info's own total (710) fits 900, so the provider is tried,
     # but the swap it made costs 920.
@@ -211,5 +212,56 @@ async def test_reverse_swap_bound_to_the_fee_shown(monkeypatch, db_session) -> N
         invoice_amount_sats=101_920,
         destination_address="bc1qdestdestdestdestdestdestdestdestdes",
         max_total_fee_sats=920,
+        claim_fee_estimate_sats=0,
+    )
+    assert error is None and swap is not None
+
+
+@pytest.mark.asyncio
+async def test_provider_cannot_deduct_our_claim_fee(monkeypatch, db_session) -> None:
+    """H6: the quote's total is the provider's own fee (percentage plus its
+    lockup miner fee) plus OUR claim transaction, which we pay from the
+    lockup. The provider may keep at most the total less that claim fee, so
+    it cannot also deduct its declared claim fee (we would then pay the
+    claim twice)."""
+    _patch_common(monkeypatch, preimage_hash=_INVOICE_PAYMENT_HASH)
+
+    async def _rate(self, priority="medium"):
+        return 5.0
+
+    monkeypatch.setattr(boltz_module.BoltzSwapService, "_wallet_fee_rate", _rate)
+    quote, err = await boltz_service.quote_reverse_swap(101_920)
+    assert err is None
+    # ceil(101,920 * 0.5%) = 510 + 100 lockup; our claim 111 vB x 5 = 555.
+    assert quote["provider_fee_sats"] == 610
+    assert quote["miner_fee_sats"] == 100
+    assert quote["claim_fee_estimate_sats"] == 555
+    assert quote["total_fee_sats"] == 610 + 555
+
+    # The provider also takes its declared claim fee (100): it keeps 710,
+    # within the 1,165 total but above the 610 that is its own. Refused.
+    _create_with_response(monkeypatch, {**_BOLTZ_RESPONSE, "onchainAmount": 101_920 - 710})
+    for claim in (quote["claim_fee_estimate_sats"], None):  # dashboard, API client
+        swap, error = await boltz_service.create_reverse_swap(
+            db_session,
+            api_key_id=__import__("uuid").uuid4(),
+            invoice_amount_sats=101_920,
+            destination_address="bc1qdestdestdestdestdestdestdestdestdes",
+            max_total_fee_sats=quote["total_fee_sats"],
+            claim_fee_estimate_sats=claim,
+        )
+        assert swap is None
+        assert error is not None and "above the 610 sats shown" in error
+        assert boltz_module.public_swap_error(error) == boltz_module.PUBLIC_FEE_CHANGED
+
+    # An honest swap (invoice less percentage and lockup fee) is made.
+    _create_with_response(monkeypatch, {**_BOLTZ_RESPONSE, "onchainAmount": 101_920 - 610})
+    swap, error = await boltz_service.create_reverse_swap(
+        db_session,
+        api_key_id=__import__("uuid").uuid4(),
+        invoice_amount_sats=101_920,
+        destination_address="bc1qdestdestdestdestdestdestdestdestdes",
+        max_total_fee_sats=quote["total_fee_sats"],
+        claim_fee_estimate_sats=quote["claim_fee_estimate_sats"],
     )
     assert error is None and swap is not None
