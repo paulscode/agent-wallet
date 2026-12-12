@@ -657,10 +657,11 @@ class TestRecoverChannelMixRuns:
 @pytest.mark.asyncio
 @pytest.mark.real_fee_bound
 async def test_automated_swap_fee_bound_follows_the_planner_estimate(monkeypatch) -> None:
-    """The bound is the planner's estimate for the amount (highest live
-    percentage plus both on-chain legs at the high feerate) x 1.5, and never
-    above the global ceilings, so a provider declaring a large miner fee
-    cannot take a big share of a small drain."""
+    """The bound is the planner's estimate for the amount (the quoted
+    provider's percentage plus both on-chain legs at the high feerate) x 1.5,
+    and never above the global ceilings, so a provider declaring a large
+    miner fee cannot take a big share of a small drain. (The real quote and
+    clamp: ``test_swap_providers.test_automated_swap_fee_bound_*``.)"""
     from unittest.mock import AsyncMock, MagicMock
 
     from app.core.config import settings
@@ -668,12 +669,7 @@ async def test_automated_swap_fee_bound_follows_the_planner_estimate(monkeypatch
     from app.tasks import channel_mix_tasks as cmix
 
     boltz = MagicMock()
-    boltz.get_reverse_pair_info = AsyncMock(
-        return_value=(
-            {"providers": [{"fees_percentage": 0.1}, {"fees_percentage": 0.5}]},
-            None,
-        )
-    )
+    boltz.quote_reverse_swap = AsyncMock(return_value=({"fees_percentage": 0.5}, None))
     fees = MagicMock()
     fees.get_recommended_fees = AsyncMock(return_value=({"fastestFee": 10}, None))
     monkeypatch.setattr("app.services.boltz_service.boltz_service", boltz)

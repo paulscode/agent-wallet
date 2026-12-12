@@ -281,11 +281,15 @@ async def _open_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: i
 
 
 # Automated swaps (seed, bootstrap drain) have no user who saw a fee, so each
-# passes a bound from the planner's own estimate for the amount: the highest
-# percentage fee among the answering providers plus the two on-chain legs at
-# the high feerate (at least ``_AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS``), times
-# ``_AUTO_SWAP_FEE_BOUND_FACTOR``, never above the global ceilings. A provider
-# declaring a large miner fee then cannot take a big share of a small drain.
+# passes a bound from the planner's own estimate for the amount, in two parts
+# bounded separately: the percentage fee of the provider the swap would go to
+# (its quote for the amount), and the two on-chain legs at the high feerate
+# (clamped, at least ``_AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS``), each times
+# ``_AUTO_SWAP_FEE_BOUND_FACTOR``. The miner part never exceeds
+# ``SWAP_MAX_MINER_FEE_SATS``, the percentage part never exceeds
+# ``SWAP_MAX_FEE_PERCENT`` of the amount, and the sum never exceeds the global
+# cap. A provider declaring a large miner fee, or a chain backend reporting a
+# huge feerate, then cannot take a big share of a small drain.
 _AUTO_SWAP_FEE_BOUND_FACTOR = 1.5
 _AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS = 1_500
 
@@ -295,19 +299,26 @@ async def _automated_swap_fee_bound(amount_sats: int) -> int:
     ``max_total_fee_sats`` it is created with)."""
     import math
 
+    from app.core.config import settings
     from app.services.boltz_service import boltz_service, fee_cap_sats
+    from app.services.chain.backend import clamp_feerate_sat_per_vb
     from app.services.channel_mix_planner import (
         BOOTSTRAP_SWAP_FEE_PCT,
         FALLBACK_SAT_PER_VB,
         bootstrap_swap_miner_fee_sats,
     )
 
+    amount = int(amount_sats)
     pct = BOOTSTRAP_SWAP_FEE_PCT
     try:
-        info, err = await boltz_service.get_reverse_pair_info()
-        if info and not err:
-            providers = info.get("providers") or [info]
-            pct = max(float(p.get("fees_percentage", 0.0)) for p in providers) / 100.0
+        # The provider that would take this amount, not the dearest one any
+        # provider declares: the swap is created with failover only to
+        # providers within the bound.
+        quote, qerr = await boltz_service.quote_reverse_swap(amount)
+        if quote and not qerr:
+            quoted = float(quote["fees_percentage"])
+            if math.isfinite(quoted) and quoted >= 0:
+                pct = quoted / 100.0
     except Exception as exc:  # noqa: BLE001
         logger.info("automated swap fee bound: no live percentage (%s); using the planner default", exc)
     high = float(FALLBACK_SAT_PER_VB)
@@ -315,14 +326,19 @@ async def _automated_swap_fee_bound(amount_sats: int) -> int:
         from app.services.mempool_fee_service import mempool_fee_service
 
         fees, ferr = await mempool_fee_service.get_recommended_fees()
-        v = (fees or {}).get("fastestFee") if not ferr else None
-        if isinstance(v, (int, float)) and v > 0:
-            high = float(v)
+        clamped = clamp_feerate_sat_per_vb((fees or {}).get("fastestFee")) if not ferr else None
+        if clamped is not None:
+            high = float(clamped)
     except Exception:  # noqa: BLE001
         pass
-    miner = max(bootstrap_swap_miner_fee_sats(high), _AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS)
-    estimate = math.ceil(int(amount_sats) * pct) + miner
-    return min(math.ceil(estimate * _AUTO_SWAP_FEE_BOUND_FACTOR), fee_cap_sats(int(amount_sats)))
+    pct_cap = math.ceil(amount * float(settings.swap_max_fee_percent) / 100.0)
+    pct_part = min(math.ceil(math.ceil(amount * pct) * _AUTO_SWAP_FEE_BOUND_FACTOR), pct_cap)
+    miner_estimate = max(bootstrap_swap_miner_fee_sats(high), _AUTO_SWAP_MIN_MINER_ALLOWANCE_SATS)
+    miner_part = min(
+        math.ceil(miner_estimate * _AUTO_SWAP_FEE_BOUND_FACTOR),
+        int(settings.swap_max_miner_fee_sats),
+    )
+    return min(pct_part + miner_part, fee_cap_sats(amount))
 
 
 async def _seed_one_channel(db: AsyncSession, run: ChannelMixRun, channel_idx: int) -> None:
