@@ -103,8 +103,11 @@ _FUNDS_COMMITTED_ERROR_PREFIXES = (
     "feerate_outlier:",
     "submarine_funding_in_doubt",
     "pay_invoice_will_retry",
-    # priv_channel, once the channel is funded: the channel holds the
+    # priv_channel: an open whose failure does not prove that no funding
+    # tx went out (``open_channel_rejected:`` is the proven case and
+    # counts), and once the channel is funded: the channel holds the
     # session's sats until the push and the close go through.
+    "open_channel_failed:",
     "channel_state_query:",
     "push_payment_failed:",
     "close_failed:",

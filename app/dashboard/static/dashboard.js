@@ -2665,7 +2665,14 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
+        // Anonymize's startup checks failed: no new session, no polling of
+        // its endpoints (they answer 503). The banner shows the reason once.
+        get anonymizeNewSessionDisabled() {
+            return !!this.anonymizeUnavailableReason;
+        },
+
         anonymizeWizardOpenAndReset() {
+            if (this.anonymizeUnavailableReason) return;
             this.anonymizeWizardReset();
             this.anonymizeWizardOpen = true;
             // Always refetch on wizard open so the clock-skew status
@@ -2675,6 +2682,7 @@ document.addEventListener('alpine:init', () => {
         },
 
         async anonymizeFetchPolicy() {
+            if (this.anonymizeUnavailableReason) return;
             this.anonymizePolicyLoading = true;
             try {
                 const policy = await this.api(
@@ -3576,6 +3584,9 @@ document.addEventListener('alpine:init', () => {
             // Anonymize off: skip the poll entirely (no endpoint to hit; the tab
             // is hidden too). Avoids the harmless-but-noisy 404 on /sessions.
             if (!this.anonymizeEnabled) return;
+            // Anonymize unavailable: its endpoints answer 503 with the reason
+            // the banner already shows; don't repeat it on every poll.
+            if (this.anonymizeUnavailableReason) return;
             // ``silent`` skips the Loading… indicator + the transient
             // error wipe so background polls don't flash a layout
             // shift every 8s. Foreground fetches (initial load, manual
@@ -3635,6 +3646,10 @@ document.addEventListener('alpine:init', () => {
         },
 
         anonymizeStartSessionsPolling() {
+            if (this.anonymizeUnavailableReason) {
+                this.anonymizeStopSessionsPolling();
+                return;
+            }
             if (!this._isPolling('anonymizeSessions')) {
                 // 8 s cadence — sessions advance over minutes (hops,
                 // confirmations) so sub-10s polling is plenty without

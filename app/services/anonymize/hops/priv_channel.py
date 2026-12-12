@@ -160,6 +160,20 @@ async def execute_priv_channel_hop_step(
     return _NOOP
 
 
+def open_channel_error_proves_nothing_published(err: Any) -> bool:
+    """Whether an ``open_channel`` error shows LND published no funding tx.
+
+    Only two answers prove it: the LND circuit breaker was open (the
+    request was never sent), or LND itself answered with an error (it
+    returns ``OpenChannelSync`` only once the funding tx is out, so an
+    error answer means the open did not get that far). A timeout, a lost
+    connection or any other failure leaves the funding tx possibly
+    published.
+    """
+    text = str(err or "")
+    return text.startswith("LND error (") or "circuit breaker open" in text
+
+
 async def _step_open_channel(
     db: AsyncSession,
     session: AnonymizeSession,
@@ -174,6 +188,22 @@ async def _step_open_channel(
         return PrivChannelHopOutcome(
             kind="noop",
             detail="channel_open_already_completed",
+        )
+
+    # An earlier open failed in a way that does not prove LND published
+    # no funding tx (the answer was lost). Opening again could fund a
+    # second channel; reconciliation checks the wallet first.
+    if (session.pipeline_json or {}).get("priv_channel_open_in_doubt"):
+        from app.services.anonymize.service import get_anonymize_service
+
+        await get_anonymize_service().transition_to_awaiting_reconciliation(
+            db,
+            session,
+            reason="priv_channel_open_in_doubt",
+        )
+        return PrivChannelHopOutcome(
+            kind="error",
+            detail="open_channel_failed:in_doubt",
         )
 
     await record_hop_attempt_started(
@@ -209,6 +239,21 @@ async def _step_open_channel(
         local_funding_amount_sat=bin_amount,
     )
     if err is not None or not channel_point:
+        if open_channel_error_proves_nothing_published(err):
+            return PrivChannelHopOutcome(
+                kind="error",
+                detail=f"open_channel_rejected:{err}",
+            )
+        # The funding tx may be out: keep the session out of the
+        # repeated-error limit (``open_channel_failed:`` is a
+        # funds-committed prefix) and never open a second channel blind.
+        pj = dict(session.pipeline_json or {})
+        pj["priv_channel_open_in_doubt"] = {
+            "peer": str(pubkey),
+            "at": datetime.now(timezone.utc).isoformat(),
+            "error": str(err or "no channel point")[:200],
+        }
+        session.pipeline_json = pj
         return PrivChannelHopOutcome(
             kind="error",
             detail=f"open_channel_failed:{err}",

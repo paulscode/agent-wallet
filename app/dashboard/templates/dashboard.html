@@ -3043,7 +3043,9 @@
                                         <span>Anonymize</span>
                                     </h3>
                                     <button type="button"
-                                            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neon-cyan/15 border border-neon-cyan/30 text-neon-cyan hover:bg-neon-cyan/25 hover:border-neon-cyan/50 transition-all"
+                                            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neon-cyan/15 border border-neon-cyan/30 text-neon-cyan hover:bg-neon-cyan/25 hover:border-neon-cyan/50 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                                            :disabled="anonymizeNewSessionDisabled"
+                                            :title="anonymizeNewSessionDisabled ? 'Anonymize is unavailable' : ''"
                                             x-on:click="anonymizeWizardOpenAndReset()">
                                         <i data-lucide="plus" class="w-3.5 h-3.5"></i>
                                         New session

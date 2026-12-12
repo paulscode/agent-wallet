@@ -298,3 +298,51 @@ async def test_unhandled_status_returns_noop(db_session) -> None:
     deps = _mock_deps()
     out = await execute_priv_channel_hop_step(db_session, sess, deps)
     assert out.kind == "noop"
+
+
+# ── open failures: proven vs. funds possibly committed ──────────────
+
+
+def test_open_channel_failed_is_exempt_from_the_retry_limit() -> None:
+    from app.services.anonymize.per_session_loop import counts_toward_retry_limit
+
+    assert counts_toward_retry_limit("open_channel_failed:ReadTimeout: timed out") is False
+    assert counts_toward_retry_limit("open_channel_rejected:LND error (500): not enough witness outputs") is True
+
+
+@pytest.mark.asyncio
+async def test_lnd_error_answer_is_a_proven_rejection(db_session) -> None:
+    sess = _session(status=AnonymizeStatus.HOPPING.value)
+    db_session.add(sess)
+    await db_session.flush()
+    deps = _mock_deps(open_returns=(None, "LND error (500): peer is not online"))
+    out = await execute_priv_channel_hop_step(db_session, sess, deps)
+    assert out.kind == "error"
+    assert out.detail.startswith("open_channel_rejected:")
+    assert "priv_channel_open_in_doubt" not in (sess.pipeline_json or {})
+
+
+@pytest.mark.asyncio
+async def test_lost_open_answer_never_opens_a_second_channel(db_session, monkeypatch) -> None:
+    """A transport failure leaves the funding tx possibly published: the
+    session is marked in doubt, and the next tick moves it to
+    reconciliation instead of opening another channel."""
+    sess = _session(status=AnonymizeStatus.HOPPING.value)
+    db_session.add(sess)
+    await db_session.flush()
+    deps = _mock_deps(open_returns=(None, "ReadTimeout: timed out"))
+    out = await execute_priv_channel_hop_step(db_session, sess, deps)
+    assert out.detail.startswith("open_channel_failed:")
+    assert sess.pipeline_json["priv_channel_open_in_doubt"]["peer"]
+
+    moved = []
+
+    class _Svc:
+        async def transition_to_awaiting_reconciliation(self, db, session, *, reason):
+            moved.append(reason)
+
+    monkeypatch.setattr("app.services.anonymize.service.get_anonymize_service", lambda: _Svc())
+    out2 = await execute_priv_channel_hop_step(db_session, sess, deps)
+    assert out2.detail == "open_channel_failed:in_doubt"
+    assert moved == ["priv_channel_open_in_doubt"]
+    assert deps.lnd_open_private_channel.await_count == 1
