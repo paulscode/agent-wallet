@@ -17,8 +17,10 @@ before any mixing hop runs.
 The multi-hop pipeline composes from: Lightning self-routing,
 reverse swaps through a swap service, and an optional private-channel ephemeral hop
 (`priv_channel`). Score tiers are `weak` / `moderate` / `strong`.
-Lightning sources can reach `strong`; on-chain sources are capped at
-`moderate` (see [Score tiers](#score-tiers)).
+With the swap providers in the shipped registry, every session is capped
+at `moderate` today, Lightning sources included: neither provider attests
+enough swap volume (see [Score tiers](#score-tiers)). On-chain sources
+are capped at `moderate` in any case.
 
 This guide focuses on **what operators need to do** to deploy and
 run the feature. Per-reason recovery steps for sessions stuck in
@@ -92,12 +94,30 @@ Tor exits in distinct networks (ASNs) +1.
 | Tier | What it takes |
 |---|---|
 | `weak` | Fewer than 3 points, or any `weak` cap: an un-binned amount, a public chain backend, exact audit logs, a plain BOLT 11 external deposit, non-onion endpoints, and similar. |
-| `moderate` | 3 to 5 points, or any `moderate` cap. Every on-chain source is capped here (see below). |
-| `strong` | 6 or more points and no cap. A Lightning source with the default binning, exit delay and cooperative claim reaches it; the `priv_channel` hop adds margin. |
+| `moderate` | 3 to 5 points, or any `moderate` cap. Every on-chain source is capped here (see below). With the shipped registry every Lightning source is too (see [The reverse operator's volume](#the-reverse-operators-volume)). |
+| `strong` | 6 or more points and no cap. A Lightning source with the default binning, exit delay and cooperative claim has the points, but no session reaches `strong` until a reverse operator attests enough volume. |
 
 The quote lists every cap that applied, so the user sees why before
 committing. If the operator registry doesn't have enough diverse
 operators available at quote time, that is one of the caps.
+
+### The reverse operator's volume
+
+The reverse operator is the one that pays your destination, so its
+records hold the destination address. Your session hides among that
+operator's other swaps, so the scorer caps every session at `moderate`
+when the reverse operator's attested 24 hour swap volume
+(`attested_min_24h_volume_satoshis` in the registry) is below 100 times
+the bin (`ANONYMIZE_OPERATOR_MIN_VOLUME_MULTIPLE`). An operator that
+attests no volume counts as zero.
+
+In the shipped registry SATS Routing attests no volume and Middle Way
+attests 2,000,000 sats, while the smallest bin (100,000 sats) needs
+10,000,000. So every session is capped at `moderate` today, whichever
+operator takes the reverse leg and whatever the source; the quote says
+so in its notes. A Lightning source can reach `strong` once a reverse
+operator attests at least 100 times its bin (a registry update, not a
+setting on your side).
 
 ### On-chain sources are capped at `moderate`
 

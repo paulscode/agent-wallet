@@ -62,12 +62,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Honest tier wording for on-chain sources.** The docs said the strongest
-  tier needed the Liquid hop; it never did. Lightning sources reach
-  `strong` without it, and on-chain sources were always capped at
+- **Honest tier wording.** The docs said the strongest tier needed the
+  Liquid hop; it never did, and on-chain sources were always capped at
   `moderate`. That cap now says why: "An on-chain entry and exit are the
   same amount bin within a few days. Anyone who sees both can narrow your
-  session to the other sessions of that size in that window."
+  session to the other sessions of that size in that window." With the
+  shipped providers, Lightning sources are capped at `moderate` too: a
+  session is capped there when the reverse operator's attested 24 hour
+  swap volume is below 100 times the bin, and SATS Routing attests none
+  while Middle Way attests 2,000,000 sats (the smallest bin, 100,000 sats,
+  needs 10,000,000). So no session reaches `strong` today; a Lightning
+  source can once a reverse provider attests enough volume. The quote's
+  notes say so.
 - **New swap providers: SATS Routing and Middle Way.** Boltz stopped
   serving the wallet, so new swaps (withdrawals to cold storage, "Add
   receive capacity", channel bootstrap and Anonymize) now go to SATS
@@ -127,7 +133,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuse to start altogether, taking swap recovery, the swap lockup banner
   and refunds with it. Now Anonymize alone stays off: the log says why at
   critical level, its dashboard endpoints answer 503 with the reason, and
-  the Anonymize tab shows it. Everything else keeps running.
+  the Anonymize tab shows it. Everything else keeps running. This covers
+  any failure while Anonymize starts (a missing quote-token key, the
+  destination-key check, anything in starting its background work), not
+  only the startup checks. While Anonymize is off, sessions already under
+  way still get their money-recovery sweeps (sending a signed claim
+  ourselves, refunding a timed-out swap lockup), and the critical log line
+  and the alert say how many sessions are not finished. New sessions,
+  quotes and hop progress stay off, and the Anonymize tab disables New
+  session and stops polling.
 - **Unpaid old Boltz swaps are cancelled, not paid.** A wallet swap that
   was created but not yet paid at a provider that no longer takes new
   swaps (a Boltz swap left waiting when you update) is marked cancelled
@@ -178,6 +192,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ANONYMIZE_MULTI_OUTPUT_ENABLED` is set, and Anonymize refuses to start
   with it set: nothing pays out the extra outputs yet. The dashboard never
   used these routes.
+
+### Fixed
+
+- **A timed-out Anonymize swap lockup can be refunded.** Since 0.4.20 the
+  wallet recorded only the txid of the on-chain transaction that funds an
+  Anonymize submarine swap, and every refund needs the whole transaction,
+  so a lockup whose swap timed out was never refunded. The wallet now
+  records the transaction when it funds the swap (from LND, or else
+  through Anonymize's own chain client, checked against the txid). Sessions
+  that are already stuck this way are refunded by the next refund sweep
+  after you update: the transaction is looked up by its txid.
+- **Single-provider Anonymize sessions can be created.** When the swap
+  providers for the on-chain leg did not answer and you agreed to use one
+  provider for both legs, creating the session failed with a server error
+  and used up the quote. It now works.
+- **Anonymize pinned providers.** `ANONYMIZE_REVERSE_OPERATOR` and the
+  `ANONYMIZE_SUBMARINE_OPERATOR_*` pins are ignored (with a log line) when
+  the provider does not offer that direction, and the default pick no
+  longer falls back to a reverse provider whose limits do not fit the
+  amount.
+- **A private-channel open that may have gone out is not retried blind.**
+  When opening the private channel of an Anonymize session fails without
+  proof that no funding transaction was sent, the session moves to
+  reconciliation instead of opening a second channel, and that error no
+  longer counts toward the repeated-error limit.
 
 ## [0.4.21] - 2026-12-12
 
