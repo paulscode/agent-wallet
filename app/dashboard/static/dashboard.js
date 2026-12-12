@@ -102,6 +102,9 @@ const CHANNEL_INBOUND_LOCALSTORAGE_KEY = 'chInboundActiveSwap';
 // when LND/Tor is slow. Well above a normal response, below "wedged".
 // Mutations get NO default (see ``_apiSend``). A caller can opt a
 // specific read OUT with ``{ timeoutMs: 0 }``.
+// A failed swap fee quote is fetched again after this long while its
+// dialog is open.
+const SWAP_QUOTE_RETRY_MS = 15000;
 const DEFAULT_READ_TIMEOUT_MS = 15000;
 
 // ``/channels`` is the heaviest dashboard read: over an onion LND it fans
@@ -846,6 +849,7 @@ document.addEventListener('alpine:init', () => {
         swapQuoteLoading: false,
         _swapQuoteAt: 0,
         _swapQuoteTimer: null,
+        _swapQuoteRetryTimer: null,
         _swapQuoteSeq: 0,
         coldLoading: false,
         coldResultData: null,
@@ -1410,6 +1414,7 @@ document.addEventListener('alpine:init', () => {
         _scheduleSwapQuote(amount) {
             if (this._swapQuoteTimer) clearTimeout(this._swapQuoteTimer);
             this._swapQuoteTimer = null;
+            this._cancelSwapQuoteRetry();
             const a = Math.floor(Number(amount) || 0);
             if (!(a > 0)) return;
             if (this.swapQuote.amount_sats === a && Date.now() - this._swapQuoteAt < 60000) return;
@@ -1436,14 +1441,60 @@ document.addEventListener('alpine:init', () => {
                 this._swapQuoteAt = Date.now();
                 this.swapQuoteError = '';
                 this.swapQuoteErrorAmount = 0;
+                this._cancelSwapQuoteRetry();
             } catch (e) {
                 if (seq !== this._swapQuoteSeq) return;
                 this.swapQuote = this._emptySwapQuote();
                 this.swapQuoteError = (e && e.message) || 'Could not get a fee quote for this amount.';
                 this.swapQuoteErrorAmount = a;
+                // Ask again by itself, so the submit button does not stay
+                // disabled until the amount is edited.
+                this._scheduleSwapQuoteRetry(a);
             } finally {
                 if (seq === this._swapQuoteSeq) this.swapQuoteLoading = false;
             }
+        },
+        _cancelSwapQuoteRetry() {
+            if (this._swapQuoteRetryTimer) clearTimeout(this._swapQuoteRetryTimer);
+            this._swapQuoteRetryTimer = null;
+        },
+        /** After a failed quote, fetch it again in ``SWAP_QUOTE_RETRY_MS``. */
+        _scheduleSwapQuoteRetry(amount) {
+            this._cancelSwapQuoteRetry();
+            this._swapQuoteRetryTimer = setTimeout(() => { this._retrySwapQuoteIfOpen(amount); }, SWAP_QUOTE_RETRY_MS);
+        },
+        /** Whether a dialog that shows a swap quote is open. */
+        _swapQuoteDialogOpen() {
+            return Boolean(this.showColdStorage || this.showInboundCapacity || this.showChannelInbound);
+        },
+        /** The timed retry: only while a swap dialog is open and the
+         *  failed quote is still the one for the amount on screen. */
+        _retrySwapQuoteIfOpen(amount) {
+            this._swapQuoteRetryTimer = null;
+            if (!this._swapQuoteDialogOpen()) return;
+            if (this.swapQuoteErrorAmount !== amount) return;
+            this.fetchSwapQuote(amount);
+        },
+        /** The "retry" link next to a quote error. */
+        retrySwapQuote() {
+            const a = this.swapQuoteErrorAmount;
+            if (!(a > 0) || this.swapQuoteLoading) return;
+            this._cancelSwapQuoteRetry();
+            this.fetchSwapQuote(a);
+        },
+        /** Whether the quote error for ``amount`` is on screen (the retry
+         *  link shows with it). */
+        _swapQuoteRetryableFor(amount) {
+            return this._swapQuoteErrorFor(amount) !== '';
+        },
+        get coldSwapQuoteRetryable() {
+            return this._swapQuoteRetryableFor(this.coldBoltzAmount);
+        },
+        get inboundSwapQuoteRetryable() {
+            return this._swapQuoteRetryableFor(this.inboundAmountSats) && this.inboundAmountError === this._swapQuoteErrorFor(this.inboundAmountSats);
+        },
+        get ciSwapQuoteRetryable() {
+            return this._swapQuoteRetryableFor(this.ciAmountSats) && this.ciAmountError === this._swapQuoteErrorFor(this.ciAmountSats);
         },
         /** Whether the quote on screen is for ``amount``. */
         swapQuoteReady(amount) {

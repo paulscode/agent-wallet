@@ -6105,7 +6105,8 @@
                             <span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-500">sats</span>
                         </div>
                         <template x-if="inboundAmountError">
-                            <p class="text-[11px] text-neon-pink mt-1" x-text="inboundAmountError"></p>
+                            <p class="text-[11px] text-neon-pink mt-1"><span x-text="inboundAmountError"></span>
+                                <button type="button" class="underline hover:text-white ml-1" x-show="inboundSwapQuoteRetryable" @click="retrySwapQuote()">retry</button></p>
                         </template>
                         <template x-if="!inboundAmountError && inboundCappedBySeed">
                             <!-: user came from the short-warning
@@ -6513,7 +6514,8 @@
                                 <span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-500">sats</span>
                             </div>
                             <template x-if="ciAmountError">
-                                <p class="text-[11px] text-neon-pink mt-1" x-text="ciAmountError"></p>
+                                <p class="text-[11px] text-neon-pink mt-1"><span x-text="ciAmountError"></span>
+                                    <button type="button" class="underline hover:text-white ml-1" x-show="ciSwapQuoteRetryable" @click="retrySwapQuote()">retry</button></p>
                             </template>
                             <template x-if="!ciAmountError">
                                 <p class="text-[11px] text-gray-500 mt-1">
@@ -7446,7 +7448,8 @@
                     </div>
 
                     <template x-if="coldSwapQuoteError">
-                        <p class="text-[10px] text-neon-pink" x-text="coldSwapQuoteError"></p>
+                        <p class="text-[10px] text-neon-pink"><span x-text="coldSwapQuoteError"></span>
+                            <button type="button" class="underline hover:text-white ml-1" x-show="coldSwapQuoteRetryable" @click="retrySwapQuote()">retry</button></p>
                     </template>
 
                     <!-- Fee preview: the quote for this amount -->
