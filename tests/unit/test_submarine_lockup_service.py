@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.models.boltz_swap import BoltzSwap, SwapStatus
 from app.models.utxo_label import AddressPurpose
 from app.services import submarine_lockup_service as sls
+from tests._bolt11_fixtures import BIND_INVOICE, BIND_PAYMENT_HASH
 from tests.helpers import make_boltz_swap
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -33,6 +34,7 @@ def _submarine(address: str, *, boltz_id: str, timeout: int = 900_000, managed_b
     swap = make_boltz_swap(boltz_swap_id=boltz_id, timeout_block_height=timeout)
     swap.boltz_lockup_address = address
     swap.managed_by = managed_by
+    swap.boltz_invoice = BIND_INVOICE
     return swap
 
 
@@ -43,6 +45,15 @@ class _Chain:
         self.utxos = utxos
         self.asked: list[str] = []
         self.cached_tip_height = tip
+        # txid -> confirmations answer: True (confirmed), False (mempool),
+        # or an error string.
+        self.txs: dict[str, Any] = {}
+
+    async def get_transaction_confirmations(self, txid: str):
+        value = self.txs.get(txid, "not found")
+        if isinstance(value, str):
+            return None, value
+        return {"txid": txid, "confirmed": value, "confirmations": 1 if value else 0}, None
 
     async def get_address_utxos(self, address: str):
         self.asked.append(address)
@@ -116,7 +127,14 @@ async def test_list_serves_the_last_result_until_it_is_old(db_session, chain):
     assert chain.asked == []
 
 
-def _refund_mocks(monkeypatch, *, coop=("ff" * 32, "hex", None), uni=("ee" * 32, "hex", None)):
+def _refund_mocks(
+    monkeypatch,
+    *,
+    coop=("ff" * 32, "hex", None),
+    uni=("ee" * 32, "hex", None),
+    invoice_state: str = "OPEN",
+    invoice_err: str | None = None,
+):
     calls: list[dict[str, Any]] = []
 
     async def _refund(swap, **kwargs):
@@ -125,7 +143,11 @@ def _refund_mocks(monkeypatch, *, coop=("ff" * 32, "hex", None), uni=("ee" * 32,
 
     boltz = SimpleNamespace(refund_submarine_with_hex=_refund, _tip_height_for_check=AsyncMock(return_value=None))
     monkeypatch.setattr("app.services.boltz_service.boltz_service", boltz)
-    lnd = SimpleNamespace(new_address=AsyncMock(return_value=({"address": "bcrt1prefund"}, None)))
+    invoice = None if invoice_err else {"state": invoice_state, "settled": invoice_state == "SETTLED"}
+    lnd = SimpleNamespace(
+        new_address=AsyncMock(return_value=({"address": "bcrt1prefund"}, None)),
+        lookup_invoice=AsyncMock(return_value=(invoice, invoice_err)),
+    )
     monkeypatch.setattr("app.services.lnd_service.lnd_service", lnd)
     return boltz, calls
 
@@ -322,3 +344,69 @@ async def test_script_lists_and_refunds(db_session, chain, monkeypatch, capsys) 
     _refund_mocks(monkeypatch)
     assert await script._refund(swap.id) == 0
     assert "refund_txid=" + "ff" * 32 in capsys.readouterr().out
+
+
+# ── review fixes (0.5.0) ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_refund_not_run_twice_while_the_first_is_known(db_session, chain, monkeypatch):
+    """R1: a recorded refund txid that is waiting or confirmed blocks a
+    second refund; one the chain no longer knows (conflicted) does not."""
+    swap = await _funded_row(db_session, chain)
+    _, calls = _refund_mocks(monkeypatch)
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+    assert err is None
+    # The lockup still shows unspent to a lagging backend; the refund waits.
+    chain.txs[txid] = False
+    again, err = await sls.refund_lockup(db_session, swap.id)
+    assert again is None and "already waiting to confirm" in err
+    chain.txs[txid] = True
+    again, err = await sls.refund_lockup(db_session, swap.id)
+    assert again is None and "already refunded" in err
+    chain.txs[txid] = "timeout"
+    again, err = await sls.refund_lockup(db_session, swap.id)
+    assert again is None and "could not be checked" in err
+    assert len(calls) == 1
+    # Dropped from the chain (conflicted or evicted): a new refund may run.
+    del chain.txs[txid]
+    again, err = await sls.refund_lockup(db_session, swap.id)
+    assert err is None and len(calls) == 2
+
+
+def test_refund_locks_the_row() -> None:
+    """R1: the row is read with SELECT ... FOR UPDATE."""
+    src = (_REPO / "app/services/submarine_lockup_service.py").read_text(encoding="utf-8")
+    body = src[src.index("async def refund_lockup") :]
+    assert ".with_for_update()" in body[: body.index("_earlier_refund_problem")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["SETTLED", "ACCEPTED"])
+async def test_script_path_refused_when_the_provider_paid_us(db_session, chain, monkeypatch, state):
+    """R2: the provider paid our invoice, so the lockup is the provider's:
+    no script-path refund."""
+    swap = await _funded_row(db_session, chain, timeout=850_000)
+    boltz, calls = _refund_mocks(monkeypatch, coop=(None, None, "provider gone"), invoice_state=state)
+    boltz._tip_height_for_check = AsyncMock(return_value=850_001)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert txid is None
+    assert "paid this swap's Lightning invoice" in err
+    assert [c["mode"] for c in calls] == ["cooperative"]
+    from app.services import lnd_service as lnd_mod
+
+    lnd_mod.lnd_service.lookup_invoice.assert_awaited_once_with(BIND_PAYMENT_HASH)
+    await db_session.refresh(swap)
+    assert swap.status != SwapStatus.REFUNDED
+
+
+@pytest.mark.asyncio
+async def test_script_path_refused_when_lnd_cannot_say(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain, timeout=850_000)
+    boltz, calls = _refund_mocks(monkeypatch, coop=(None, None, "provider gone"), invoice_err="lnd down")
+    boltz._tip_height_for_check = AsyncMock(return_value=850_001)
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+    assert txid is None and "LND could not say" in err
+    assert [c["mode"] for c in calls] == ["cooperative"]

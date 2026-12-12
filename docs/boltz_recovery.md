@@ -252,7 +252,14 @@ itself.
   away (the cooperative refund).
 - If it does not, the wallet can refund on its own once the chain reaches
   the block shown on the banner (the script-path refund). Before that
-  block the button tells you which block to wait for.
+  block the button tells you which block to wait for. The script path is
+  refused when LND shows the swap's Lightning invoice paid: the provider
+  paid you, so the lockup is the provider's.
+
+A refund runs once: while an earlier refund of the same swap is waiting
+to confirm (or has confirmed), another is refused. Only if that
+transaction has dropped out of the chain backend's view (replaced or
+evicted) can you refund again.
 
 The refund transaction is sent through the provider and through your LND,
 the swap is marked refunded, and the funds show in your on-chain balance

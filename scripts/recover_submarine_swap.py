@@ -17,7 +17,9 @@ every swap.
 cooperative refund if the swap provider co-signs, otherwise the script-path
 refund once the timeout block is reached. The transaction goes out through
 the provider and through LND. The dashboard's "Funds in a swap lockup"
-banner does the same.
+banner does the same. It refuses while an earlier refund of the same swap
+is waiting or confirmed, and refuses the script path when LND shows the
+swap's invoice paid (the lockup is then the provider's).
 """
 
 from __future__ import annotations

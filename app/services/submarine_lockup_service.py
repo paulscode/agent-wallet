@@ -18,6 +18,13 @@ The refund goes to a fresh wallet address: cooperative if the provider
 answers, by the script path once the swap's timeout block is reached
 otherwise. ``refund_submarine_with_hex`` broadcasts through the provider and
 the wallet's LND.
+
+Two guards: the row is locked (``SELECT ... FOR UPDATE``) for the whole
+refund, and a refund is refused while an earlier refund's txid is recorded
+and that transaction is still known to the chain (confirmed or waiting); only
+one that has dropped out (conflicted or evicted) allows another try. And the
+script path is refused when the swap's Lightning invoice is settled or
+accepted in LND: the provider paid us, so the lockup is the provider's.
 """
 
 from __future__ import annotations
@@ -183,9 +190,18 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
     from app.services.lnd_service import lnd_service
     from app.services.mempool_fee_service import mempool_fee_service
 
-    swap = await db.get(BoltzSwap, swap_id)
+    # Lock the row for the whole refund, so two requests (two tabs, the
+    # dashboard and the script) cannot both refund it.
+    swap = (
+        await db.execute(
+            select(BoltzSwap).where(BoltzSwap.id == swap_id).with_for_update().execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if swap is None or swap.managed_by != MANAGED_BY_SUBMARINE:
         return None, "no submarine swap with this id"
+    pending_problem = await _earlier_refund_problem(swap)
+    if pending_problem is not None:
+        return None, pending_problem
     address = (swap.boltz_lockup_address or "").strip()
     if not address:
         return None, "the swap has no lockup address"
@@ -211,6 +227,15 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
     if txid is None:
         tip = await _tip_height()
         if swap.timeout_block_height is not None and tip is not None and tip >= swap.timeout_block_height:
+            paid_problem = await _provider_paid_problem(swap)
+            if paid_problem is not None:
+                logger.warning(
+                    "Swap lockup refund %s: script path refused: %s (cooperative: %s)",
+                    swap.boltz_swap_id,
+                    paid_problem,
+                    coop_err,
+                )
+                return None, paid_problem
             txid, _hex, uni_err = await boltz_service.refund_submarine_with_hex(
                 swap,
                 mode="unilateral",
@@ -235,12 +260,6 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
                 + (f" (the chain is at {tip})" if tip is not None else "")
             )
 
-    try:
-        from app.services import utxo_service
-
-        await utxo_service.record_address_purpose(db, refund_address, REFUND_ADDRESS_PURPOSE)
-    except Exception as exc:  # noqa: BLE001 - a missing label must not hide the refund
-        logger.warning("Could not label the refund address %s: %s", refund_address, exc)
     history = list(swap.status_history or [])
     history.append(
         {
@@ -255,10 +274,84 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
     swap.status_history = history
     swap.status = SwapStatus.REFUNDED
     swap.error_message = None
+    # Record the txid (and release the row lock) before anything else can
+    # commit on this session.
     await db.commit()
     _drop_from_cache(swap_id)
+    try:
+        from app.services import utxo_service
+
+        await utxo_service.record_address_purpose(db, refund_address, REFUND_ADDRESS_PURPOSE)
+    except Exception as exc:  # noqa: BLE001 - a missing label must not hide the refund
+        logger.warning("Could not label the refund address %s: %s", refund_address, exc)
     logger.info("Swap lockup refunded (%s): swap %s txid %s", mode, swap.boltz_swap_id, txid)
     return txid, None
+
+
+def _recorded_refund_txid(swap: BoltzSwap) -> Optional[str]:
+    """The txid of the latest refund recorded on the row, if any."""
+    for entry in reversed(list(swap.status_history or [])):
+        if isinstance(entry, dict) and entry.get("refund_txid"):
+            return str(entry["refund_txid"])
+    return None
+
+
+async def _earlier_refund_problem(swap: BoltzSwap) -> Optional[str]:
+    """Why a refund must not run because of one already made, or ``None``.
+
+    A recorded refund txid that the chain backend knows (confirmed, or
+    waiting in the mempool) blocks a new refund. One it does not know any
+    more (conflicted or evicted) does not. When the backend cannot be asked,
+    the refund is refused rather than risk a second one.
+    """
+    from app.services.mempool_fee_service import mempool_fee_service
+
+    txid = _recorded_refund_txid(swap)
+    if not txid:
+        return None
+    info, err = await mempool_fee_service.get_transaction_confirmations(txid)
+    if err is not None or info is None:
+        text = (err or "").lower()
+        if "not found" in text or "no such" in text:
+            logger.warning(
+                "Swap lockup refund %s: the earlier refund %s is no longer known to the chain; allowing a new one",
+                swap.boltz_swap_id,
+                txid,
+            )
+            return None
+        logger.warning("Swap lockup refund %s: could not check earlier refund %s: %s", swap.boltz_swap_id, txid, err)
+        return f"a refund ({txid}) was already made and could not be checked on chain; try again shortly"
+    if info.get("confirmed"):
+        return f"this lockup was already refunded ({txid}, confirmed)"
+    return f"a refund ({txid}) is already waiting to confirm; it is not sent twice"
+
+
+async def _provider_paid_problem(swap: BoltzSwap) -> Optional[str]:
+    """Why a script-path refund must not run, or ``None``.
+
+    The provider claims the lockup by paying our invoice. If LND shows the
+    swap's invoice settled (or accepted, a held payment), the provider has
+    paid and the lockup is the provider's: refunding it by the script path
+    would take funds we were paid for. Fails closed when LND cannot say.
+    """
+    from app.core.bolt11 import payment_hash_from_bolt11
+    from app.services.lnd_service import lnd_service
+
+    invoice = (swap.boltz_invoice or "").strip()
+    payment_hash = payment_hash_from_bolt11(invoice) if invoice else None
+    if not payment_hash:
+        return "the swap's Lightning invoice cannot be read, so whether the provider paid it cannot be checked"
+    info, err = await lnd_service.lookup_invoice(payment_hash)
+    if err is not None or info is None:
+        logger.warning("Swap lockup refund %s: invoice lookup: %s", swap.boltz_swap_id, err)
+        return "LND could not say whether the swap's Lightning invoice was paid; try again shortly"
+    state = str(info.get("state") or "").upper()
+    if info.get("settled") or state in ("SETTLED", "ACCEPTED"):
+        return (
+            "the swap provider paid this swap's Lightning invoice, so the funds in the lockup are the "
+            "provider's and are not refunded"
+        )
+    return None
 
 
 def _drop_from_cache(swap_id: UUID) -> None:
