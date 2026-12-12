@@ -94,6 +94,38 @@ jobs:
           AW_REGTEST_REQUIRED: "1"
         run: pytest -q -p no:cacheprovider tests/integration/test_boltz_scripts_regtest.py
 
+  migrations:
+    name: Migrations on PostgreSQL
+    # The test suite uses SQLite. This upgrades an empty PostgreSQL database
+    # to head in one go, as a fresh install does (one transaction), then
+    # steps the last migration down and up again.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: aw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d aw"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://postgres:ci@127.0.0.1:5432/aw
+      SECRET_KEY: ci-only-not-a-secret-0123456789abcdef0123456789abcdef
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e . -c constraints.txt
+      - name: Upgrade an empty database to head
+        run: alembic upgrade head
+      - name: Step the last migration down and up
+        run: alembic downgrade -1 && alembic upgrade head
+
   security:
     name: Dependency Audit
     runs-on: ubuntu-latest
