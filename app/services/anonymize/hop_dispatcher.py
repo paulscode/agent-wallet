@@ -406,7 +406,9 @@ async def _lockup_ready_for_claim(swap: Any, lockup_hex: str) -> str | None:
     Checked through Anonymize's own chain client, by txid only (never by
     address): the lockup pays the swap's lockup address at least the
     on-chain amount agreed at creation; the chain backend knows the tx
-    (an operator's made-up lockup is not); and at least
+    (an operator's made-up lockup is not) and has it in a block (an
+    unconfirmed lockup could be replaced after we hand over the preimage);
+    and at least
     ``ANONYMIZE_CLAIM_MIN_BLOCKS_LEFT`` blocks remain before the timeout.
     Every failure means "do not sign now".
     """
@@ -437,6 +439,10 @@ async def _lockup_ready_for_claim(swap: Any, lockup_hex: str) -> str | None:
         return f"chain backend cannot confirm the lockup: {err}"
     if data.get("seen") is not True:
         return "chain backend does not know the lockup transaction"
+    # Not before a confirmation: an operator holding our preimage could
+    # settle our payment and then replace (RBF) its unconfirmed lockup.
+    if data.get("confirmed") is not True:
+        return "lockup not confirmed yet"
     if swap.timeout_block_height is None:
         return "swap has no timeout height"
     tip, tip_err = await get_anonymize_tip_height()

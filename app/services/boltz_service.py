@@ -88,6 +88,12 @@ MANAGED_BY_EXTERNAL_PAYER = "external_payer"
 # be asked (as opposed to answering that the lockup is wrong or missing).
 _LOCKUP_UNCHECKED = "cannot check the lockup on chain yet"
 
+# Prefix of a ``_reverse_lockup_problem`` result meaning the lockup is there
+# in full but not yet in a block: the cooperative claim waits for it, without
+# an error, since a provider holding our preimage could replace (RBF) an
+# unconfirmed lockup after settling our payment.
+_LOCKUP_UNCONFIRMED = "waiting for the lockup to confirm"
+
 
 def public_swap_error(error: Optional[str]) -> Optional[str]:
     """The part of a swap-creation error that is safe and useful to show a
@@ -1842,7 +1848,12 @@ class BoltzSwapService:
         return None, f"lockup tx unavailable from the swap service ({err}) and from the chain ({chain_err})"
 
     async def _reverse_lockup_problem(
-        self, swap: BoltzSwap, lockup_hex: Optional[str], *, require_full_amount: bool = True
+        self,
+        swap: BoltzSwap,
+        lockup_hex: Optional[str],
+        *,
+        require_full_amount: bool = True,
+        require_confirmed: Optional[bool] = None,
     ) -> Optional[str]:
         """Why the wallet must not reveal this swap's preimage yet, or ``None``.
 
@@ -1857,7 +1868,15 @@ class BoltzSwapService:
         asked. ``require_full_amount=False`` (the fallback claim) accepts any
         unspent value: by then our payment may already be settled, and what
         is in the lockup is better claimed than left.
+
+        ``require_confirmed`` (default: the same as ``require_full_amount``,
+        so on for the cooperative claim, off for the fallback claim) also
+        wants the lockup output in a block. Until then the provider could
+        take our preimage, settle our payment and replace its lockup; the
+        result then starts with ``_LOCKUP_UNCONFIRMED`` and the claim waits.
         """
+        if require_confirmed is None:
+            require_confirmed = require_full_amount
         address = swap.boltz_lockup_address
         if not address:
             return "swap has no lockup address"
@@ -1875,11 +1894,16 @@ class BoltzSwapService:
             except Exception as exc:  # noqa: BLE001
                 return f"lockup transaction does not parse: {exc}"
         expected = max(1, int(swap.onchain_amount_sats or 0)) if require_full_amount else 1
+        unconfirmed = False
         for utxo in utxos:
             if txid is not None and str(utxo.get("txid") or "") != txid:
                 continue
             if int(utxo.get("value_sats") or 0) >= expected:
-                return None
+                if not require_confirmed or utxo.get("confirmed") is True:
+                    return None
+                unconfirmed = True
+        if unconfirmed:
+            return f"{_LOCKUP_UNCONFIRMED} (at least 1 confirmation before the claim)"
         return (
             f"the chain shows no unspent lockup of at least {expected} sats"
             + (f" from {txid}" if txid else "")
@@ -2436,6 +2460,12 @@ class BoltzSwapService:
                     await db.commit()
                     return swap, lockup_err
                 lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+                if lockup_problem and lockup_problem.startswith(_LOCKUP_UNCONFIRMED):
+                    # Not an error: the claim runs on a later tick, once the
+                    # lockup has a confirmation.
+                    logger.info("Swap %s: %s", swap.boltz_swap_id, lockup_problem)
+                    await db.commit()
+                    return swap, None
                 if lockup_problem:
                     logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)
                     await db.commit()

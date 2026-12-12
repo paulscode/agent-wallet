@@ -86,7 +86,10 @@ and the next reconciliation tick will retry.
 
 The provider (reverse) or the wallet (submarine) has broadcast the lockup
 transaction and it is sitting in the mempool. With normal fee
-markets this clears in a block or two. If the mempool is
+markets this clears in a block or two. For a reverse swap the wallet does
+not claim before the lockup has a confirmation (the claim hands the
+provider the preimage, and an unconfirmed lockup could still be replaced);
+the swap simply waits, with no error. If the mempool is
 congested, the banner may also flag `fee_bump_recommended` (see
 §3 below).
 
