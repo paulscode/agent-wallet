@@ -141,7 +141,11 @@ def _refund_mocks(
         calls.append(kwargs)
         return coop if kwargs["mode"] == "cooperative" else uni
 
-    boltz = SimpleNamespace(refund_submarine_with_hex=_refund, _tip_height_for_check=AsyncMock(return_value=None))
+    boltz = SimpleNamespace(
+        refund_submarine_with_hex=_refund,
+        _tip_height_for_check=AsyncMock(return_value=None),
+        broadcast_submarine_refund=AsyncMock(return_value=(True, None)),
+    )
     monkeypatch.setattr("app.services.boltz_service.boltz_service", boltz)
     invoice = None if invoice_err else {"state": invoice_state, "settled": invoice_state == "SETTLED"}
     lnd = SimpleNamespace(
@@ -368,10 +372,18 @@ async def test_refund_not_run_twice_while_the_first_is_known(db_session, chain, 
     again, err = await sls.refund_lockup(db_session, swap.id)
     assert again is None and "could not be checked" in err
     assert len(calls) == 1
-    # Dropped from the chain (conflicted or evicted): a new refund may run.
+    # Dropped from the chain (conflicted or evicted): the recorded refund
+    # is re-sent first; when that fails a new one may run, to the same
+    # address.
     del chain.txs[txid]
+    from app.services import boltz_service as boltz_mod
+    from app.services import lnd_service as lnd_mod
+
+    boltz_mod.boltz_service.broadcast_submarine_refund = AsyncMock(side_effect=[(False, "conflict"), (True, None)])
     again, err = await sls.refund_lockup(db_session, swap.id)
     assert err is None and len(calls) == 2
+    assert calls[1]["refund_address"] == calls[0]["refund_address"] == "bcrt1prefund"
+    assert lnd_mod.lnd_service.new_address.await_count == 1
 
 
 def test_refund_locks_the_row() -> None:
@@ -410,3 +422,101 @@ async def test_script_path_refused_when_lnd_cannot_say(db_session, chain, monkey
     txid, err = await sls.refund_lockup(db_session, swap.id)
     assert txid is None and "LND could not say" in err
     assert [c["mode"] for c in calls] == ["cooperative"]
+
+
+# ── F8: re-check empty lockups, record the refund before broadcasting ──
+
+
+@pytest.mark.asyncio
+async def test_address_seen_empty_is_asked_again_after_six_hours(db_session, chain, monkeypatch):
+    """One "empty" answer no longer hides a lockup until a restart."""
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-1"))
+    await db_session.commit()
+    now = [1_000.0]
+    monkeypatch.setattr(sls.time, "monotonic", lambda: now[0])
+    chain.utxos = {}
+    assert (await sls.find_funded_lockups(db_session))[0] == []
+    # The backend was wrong (or lagging): the funds are there.
+    chain.utxos = {"bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 1000}]}
+    chain.asked.clear()
+    now[0] += sls.EMPTY_RECHECK_S - 1
+    assert (await sls.find_funded_lockups(db_session))[0] == []
+    assert chain.asked == []
+    now[0] += 2
+    items, _err = await sls.find_funded_lockups(db_session)
+    assert [i.boltz_swap_id for i in items] == ["sub-1"]
+    assert chain.asked == ["bcrt1pfunded"]
+
+
+@pytest.mark.asyncio
+async def test_refund_is_recorded_before_it_is_broadcast(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain)
+    boltz, calls = _refund_mocks(monkeypatch, coop=("ff" * 32, "02signed", None))
+    seen_on_row: list[Any] = []
+
+    async def _broadcast(row, tx_hex):
+        # At broadcast time the row already holds the address, txid and tx.
+        prepared = sls._prepared_refund(row)
+        seen_on_row.append((prepared["refund_address"], prepared["refund_txid"], prepared["refund_tx_hex"], tx_hex))
+        return True, None
+
+    boltz.broadcast_submarine_refund = _broadcast
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+    assert (txid, err) == ("ff" * 32, None)
+    assert calls[0]["broadcast"] is False
+    assert seen_on_row == [("bcrt1prefund", "ff" * 32, "02signed", "02signed")]
+    await db_session.refresh(swap)
+    assert swap.status == SwapStatus.REFUNDED
+
+
+@pytest.mark.asyncio
+async def test_crash_after_broadcast_resends_the_same_refund(db_session, chain, monkeypatch):
+    """A crash between the broadcast and the final commit: the next try
+    re-sends the recorded transaction; no second, different refund."""
+    swap = await _funded_row(db_session, chain)
+    swap_id = swap.id
+    boltz, calls = _refund_mocks(monkeypatch, coop=("ff" * 32, "02signed", None))
+
+    async def _crash(*_a, **_kw):
+        raise RuntimeError("process died")
+
+    real_mark_refunded = sls._mark_refunded
+    monkeypatch.setattr(sls, "_mark_refunded", _crash)
+    with pytest.raises(RuntimeError):
+        await sls.refund_lockup(db_session, swap_id)
+    await db_session.rollback()
+    monkeypatch.setattr(sls, "_mark_refunded", real_mark_refunded)
+    _boltz2, calls2 = _refund_mocks(monkeypatch, coop=("dd" * 32, "02other", None))
+    from app.services import boltz_service as boltz_mod
+
+    sent: list[str] = []
+
+    async def _broadcast(_row, tx_hex):
+        sent.append(tx_hex)
+        return True, None
+
+    boltz_mod.boltz_service.broadcast_submarine_refund = _broadcast
+    # The chain backend does not know the txid yet (it may be in flight).
+    txid, err = await sls.refund_lockup(db_session, swap_id)
+    assert (txid, err) == ("ff" * 32, None)
+    assert sent == ["02signed"] and calls2 == []
+    await db_session.refresh(swap)
+    assert swap.status == SwapStatus.REFUNDED
+    assert swap.status_history[-1]["refund_txid"] == "ff" * 32
+
+
+@pytest.mark.asyncio
+async def test_failed_broadcast_is_retried_with_the_recorded_refund(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain)
+    boltz, calls = _refund_mocks(monkeypatch, coop=("ff" * 32, "02signed", None))
+    boltz.broadcast_submarine_refund = AsyncMock(side_effect=[(False, "both down"), (True, None)])
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+    assert txid is None and "re-send" in err
+    await db_session.refresh(swap)
+    assert swap.status != SwapStatus.REFUNDED
+    assert sls._prepared_refund(swap)["refund_txid"] == "ff" * 32
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+    assert (txid, err) == ("ff" * 32, None)
+    assert len(calls) == 1
+    assert boltz.broadcast_submarine_refund.await_args_list[1].args[1] == "02signed"

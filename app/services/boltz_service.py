@@ -2027,6 +2027,18 @@ class BoltzSwapService:
         )
         return txid, error
 
+    async def broadcast_submarine_refund(self, swap: BoltzSwap, tx_hex: str) -> tuple[bool, Optional[str]]:
+        """Broadcast a signed submarine refund through our LND and through
+        the swap's provider. ``(True, None)`` when either took it (a
+        transaction already known counts)."""
+        from app.services.lnd_service import lnd_service
+
+        published, lnd_err = await lnd_service.publish_transaction(tx_hex)
+        _data, provider_err = await self._swap_request(swap, "POST", "/chain/BTC/transaction", {"hex": tx_hex})
+        if published or provider_err is None:
+            return True, None
+        return False, f"LND: {lnd_err}; swap service: {provider_err}"
+
     async def refund_submarine_with_hex(
         self,
         swap: BoltzSwap,

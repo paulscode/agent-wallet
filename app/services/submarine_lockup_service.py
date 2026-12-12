@@ -10,9 +10,11 @@ timeout and the lockup address.
 The check asks the wallet's own chain backend whether each row's lockup
 address still has an unspent output. A row whose lockup is spent (claimed by
 the provider, or already refunded) drops out by itself; there is no separate
-table. An address seen empty is not asked about again by the same process: a
-spent lockup stays spent, and asking repeatedly would only tell the chain
-backend about these addresses again.
+table. An address seen empty is not asked about again by the same process
+for six hours: a spent lockup stays spent, and asking every ten minutes would
+only tell the chain backend about these addresses again. After six hours it
+is asked again, so one wrong "empty" answer cannot hide funds until a
+restart.
 
 The refund goes to a fresh wallet address: cooperative if the provider
 answers, by the script path once the swap's timeout block is reached
@@ -25,6 +27,13 @@ and that transaction is still known to the chain (confirmed or waiting); only
 one that has dropped out (conflicted or evicted) allows another try. And the
 script path is refused when the swap's Lightning invoice is settled or
 accepted in LND: the provider paid us, so the lockup is the provider's.
+
+The refund is signed without broadcasting, recorded on the row (refund
+address, txid and transaction) and committed, and only then broadcast. A
+crash between the broadcast and the final commit therefore leaves the
+transaction on the row: the next try re-sends that same transaction rather
+than making a different second refund, and a new one (if that cannot be
+sent) goes to the same address.
 """
 
 from __future__ import annotations
@@ -50,6 +59,13 @@ MANAGED_BY_SUBMARINE = "submarine"
 CHECK_INTERVAL_S = 600.0
 
 REFUND_ADDRESS_PURPOSE = "swap lockup refund"
+
+# An address seen empty is asked about again after this long.
+EMPTY_RECHECK_S = 6 * 3600.0
+
+# ``status_history`` event of a refund signed and recorded, not yet known
+# to be broadcast.
+REFUND_PREPARED_EVENT = "refund_prepared"
 
 
 @dataclass(frozen=True)
@@ -77,8 +93,9 @@ class FundedLockup:
         }
 
 
-# Lockup addresses this process has seen empty. See the module docstring.
-_seen_empty: set[str] = set()
+# Lockup addresses this process has seen empty, with when (monotonic). See
+# the module docstring.
+_seen_empty: dict[str, float] = {}
 # The last result, for the dashboard: (monotonic time, items, error).
 _cache: Optional[tuple[float, list[FundedLockup], Optional[str]]] = None
 
@@ -117,7 +134,7 @@ async def find_funded_lockups(db: AsyncSession) -> tuple[list[FundedLockup], Opt
     failed: list[str] = []
     for swap in rows:
         address = (swap.boltz_lockup_address or "").strip()
-        if not address or address in _seen_empty:
+        if not address or _recently_seen_empty(address):
             continue
         utxos, err = await mempool_fee_service.get_address_utxos(address)
         if err is not None or utxos is None:
@@ -125,7 +142,7 @@ async def find_funded_lockups(db: AsyncSession) -> tuple[list[FundedLockup], Opt
             continue
         total = sum(int(u.get("value_sats") or 0) for u in utxos)
         if total <= 0:
-            _seen_empty.add(address)
+            _seen_empty[address] = time.monotonic()
             continue
         items.append(
             FundedLockup(
@@ -140,6 +157,16 @@ async def find_funded_lockups(db: AsyncSession) -> tuple[list[FundedLockup], Opt
     error = ("could not check the lockup of " + "; ".join(failed)) if failed else None
     _cache = (time.monotonic(), items, error)
     return items, error
+
+
+def _recently_seen_empty(address: str) -> bool:
+    seen_at = _seen_empty.get(address)
+    if seen_at is None:
+        return False
+    if time.monotonic() - seen_at >= EMPTY_RECHECK_S:
+        del _seen_empty[address]
+        return False
+    return True
 
 
 async def _tip_height() -> Optional[int]:
@@ -210,18 +237,43 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
         logger.warning("Swap lockup refund %s: chain backend: %s", swap.boltz_swap_id, err)
         return None, "the chain backend did not answer; try again shortly"
     if not any(int(u.get("value_sats") or 0) > 0 for u in utxos):
-        _seen_empty.add(address)
+        _seen_empty[address] = time.monotonic()
         _drop_from_cache(swap_id)
         return None, "the lockup is already spent; nothing to refund"
 
-    addr_data, addr_err = await lnd_service.new_address("p2tr")
-    refund_address = addr_data["address"] if addr_err is None and addr_data else None
-    if not refund_address:
-        logger.warning("Swap lockup refund %s: new address: %s", swap.boltz_swap_id, addr_err)
-        return None, "LND did not give a wallet address for the refund; try again shortly"
+    # A refund recorded but not seen on chain (a crash after the broadcast,
+    # or a broadcast that failed): send that same transaction again.
+    prepared = _prepared_refund(swap)
+    if prepared is not None and prepared.get("refund_tx_hex"):
+        ok, send_err = await boltz_service.broadcast_submarine_refund(swap, str(prepared["refund_tx_hex"]))
+        if ok:
+            return await _mark_refunded(
+                db,
+                swap,
+                txid=str(prepared["refund_txid"]),
+                mode=str(prepared.get("refund_mode") or ""),
+                refund_address=str(prepared.get("refund_address") or ""),
+            )
+        logger.warning(
+            "Swap lockup refund %s: re-sending the recorded refund %s failed (%s); making a new one",
+            swap.boltz_swap_id,
+            prepared.get("refund_txid"),
+            send_err,
+        )
 
-    txid, _hex, coop_err = await boltz_service.refund_submarine_with_hex(
-        swap, mode="cooperative", refund_address=refund_address
+    # The refund address: the one already recorded for this lockup, else a
+    # fresh wallet address.
+    refund_address = str(prepared.get("refund_address") or "") if prepared is not None else ""
+    if not refund_address:
+        addr_data, addr_err = await lnd_service.new_address("p2tr")
+        refund_address = addr_data["address"] if addr_err is None and addr_data else ""
+        if not refund_address:
+            logger.warning("Swap lockup refund %s: new address: %s", swap.boltz_swap_id, addr_err)
+            return None, "LND did not give a wallet address for the refund; try again shortly"
+
+    # Sign without broadcasting; it is recorded on the row first.
+    txid, tx_hex, coop_err = await boltz_service.refund_submarine_with_hex(
+        swap, mode="cooperative", refund_address=refund_address, broadcast=False
     )
     mode = "cooperative"
     if txid is None:
@@ -236,11 +288,12 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
                     coop_err,
                 )
                 return None, paid_problem
-            txid, _hex, uni_err = await boltz_service.refund_submarine_with_hex(
+            txid, tx_hex, uni_err = await boltz_service.refund_submarine_with_hex(
                 swap,
                 mode="unilateral",
                 refund_address=refund_address,
                 current_block_height=tip,
+                broadcast=False,
             )
             mode = "unilateral"
             if txid is None:
@@ -259,7 +312,51 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
                 f"the swap provider did not co-sign the refund; without it the refund is possible {when}"
                 + (f" (the chain is at {tip})" if tip is not None else "")
             )
+    if not tx_hex:
+        logger.warning("Swap lockup refund %s: the %s refund returned no transaction", swap.boltz_swap_id, mode)
+        return None, "the refund was signed but no transaction came back to broadcast; see the server log"
 
+    # Record the refund before it goes out, and commit (this releases the
+    # row lock; a request that gets in now finds the record and re-sends
+    # this same transaction).
+    history = list(swap.status_history or [])
+    history.append(
+        {
+            "status": swap.status.value if swap.status is not None else None,
+            "event": REFUND_PREPARED_EVENT,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "kind": "submarine",
+            "refund_txid": txid,
+            "refund_tx_hex": tx_hex,
+            "refund_mode": mode,
+            "refund_address": refund_address,
+        }
+    )
+    swap.status_history = history
+    await db.commit()
+
+    # Lock the row again for the broadcast and the final record.
+    swap = (
+        await db.execute(
+            select(BoltzSwap).where(BoltzSwap.id == swap_id).with_for_update().execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    if swap.status == SwapStatus.REFUNDED and _recorded_refund_txid(swap) == txid:
+        # Another request re-sent and recorded this same refund meanwhile.
+        await db.commit()
+        return txid, None
+    ok, send_err = await boltz_service.broadcast_submarine_refund(swap, tx_hex)
+    if not ok:
+        await db.commit()
+        logger.warning("Swap lockup refund %s: broadcast of %s failed: %s", swap.boltz_swap_id, txid, send_err)
+        return None, "the refund is signed and recorded but could not be broadcast; try again shortly to re-send it"
+    return await _mark_refunded(db, swap, txid=txid, mode=mode, refund_address=refund_address)
+
+
+async def _mark_refunded(
+    db: AsyncSession, swap: BoltzSwap, *, txid: str, mode: str, refund_address: str
+) -> tuple[Optional[str], Optional[str]]:
+    """Record a broadcast refund on the (locked) row and commit."""
     history = list(swap.status_history or [])
     history.append(
         {
@@ -277,15 +374,29 @@ async def refund_lockup(db: AsyncSession, swap_id: UUID) -> tuple[Optional[str],
     # Record the txid (and release the row lock) before anything else can
     # commit on this session.
     await db.commit()
-    _drop_from_cache(swap_id)
-    try:
-        from app.services import utxo_service
+    _drop_from_cache(swap.id)
+    if refund_address:
+        try:
+            from app.services import utxo_service
 
-        await utxo_service.record_address_purpose(db, refund_address, REFUND_ADDRESS_PURPOSE)
-    except Exception as exc:  # noqa: BLE001 - a missing label must not hide the refund
-        logger.warning("Could not label the refund address %s: %s", refund_address, exc)
+            await utxo_service.record_address_purpose(db, refund_address, REFUND_ADDRESS_PURPOSE)
+        except Exception as exc:  # noqa: BLE001 - a missing label must not hide the refund
+            logger.warning("Could not label the refund address %s: %s", refund_address, exc)
     logger.info("Swap lockup refunded (%s): swap %s txid %s", mode, swap.boltz_swap_id, txid)
     return txid, None
+
+
+def _prepared_refund(swap: BoltzSwap) -> Optional[dict[str, Any]]:
+    """The record (see :data:`REFUND_PREPARED_EVENT`: address, txid and
+    signed transaction) of the latest refund on the row, or ``None``."""
+    entries = [e for e in (swap.status_history or []) if isinstance(e, dict) and e.get("refund_txid")]
+    if not entries:
+        return None
+    latest_txid = entries[-1]["refund_txid"]
+    for entry in reversed(entries):
+        if entry.get("event") == REFUND_PREPARED_EVENT and entry.get("refund_txid") == latest_txid:
+            return entry
+    return None
 
 
 def _recorded_refund_txid(swap: BoltzSwap) -> Optional[str]:
