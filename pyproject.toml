@@ -131,6 +131,7 @@ markers = [
     "integration_tor: end-to-end Tor recovery test that needs a real Tor process + iptables manipulation. Skipped by default; opt in with TOR_E2E_RECOVERY=1.",
     "guardrail: source-structure / supply-chain lint assertions, not behavioral tests. Run as a separate CI step and excluded from the coverage-gated behavioral run.",
     "real_chain_lookups: keep BoltzSwapService's real fee-rate and chain-tip lookups (conftest stubs them by default so tests never reach the network).",
+    "real_provider_check: keep the swap processor's check that a swap's provider takes new swaps (test_boltz_tasks.py stubs it otherwise).",
 ]
 
 [tool.setuptools.packages.find]

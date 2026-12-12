@@ -143,6 +143,20 @@ celery_app.conf.update(
 )
 
 
+def _provider_takes_new_swaps(provider_id: Optional[str]) -> bool:
+    """Whether ``provider_id`` is enabled for new reverse swaps now (the
+    signed registry or ``SWAP_PROVIDERS_OVERRIDE``). An unpaid swap at any
+    other provider is not paid."""
+    from app.services.swap_providers import providers_for_new_swaps
+
+    try:
+        enabled = providers_for_new_swaps("reverse")
+    except Exception:  # noqa: BLE001
+        logger.exception("Swap provider registry lookup failed; not paying unpaid swaps")
+        return False
+    return any(entry.operator_id == provider_id for entry in enabled)
+
+
 def _get_backoff(retries: int) -> int:
     """Tiered backoff: 15s → 60s → 300s."""
     if retries < 10:
@@ -252,6 +266,35 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                         # IN_FLIGHT → a payment is live; leave as-is and let
                         # advance_swap reconcile against the Boltz side.
                     # lookup_err → LND flaky; stay conservative (don't re-pay).
+
+            if should_pay and not _provider_takes_new_swaps(swap.provider_id):
+                # Nothing is paid yet (CREATED, or PAYING_INVOICE with no
+                # live payment in LND). A swap made with a provider that is
+                # no longer enabled for new swaps (for example a 0.4.x Boltz
+                # swap left unpaid at the upgrade) is not paid: cancel it.
+                from app.services.swap_providers import provider_display_name
+
+                name = provider_display_name(swap.provider_id) or swap.provider_id
+                message = (
+                    f"Cancelled before payment: the swap service {name} no longer takes new swaps. "
+                    "Nothing was paid; start a new swap."
+                )
+                logger.warning("Swap %s at %s not paid: %s", swap_id, swap.provider_id, message)
+                swap.status = SwapStatus.CANCELLED
+                swap.error_message = message
+                swap.completed_at = datetime.now(timezone.utc)
+                if swap.status_history is None:
+                    swap.status_history = []
+                swap.status_history.append(
+                    {
+                        "status": SwapStatus.CANCELLED.value,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "reason": "provider_not_enabled_for_new_swaps",
+                        "provider_id": swap.provider_id,
+                    }
+                )
+                await db.commit()
+                return {"status": SwapStatus.CANCELLED.value, "detail": "provider_not_enabled_for_new_swaps"}
 
             if should_pay:
                 logger.info("Paying Boltz invoice for swap %s", swap_id)

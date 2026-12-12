@@ -17,6 +17,17 @@ import pytest
 from app.models.boltz_swap import SwapStatus
 
 
+@pytest.fixture(autouse=True)
+def _provider_enabled(request):
+    """The mocked swaps here are at a provider enabled for new swaps,
+    unless a test is marked ``real_provider_check``."""
+    if request.node.get_closest_marker("real_provider_check"):
+        yield
+        return
+    with patch("app.tasks.boltz_tasks._provider_takes_new_swaps", return_value=True):
+        yield
+
+
 def _mock_db_ctx(db_session):
     """Create an async context manager mock that yields db_session."""
 
@@ -1083,3 +1094,111 @@ async def test_bolt12_daily_summary_aggregates_counts(db_session, monkeypatch):
     # The audit row was emitted with the summary details.
     assert audit_calls
     assert audit_calls[0]["action"] == "bolt12_daily_summary"
+
+
+class TestUnpaidSwapAtDisabledProvider:
+    """F7: an unpaid swap whose provider is not enabled for new swaps (an
+    old Boltz swap left in CREATED at the upgrade) is cancelled, not paid.
+    Paid swaps keep being driven and claimed."""
+
+    @pytest.fixture
+    def providers(self, monkeypatch):
+        import json
+
+        from app.core.config import settings
+
+        monkeypatch.setattr(
+            settings,
+            "swap_providers_override",
+            json.dumps(
+                [
+                    {"operator_id": "a", "display_name": "A", "clearnet_fallback": "https://a.test/v2"},
+                    {
+                        "operator_id": "boltz-canonical",
+                        "display_name": "Boltz",
+                        "clearnet_fallback": "https://api.boltz.exchange/v2",
+                        "enabled_for_new_swaps": False,
+                    },
+                ]
+            ),
+        )
+
+    def _swap(self, provider_id, status):
+        swap = MagicMock()
+        swap.managed_by = None
+        swap.provider_id = provider_id
+        swap.status = status
+        swap.invoice_amount_sats = 100_000
+        swap.boltz_invoice = "lnbcrt1..."
+        swap.lnd_payment_hash = "phX"
+        swap.status_history = []
+        swap.outgoing_chan_id = None
+        swap.error_message = None
+        return swap
+
+    async def _run(self, swap, lookup_status="UNKNOWN"):
+        from app.tasks.boltz_tasks import _run_process_swap
+
+        mock_db = AsyncMock()
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = swap
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_lnd = MagicMock()
+        mock_lnd.lookup_payment = AsyncMock(return_value=({"status": lookup_status}, None))
+        mock_lnd.send_payment_v2 = AsyncMock(return_value=({"payment_hash": "phX"}, None))
+        mock_boltz = MagicMock()
+        mock_boltz.advance_swap = AsyncMock(return_value=(swap, None))
+        with (
+            patch("app.core.database.get_db_context", _mock_db_ctx(mock_db)),
+            patch("app.services.lnd_service.LNDService", return_value=mock_lnd),
+            patch("app.services.boltz_service.BoltzSwapService", return_value=mock_boltz),
+        ):
+            result = await _run_process_swap(str(uuid4()))
+        return result, mock_lnd, mock_boltz
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    async def test_created_swap_at_disabled_provider_is_cancelled(self, providers):
+        swap = self._swap("boltz-canonical", SwapStatus.CREATED)
+        result, lnd, _boltz = await self._run(swap)
+        lnd.send_payment_v2.assert_not_called()
+        assert swap.status == SwapStatus.CANCELLED
+        assert result["detail"] == "provider_not_enabled_for_new_swaps"
+        assert "Boltz no longer takes new swaps" in swap.error_message
+        assert "Nothing was paid" in swap.error_message
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    async def test_unsent_paying_invoice_at_disabled_provider_is_cancelled(self, providers):
+        """PAYING_INVOICE with no live payment in LND is unpaid too."""
+        swap = self._swap("boltz-canonical", SwapStatus.PAYING_INVOICE)
+        _result, lnd, _boltz = await self._run(swap, lookup_status="FAILED")
+        lnd.send_payment_v2.assert_not_called()
+        assert swap.status == SwapStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    async def test_created_swap_at_enabled_provider_is_paid(self, providers):
+        swap = self._swap("a", SwapStatus.CREATED)
+        _result, lnd, boltz = await self._run(swap)
+        lnd.send_payment_v2.assert_called_once()
+        boltz.advance_swap.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    @pytest.mark.parametrize("status", [SwapStatus.INVOICE_PAID, SwapStatus.CLAIMING, SwapStatus.CLAIMED])
+    async def test_paid_swap_at_disabled_provider_is_still_driven(self, providers, status):
+        swap = self._swap("boltz-canonical", status)
+        _result, lnd, boltz = await self._run(swap)
+        lnd.send_payment_v2.assert_not_called()
+        boltz.advance_swap.assert_called_once()
+        assert swap.status == status
+
+    @pytest.mark.asyncio
+    @pytest.mark.real_provider_check
+    async def test_in_flight_paying_invoice_at_disabled_provider_is_not_cancelled(self, providers):
+        swap = self._swap("boltz-canonical", SwapStatus.PAYING_INVOICE)
+        _result, lnd, boltz = await self._run(swap, lookup_status="IN_FLIGHT")
+        lnd.send_payment_v2.assert_not_called()
+        assert swap.status == SwapStatus.PAYING_INVOICE
+        boltz.advance_swap.assert_called_once()
