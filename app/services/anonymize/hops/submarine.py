@@ -287,7 +287,8 @@ async def _step_fund_lockup(
             detail="missing_lockup_address",
         )
 
-    if pj.get("submarine_funding_tx_hex"):
+    # Funded already (0.4.20 / 0.4.21 recorded only the txid).
+    if pj.get("submarine_funding_tx_hex") or pj.get("submarine_funding_txid"):
         return _NOOP
 
     key = _key_for(session, "submarine_fund_lockup", attempt=1)
@@ -464,7 +465,8 @@ async def _step_observe_settlement(
         # until its timeout; from then on the refund leaf needs no operator,
         # so move to the refund instead of polling forever.
         timeout = int(pj.get("submarine_timeout_block_height") or 0)
-        if deps.get_chain_tip is not None and timeout > 0 and pj.get("submarine_funding_tx_hex"):
+        funded = bool(pj.get("submarine_funding_tx_hex") or pj.get("submarine_funding_txid"))
+        if deps.get_chain_tip is not None and timeout > 0 and funded:
             tip, tip_err = await deps.get_chain_tip()
             if tip_err is None and tip is not None and int(tip) >= timeout:
                 logger.warning(

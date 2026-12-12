@@ -69,6 +69,63 @@ def _operator_onion(operator_id: str | None) -> str | None:
     return known[0] if known is not None else None
 
 
+def _raw_tx_hex_from_send_outputs(result: Any) -> str:
+    """The hex of the tx in a WalletKit ``SendOutputs`` answer (``raw_tx``,
+    base64 over REST), or ``""``."""
+    import base64
+    import binascii
+
+    raw = result.get("raw_tx") if isinstance(result, dict) else None
+    if not raw or not isinstance(raw, str):
+        return ""
+    try:
+        return base64.b64decode(raw, validate=True).hex()
+    except (binascii.Error, ValueError):
+        return ""
+
+
+async def funding_tx_hex_by_txid(txid: str | None) -> tuple[str | None, str | None]:
+    """The raw hex of the session's own funding tx ``txid``: from LND's
+    wallet first (local, nothing leaves the node), else through the
+    anonymize chain client (never the wallet's general backend). Either
+    answer must hash to ``txid``. ``(None, error)`` when neither has it.
+
+    The submarine refund needs the lockup tx's hex. LND's send calls
+    return only the txid, so before 0.5.0 the hop stored an empty hex and
+    no refund of an Anonymize lockup could ever be built.
+    """
+    from .txpolicy import compute_txid_from_hex
+
+    want = (txid or "").strip().lower()
+    if not want:
+        return None, "no funding txid recorded"
+    errors: list[str] = []
+    try:
+        from app.services.lnd_service import lnd_service
+
+        raw, err = await lnd_service.get_onchain_transaction_hex(want)
+    except Exception as exc:  # noqa: BLE001
+        raw, err = None, str(exc)
+    if raw:
+        try:
+            if compute_txid_from_hex(raw) == want:
+                return raw, None
+            err = "LND returned a different transaction"
+        except Exception as exc:  # noqa: BLE001
+            err = f"LND returned unparseable hex: {exc}"
+    errors.append(f"LND: {err}")
+    try:
+        from .chain_egress import get_anonymize_tx_hex
+
+        raw, err = await get_anonymize_tx_hex(want)
+    except Exception as exc:  # noqa: BLE001
+        raw, err = None, str(exc)
+    if raw:
+        return raw, None
+    errors.append(f"anonymize chain client: {err}")
+    return None, "; ".join(errors)
+
+
 def _leg_swap_recorded(session: AnonymizeSession, leg: str) -> bool:
     """Whether the session already has a swap for ``leg`` (its row keeps
     the URL it was made with)."""
@@ -704,7 +761,17 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
                     return None, str(exc)
                 if err is not None or result is None:
                     return None, err or "send_outputs returned no result"
-                txid = result.get("txid", "")
+                # WalletKit SendOutputs answers with the signed tx itself
+                # (``raw_tx``, base64), not a txid.
+                outputs_hex = _raw_tx_hex_from_send_outputs(result)
+                txid = str(result.get("txid") or "")
+                if not txid and outputs_hex:
+                    from .txpolicy import compute_txid_from_hex
+
+                    try:
+                        txid = compute_txid_from_hex(outputs_hex)
+                    except Exception:  # noqa: BLE001
+                        outputs_hex = ""
                 # Persist the decoy row + emit the audit event.
                 try:
                     from app.core.database import get_session_maker as _gsm
@@ -724,7 +791,7 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
                     # has landed and the session can proceed.
                     pass
                 return {
-                    "tx_hex": "",
+                    "tx_hex": outputs_hex or await _funding_hex_or_empty(txid),
                     "txid": txid,
                     "sat_per_vbyte": sat_per_vbyte,
                     "decoy_address": decoy_address,
@@ -743,12 +810,22 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
             return None, str(exc)
         if err is not None or coins_result is None:
             return None, err or "send_coins returned no result"
+        coins_txid = coins_result.get("txid", "")
         return {
-            "tx_hex": "",
-            "txid": coins_result.get("txid", ""),
+            "tx_hex": await _funding_hex_or_empty(coins_txid),
+            "txid": coins_txid,
             "sat_per_vbyte": sat_per_vbyte,
             "pinned_outpoints": outpoints,
         }, None
+
+    async def _funding_hex_or_empty(txid: str) -> str:
+        # The funding tx is already out; a missing hex here is fetched
+        # again by the refund adapter from the recorded txid.
+        hex_, err = await funding_tx_hex_by_txid(txid)
+        if hex_:
+            return hex_
+        logger.warning("anonymize submarine funding %s: raw hex not available yet: %s", txid, err)
+        return ""
 
     async def _run_refund_subprocess(
         *,
@@ -781,6 +858,16 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
             return None, f"submarine swap row missing for id={swap_id}"
         pj = session.pipeline_json or {}
         lockup_tx_hex = pj.get("submarine_funding_tx_hex") if isinstance(pj, dict) else None
+        funding_txid = pj.get("submarine_funding_txid") if isinstance(pj, dict) else None
+        if not lockup_tx_hex and funding_txid:
+            # Sessions funded by 0.4.20 / 0.4.21 (and any whose hex was not
+            # available at funding time) recorded only the txid.
+            lockup_tx_hex, hex_err = await funding_tx_hex_by_txid(str(funding_txid))
+            if not lockup_tx_hex:
+                return None, f"submarine refund: the funding (lockup) tx {funding_txid} is not available: {hex_err}"
+            pj_store = dict(pj)
+            pj_store["submarine_funding_tx_hex"] = lockup_tx_hex
+            session.pipeline_json = pj_store
         if not lockup_tx_hex:
             return None, "submarine refund: the funding (lockup) tx was not recorded"
 

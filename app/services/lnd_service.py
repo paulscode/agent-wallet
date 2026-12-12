@@ -1113,6 +1113,29 @@ class LNDService:
             )
         return txns, None
 
+    async def get_onchain_transaction_hex(self, txid: str) -> tuple[Optional[str], Optional[str]]:
+        """The raw hex of wallet transaction ``txid`` from LND's own
+        transaction list (``GetTransactions``, unconfirmed included), so
+        nothing about it leaves the node. ``(None, error)`` when LND does
+        not know it or did not report its hex."""
+        want = (txid or "").strip().lower()
+        if not want:
+            return None, "txid is required"
+        data, error = await self._request(
+            "GET",
+            "/v1/transactions",
+            params={"start_height": 0, "end_height": -1},
+        )
+        if error:
+            return None, error
+        for tx in (data or {}).get("transactions", []) or []:
+            if str(tx.get("tx_hash", "")).lower() == want:
+                raw = str(tx.get("raw_tx_hex") or "").strip()
+                if raw:
+                    return raw, None
+                return None, f"LND reported no raw hex for {want}"
+        return None, f"transaction {want} not in the LND wallet"
+
     # ─── Invoice & Payment Operations ─────────────────────────────────
 
     async def create_invoice(

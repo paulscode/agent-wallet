@@ -1251,7 +1251,9 @@ async def _submarine_refund_sweep_run() -> None:
             timeout = int(pj.get("submarine_timeout_block_height") or 0)
             if (
                 timeout > 0
-                and pj.get("submarine_funding_tx_hex")
+                # The hex, or only the txid (0.4.20 / 0.4.21 stored an
+                # empty hex; the refund fetches it by txid).
+                and (pj.get("submarine_funding_tx_hex") or pj.get("submarine_funding_txid"))
                 and pj.get("submarine_swap_id")
                 and pj.get("submarine_invoice")
                 and str(pj.get("submarine_swap_status") or "") not in settled_statuses

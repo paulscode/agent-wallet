@@ -277,7 +277,54 @@ async def get_anonymize_economy_feerate(
         return None, "anonymize chain feerate response had non-numeric value"
 
 
+async def get_anonymize_tx_hex(
+    txid: str,
+    *,
+    base_url: str | None = None,
+    socks_host: str | None = None,
+    socks_port: int | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[str | None, str | None]:
+    """The raw hex of ``txid`` through the dedicated anonymize chain client
+    (``GET /api/tx/<txid>/hex``), never the wallet's general backend.
+
+    The answer is checked: its txid must be ``txid``, so a backend cannot
+    hand back some other transaction. Returns ``(hex, None)`` or
+    ``(None, error)``.
+    """
+    from .txpolicy import compute_txid_from_hex
+
+    canonical_txid = assert_txid_query_allowed(txid)
+    resolved_base = (base_url or _resolved_base_url()).rstrip("/")
+    if not resolved_base:
+        return None, "anonymize chain backend URL not configured"
+    resolved_host = socks_host or _resolved_socks_host()
+    resolved_port = socks_port if socks_port is not None else _resolved_socks_port()
+    try:
+        async with get_anonymize_client(
+            call_site=_CALL_SITE,
+            socks_host=resolved_host,
+            socks_port=resolved_port,
+            timeout_s=timeout_s,
+        ) as client:
+            response = await request_capped(client, "GET", f"{resolved_base}/api/tx/{canonical_txid}/hex")
+            response.raise_for_status()
+            tx_hex = response.text.strip()
+    except httpx.HTTPStatusError as exc:
+        return None, (f"anonymize chain tx hex query failed: {exc.response.status_code}: {exc.response.text[:200]}")
+    except Exception as exc:  # noqa: BLE001
+        return None, f"anonymize chain tx hex query failed: {exc}"
+    try:
+        got = compute_txid_from_hex(tx_hex)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"anonymize chain backend returned unparseable tx hex: {exc}"
+    if got != canonical_txid:
+        return None, f"anonymize chain backend returned tx {got}, not {canonical_txid}"
+    return tx_hex, None
+
+
 __all__ = [
+    "get_anonymize_tx_hex",
     "get_anonymize_tx_confirmations",
     "anonymize_broadcast_tx",
     "get_anonymize_economy_feerate",
