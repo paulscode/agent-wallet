@@ -324,6 +324,26 @@ class TestSwapFeeCeilings:
             with pytest.raises(ValidationError):
                 Settings(_env_file=None)
 
+    @pytest.mark.parametrize("value", ["0", "-1", "145", "nan"])
+    def test_claim_min_blocks_left_rejected(self, value):
+        """H1: BOLTZ_CLAIM_MIN_BLOCKS_LEFT is 1 to 144."""
+        from pydantic import ValidationError
+
+        from app.core.config import Settings
+
+        with patch.dict("os.environ", self._env(BOLTZ_CLAIM_MIN_BLOCKS_LEFT=value), clear=True):
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None)
+
+    def test_claim_min_blocks_left_default_and_edges(self):
+        from app.core.config import Settings
+
+        with patch.dict("os.environ", self._env(), clear=True):
+            assert Settings(_env_file=None).boltz_claim_min_blocks_left == 12
+        for value in ("1", "144"):
+            with patch.dict("os.environ", self._env(BOLTZ_CLAIM_MIN_BLOCKS_LEFT=value), clear=True):
+                assert Settings(_env_file=None).boltz_claim_min_blocks_left == int(value)
+
     @pytest.mark.parametrize(("pct", "miner"), [("10", "0"), ("0.01", "200000")])
     def test_edges_accepted(self, pct, miner):
         from app.core.config import Settings

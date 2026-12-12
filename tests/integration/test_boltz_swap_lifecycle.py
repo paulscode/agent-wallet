@@ -135,16 +135,27 @@ async def test_reverse_swap_claims_then_completes(service, db_session, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_reverse_swap_refunded_marks_refunded(service, db_session):
-    """Boltz refunding the on-chain lockup → REFUNDED (LN HTLC auto-cancels)."""
-    swap = await _persist(db_session, make_boltz_swap(status=SwapStatus.INVOICE_PAID))
+async def test_reverse_swap_refunded_marks_refunded(service, db_session, monkeypatch):
+    """Boltz refunding the on-chain lockup, with our LND showing the payment
+    failed back → REFUNDED, saying the payment came back."""
+    from unittest.mock import AsyncMock
+
+    from app.services.lnd_service import lnd_service
+
+    row = make_boltz_swap(status=SwapStatus.INVOICE_PAID)
+    row.lnd_payment_hash = "ab" * 32
+    swap = await _persist(db_session, row)
+    track = AsyncMock(return_value=({"status": "FAILED"}, None))
+    monkeypatch.setattr(lnd_service, "track_payment", track)
 
     service._fake.swap_status = "transaction.refunded"
     swap, err = await service.advance_swap(db_session, swap)
+    track.assert_awaited_once_with("ab" * 32)
+    assert "came back" in swap.error_message
     assert err is None
     assert swap.status == SwapStatus.REFUNDED
     assert swap.completed_at is not None
-    assert swap.error_message and "refunded" in swap.error_message.lower()
+    assert swap.error_message and "lockup back" in swap.error_message
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,8 @@ and no DB/network access happens — so these tests construct
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import pytest
+
 from app.models.boltz_swap import BoltzSwap, BoltzSwapDirection, SwapStatus
 from app.services.boltz_recovery import (
     ACTION_COOPERATIVE_CLAIM,
@@ -79,10 +81,38 @@ def _make_swap(
 
 class TestTerminalStates:
     def test_completed(self):
-        hint = classify_recovery_state(_make_swap(status=SwapStatus.COMPLETED), now=_now())
+        hint = classify_recovery_state(_make_swap(status=SwapStatus.COMPLETED, claim_txid="c" * 64), now=_now())
         assert hint.state == STATE_COMPLETED
         assert hint.severity == SEVERITY_OK
         assert hint.actions == ()
+
+    def test_completed_without_our_claim_does_not_say_delivered(self):
+        """H1(e): a row completed on the provider's word alone (before
+        0.5.0) must not claim the funds were delivered."""
+        hint = classify_recovery_state(_make_swap(status=SwapStatus.COMPLETED), now=_now())
+        assert hint.state == STATE_COMPLETED
+        assert "delivered" not in hint.detail
+        assert "no claim transaction" in hint.detail
+
+    def test_provider_kept_payment_is_critical(self):
+        from app.services.boltz_recovery import STATE_PROVIDER_KEPT_PAYMENT
+        from app.services.boltz_service import PROVIDER_KEPT_PAYMENT_MARK
+
+        msg = f"{PROVIDER_KEPT_PAYMENT_MARK} LND shows your payment succeeded."
+        hint = classify_recovery_state(_make_swap(status=SwapStatus.FAILED, error_message=msg), now=_now())
+        assert hint.state == STATE_PROVIDER_KEPT_PAYMENT
+        assert hint.severity == SEVERITY_CRITICAL
+        assert hint.detail == msg
+        assert hint.actions == ()
+
+    def test_refunded_shows_the_recorded_outcome(self):
+        """H1(d/e): the refunded hint repeats what our LND showed, not a
+        generic "safe outcome"."""
+        msg = "The swap service took its on-chain lockup back. Your Lightning payment came back."
+        hint = classify_recovery_state(_make_swap(status=SwapStatus.REFUNDED, error_message=msg), now=_now())
+        assert hint.state == STATE_REFUNDED
+        assert hint.detail == msg
+        assert "safe outcome" not in hint.detail
 
     def test_failed_includes_error_message(self):
         hint = classify_recovery_state(
@@ -152,14 +182,14 @@ class TestClaimingPhase:
     def test_claim_retry_available_after_prior_failure(self):
         swap = _make_swap(
             status=SwapStatus.CLAIMING,
-            recovery_count=1,
+            recovery_count=0,
             error_message="Claim script failed: timeout",
             timeout_block_height=900_000,
         )
         hint = classify_recovery_state(swap, btc_tip_height=800_000, now=_now())
         assert hint.state == STATE_CLAIM_RETRY_AVAILABLE
         assert ACTION_COOPERATIVE_CLAIM in hint.actions
-        assert hint.metadata.get("recovery_count") == 1
+        assert hint.metadata.get("recovery_count") == 0
 
     def test_recent_failure_softpedaled_to_info(self):
         """2026-06-27 UX regression: a transient failure followed by an
@@ -175,7 +205,7 @@ class TestClaimingPhase:
 
         swap = _make_swap(
             status=SwapStatus.CLAIMING,
-            recovery_count=1,
+            recovery_count=0,
             error_message="cooperative claim subprocess failed",
             timeout_block_height=900_000,
             recovery_attempted_seconds_ago=30,
@@ -202,7 +232,7 @@ class TestClaimingPhase:
         and within the realistic "swap is genuinely stuck" window."""
         swap = _make_swap(
             status=SwapStatus.CLAIMING,
-            recovery_count=1,
+            recovery_count=0,
             error_message="cooperative claim subprocess failed",
             timeout_block_height=900_000,
             recovery_attempted_seconds_ago=30 * 60,
@@ -222,7 +252,7 @@ class TestClaimingPhase:
 
         swap = _make_swap(
             status=SwapStatus.CLAIMING,
-            recovery_count=1,
+            recovery_count=0,
             error_message="cooperative claim subprocess failed",
             timeout_block_height=900_000,
             recovery_attempted_seconds_ago=10 * 60,
@@ -239,7 +269,7 @@ class TestClaimingPhase:
         WARNING to be safe."""
         swap = _make_swap(
             status=SwapStatus.CLAIMING,
-            recovery_count=1,
+            recovery_count=0,
             error_message="cooperative claim subprocess failed",
             timeout_block_height=900_000,
             recovery_attempted_seconds_ago=None,
@@ -247,6 +277,26 @@ class TestClaimingPhase:
         hint = classify_recovery_state(swap, btc_tip_height=800_000, now=_now())
         assert hint.state == STATE_CLAIM_RETRY_AVAILABLE
         assert hint.severity == SEVERITY_WARNING
+
+    @pytest.mark.parametrize("revealed_by", ["history", "recovery_count"])
+    def test_claim_sent_without_our_claim_says_claiming_without_provider(self, revealed_by):
+        """H1(e): once the cooperative claim request went out (or, for
+        older rows, a claim attempt failed), the panel says the wallet
+        claims without the service and offers that claim."""
+        from app.services.boltz_recovery import STATE_CLAIMING_WITHOUT_PROVIDER
+
+        swap = _make_swap(
+            status=SwapStatus.CLAIMING,
+            recovery_count=1 if revealed_by == "recovery_count" else 0,
+            timeout_block_height=800_004,
+        )
+        if revealed_by == "history":
+            swap.status_history = [{"event": "cooperative_claim_sent"}]
+        hint = classify_recovery_state(swap, btc_tip_height=800_000, now=_now())
+        assert hint.state == STATE_CLAIMING_WITHOUT_PROVIDER
+        assert hint.actions == (ACTION_UNILATERAL_CLAIM,)
+        assert hint.severity == SEVERITY_CRITICAL
+        assert "preimage" in hint.detail
 
     def test_claiming_fresh(self):
         swap = _make_swap(status=SwapStatus.CLAIMING, timeout_block_height=900_000)

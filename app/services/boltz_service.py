@@ -409,6 +409,43 @@ def _tx_pays_address(verified_tx: dict, expected_address: str) -> bool:
     return False
 
 
+def _tx_input_txids(tx_hex: str) -> set[str]:
+    """The txids of the outputs a raw transaction spends (display order,
+    lowercase). Empty for a transaction that does not parse."""
+    from app.services.anonymize.txpolicy import _read_varint
+
+    try:
+        raw = bytes.fromhex(tx_hex)
+        offset = 4
+        if raw[offset] == 0x00 and raw[offset + 1] == 0x01:
+            offset += 2
+        n_inputs, size = _read_varint(raw, offset)
+        offset += size
+        out: set[str] = set()
+        for _ in range(n_inputs):
+            if len(raw) < offset + 36:
+                return set()
+            out.add(raw[offset : offset + 32][::-1].hex())
+            offset += 36
+            script_len, size = _read_varint(raw, offset)
+            offset += size + script_len + 4
+        return out
+    except (ValueError, IndexError):
+        return set()
+
+
+# ``status_history`` event recorded just before a cooperative claim request
+# goes to the provider. That request carries our preimage, so from then on
+# the provider may hold it: the wallet no longer asks it to co-sign and
+# claims by the script path while the lockup is unspent.
+_COOPERATIVE_CLAIM_SENT = "cooperative_claim_sent"
+
+# ``error_message`` of a reverse swap whose provider settled our payment and
+# whose lockup was then spent by something that is not our claim (its
+# refund, typically). The recovery panel keys on the prefix.
+PROVIDER_KEPT_PAYMENT_MARK = "The swap service took your Lightning payment"
+
+
 def _last_json_event(stdout_text: str) -> Optional[dict]:
     """The last JSON object line a claim/refund script printed, if any.
 
@@ -1774,41 +1811,23 @@ class BoltzSwapService:
                 "cooperative claim retry is only valid while the swap is claiming."
             )
 
-        lockup_hex, lockup_err = await self.get_lockup_transaction(swap)
-        if lockup_err or not lockup_hex:
-            return None, lockup_err or "Lockup transaction unavailable"
-        lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
-        if lockup_problem:
-            return None, lockup_problem
-
-        # Concurrent-claim guard — same as ``advance_swap``. The row lock
-        # serializes a concurrent recovery/retry so only one claim broadcasts.
-        existing = (
-            await db.execute(select(BoltzSwap.claim_txid).where(BoltzSwap.id == swap.id).with_for_update())
-        ).scalar()
-        if existing:
-            swap.claim_txid = existing
-            swap.status = SwapStatus.CLAIMED
+        # Same rules as the automatic claim: no cooperative claim close to
+        # the timeout or once the provider may hold the preimage (the
+        # script-path claim runs instead), and after a cooperative attempt
+        # that did not give us our claim, the script-path claim straight
+        # after (``_claim_step``).
+        mode, why = await self._claim_mode(swap)
+        if mode is None:
+            return None, why
+        if mode == "unilateral":
+            return await self.retry_unilateral_claim(db, swap)
+        _swap, err = await self._claim_step(db, swap)
+        if swap.claim_txid:
+            return swap.claim_txid, None
+        if err:
+            swap.error_message = err
             await db.commit()
-            return existing, None
-
-        claim_txid, claim_err = await self.cooperative_claim(swap, lockup_hex)
-        if claim_err:
-            swap.recovery_count = (swap.recovery_count or 0) + 1
-            swap.recovery_attempted_at = _utc_now()
-            swap.error_message = claim_err
-            await db.commit()
-            return None, claim_err
-
-        post_existing = (await db.execute(select(BoltzSwap.claim_txid).where(BoltzSwap.id == swap.id))).scalar()
-        if post_existing:
-            swap.claim_txid = post_existing
-        else:
-            swap.claim_txid = claim_txid
-        swap.status = SwapStatus.CLAIMED
-        swap.error_message = None
-        await db.commit()
-        return swap.claim_txid, None
+        return None, err or "the claim waits for the lockup to confirm"
 
     async def retry_unilateral_claim(
         self,
@@ -1858,12 +1877,13 @@ class BoltzSwapService:
         if lockup_err or not lockup_hex:
             return None, lockup_err or "Lockup transaction unavailable"
         # The claim script hands the signed claim (which carries the
-        # preimage) to Boltz as well as LND. If the chain says the lockup
-        # is gone (Boltz refunded it), that would show Boltz our preimage
-        # for nothing while our payment may still be in flight. If the chain
-        # cannot be asked, go ahead: this is the last-resort path.
-        lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex, require_full_amount=False)
-        if lockup_problem and not lockup_problem.startswith(_LOCKUP_UNCHECKED):
+        # preimage) to Boltz as well as LND. The lockup must hold the full
+        # amount with a confirmation, as for the cooperative claim, unless
+        # our LND shows our payment succeeded: the preimage is out then, and
+        # whatever is in the lockup is claimed (also when the chain cannot
+        # be asked).
+        lockup_problem = await self._unilateral_lockup_problem(swap, lockup_hex)
+        if lockup_problem:
             return None, lockup_problem
 
         # Concurrent-claim guard — row lock serializes concurrent attempts.
@@ -1876,7 +1896,9 @@ class BoltzSwapService:
             await db.commit()
             return existing, None
 
-        claim_txid, claim_err = await self.unilateral_claim(swap, lockup_hex)
+        claim_txid, claim_err = await self.unilateral_claim(
+            swap, lockup_hex, fee_rate_sat_vb=await self._wallet_fee_rate("high")
+        )
         if claim_err:
             swap.recovery_count = (swap.recovery_count or 0) + 1
             swap.recovery_attempted_at = _utc_now()
@@ -2322,54 +2344,487 @@ class BoltzSwapService:
             publish_via_lnd=broadcast and not own_channel,
         )
 
-    async def _backfill_claim_txid_from_wallet(self, swap: BoltzSwap) -> None:
-        """Best-effort recovery of a reverse-swap ``claim_txid`` that was
-        never persisted.
+    # ── Reverse swap claim safety (preimage before co-signature) ─────────
+    #
+    # The cooperative claim request carries our preimage, and the provider
+    # answers with its partial signature only after it has it. A provider
+    # that then refuses to co-sign can settle our Lightning payment with the
+    # preimage and wait for its own refund at the timeout. So: no
+    # cooperative claim close to the timeout; after any cooperative attempt
+    # that did not give us our claim, the script-path claim (preimage and
+    # our key, no provider) runs, and keeps being tried while the lockup is
+    # unspent; and the provider's word alone never ends a swap whose claim
+    # we have not broadcast.
 
-        The cooperative-claim Node subprocess constructs + broadcasts the
-        claim atomically; if it broadcasts but then errors (Tor/LND blip),
-        :meth:`cooperative_claim` returns an error and ``claim_txid`` is
-        left empty even though the tx is on-chain. Boltz then settles the
-        invoice (the preimage is on-chain) and the swap reaches COMPLETED
-        with no recorded claim.
+    @staticmethod
+    def _preimage_maybe_revealed(swap: BoltzSwap) -> bool:
+        """True once a claim request may have shown the provider our
+        preimage: a cooperative claim was sent (recorded in
+        ``status_history``), a claim was broadcast, or (rows from before
+        the record existed) a claim attempt failed."""
+        if swap.claim_txid:
+            return True
+        for entry in swap.status_history or []:
+            if isinstance(entry, dict) and entry.get("event") == _COOPERATIVE_CLAIM_SENT:
+                return True
+        return swap.status == SwapStatus.CLAIMING and (swap.recovery_count or 0) > 0
 
-        The claim pays ``swap.destination_address``. For wallet-controlled
-        destinations (inbound liquidity) that output is in
-        ``list_unspent``, so we can recover the txid. No-op for external
-        destinations (cold storage) or an already-spent output — consumers
-        tolerate a missing txid. Never raises.
-        """
-        if swap.claim_txid or not swap.destination_address:
-            return
-        try:
-            from app.services.lnd_service import lnd_service
+    @staticmethod
+    def _record_cooperative_claim_sent(swap: BoltzSwap) -> None:
+        history = list(swap.status_history or [])
+        history.append(
+            {
+                "event": _COOPERATIVE_CLAIM_SENT,
+                "status": swap.status.value,
+                "timestamp": _utc_now().isoformat(),
+            }
+        )
+        swap.status_history = history
 
-            utxos, err = await lnd_service.list_unspent(min_confs=0)
-            if err or not utxos:
-                return
-            for u in utxos:
-                if u.get("address") != swap.destination_address:
-                    continue
-                outpoint: Any = u.get("outpoint") or {}
-                txid = outpoint.get("txid_str")
-                if not txid:
-                    continue
-                swap.claim_txid = txid
-                if not swap.claim_broadcast_at:
-                    swap.claim_broadcast_at = _utc_now()
-                logger.info(
-                    "Swap %s: backfilled claim_txid=%s from wallet UTXO at "
-                    "destination (settled without a recorded claim)",
-                    swap.boltz_swap_id,
-                    txid,
-                )
-                return
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(
-                "claim_txid backfill failed for %s: %s",
-                swap.boltz_swap_id,
-                exc,
+    @staticmethod
+    async def _our_payment_status(swap: BoltzSwap) -> tuple[Optional[str], Optional[str]]:
+        """Our LND's state for the swap's payment (``IN_FLIGHT``,
+        ``SUCCEEDED``, ``FAILED``, ``INITIATED``, ``NOT_INITIATED``), looked
+        up by hash, or ``(None, error)``."""
+        from app.core.bolt11 import payment_hash_from_bolt11
+        from app.services.lnd_service import lnd_service
+
+        payment_hash = swap.lnd_payment_hash or (
+            payment_hash_from_bolt11(swap.boltz_invoice) if swap.boltz_invoice else None
+        )
+        if not payment_hash:
+            return None, "the swap has no payment hash"
+        lookup, err = await lnd_service.track_payment(payment_hash)
+        if err is not None or not lookup:
+            return None, err or "LND gave no answer for the payment"
+        return str(lookup.get("status") or "").upper(), None
+
+    async def _unilateral_lockup_problem(self, swap: BoltzSwap, lockup_hex: Optional[str]) -> Optional[str]:
+        """Why the script-path claim must not run now, or ``None``.
+
+        It needs the full agreed amount in the lockup with at least one
+        confirmation, as the cooperative claim does, unless our LND shows
+        our payment SUCCEEDED: then the provider has the preimage already,
+        and whatever is in the lockup, confirmed or not, is claimed (also
+        when the chain cannot be asked: it is the last way to get it)."""
+        status, _err = await self._our_payment_status(swap)
+        if status == "SUCCEEDED":
+            problem = await self._reverse_lockup_problem(
+                swap, lockup_hex, require_full_amount=False, require_confirmed=False
             )
+            if problem and problem.startswith(_LOCKUP_UNCHECKED):
+                return None
+            return problem
+        return await self._reverse_lockup_problem(swap, lockup_hex, require_full_amount=True, require_confirmed=True)
+
+    async def _claim_tip_height(self) -> Optional[int]:
+        """The chain tip for the claim's blocks-left check (``None``: not
+        known, and no cooperative claim then)."""
+        return await self._tip_height_for_check()
+
+    async def _claim_mode(self, swap: BoltzSwap) -> tuple[Optional[str], str]:
+        """``("cooperative" | "unilateral" | None, why)`` for a swap to be
+        claimed now. ``None``: no claim this tick.
+
+        Script path once the provider may hold our preimage, and when fewer
+        than ``BOLTZ_CLAIM_MIN_BLOCKS_LEFT`` blocks are left before the
+        timeout. At or past the timeout with our preimage never sent, no
+        claim at all: the provider can refund, so a claim would only show
+        it the preimage in the mempool, and our payment comes back."""
+        if self._preimage_maybe_revealed(swap):
+            return "unilateral", (
+                "a cooperative claim was sent and did not give us our claim, so the swap service may hold the preimage"
+            )
+        tip = await self._claim_tip_height()
+        timeout = swap.timeout_block_height
+        if tip is None or timeout is None:
+            return None, "the chain tip or the swap's timeout is not known, so the claim waits"
+        left = int(timeout) - int(tip)
+        if left <= 0:
+            return None, (
+                f"the swap's timeout (block {timeout}) has passed and the preimage was never sent: "
+                "no claim, the swap service can take its lockup back and your Lightning payment "
+                "then comes back"
+            )
+        if left < int(settings.boltz_claim_min_blocks_left):
+            return "unilateral", (
+                f"only {left} blocks are left before the swap's timeout "
+                f"(BOLTZ_CLAIM_MIN_BLOCKS_LEFT={settings.boltz_claim_min_blocks_left})"
+            )
+        return "cooperative", ""
+
+    async def _lockup_output_state(self, swap: BoltzSwap) -> tuple[str, Optional[str], Optional[str]]:
+        """``(state, lockup_hex, error)`` for the swap's lockup output, from
+        our own chain backend: ``"unspent"`` (with the lockup tx hex),
+        ``"spent"`` (nothing left at the lockup address from the lockup tx)
+        or ``"unknown"`` (the chain could not be asked)."""
+        address = swap.boltz_lockup_address
+        if not address:
+            return "unknown", None, "swap has no lockup address"
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        utxos, err = await mempool_fee_service.get_address_utxos(address)
+        if err is not None or utxos is None:
+            return "unknown", None, f"{_LOCKUP_UNCHECKED}: {err}"
+        want = (swap.lockup_txid or "").strip().lower()
+        for utxo in utxos:
+            txid = str(utxo.get("txid") or "").lower()
+            if want and txid != want:
+                continue
+            hex_, herr = await mempool_fee_service.get_transaction_hex(txid)
+            if herr or not hex_:
+                return "unknown", None, f"{_LOCKUP_UNCHECKED}: lockup transaction {txid}: {herr}"
+            return "unspent", hex_, None
+        return "spent", None, None
+
+    async def _find_our_claim(self, swap: BoltzSwap) -> tuple[Optional[str], Optional[str]]:
+        """``(txid, error)`` of a transaction of ours that spends the swap's
+        lockup: the recorded claim, or one paying the destination address
+        (from our LND, then the chain backend). ``(None, None)`` when there
+        is none; ``(None, error)`` when a lookup failed, so it is not known."""
+        lockup_txid = (swap.lockup_txid or "").strip().lower()
+        if not lockup_txid:
+            return None, None
+        from app.services.lnd_service import lnd_service
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        candidates: list[str] = []
+        errors: list[str] = []
+        if swap.claim_txid:
+            candidates.append(swap.claim_txid.lower())
+        if swap.destination_address:
+            try:
+                wallet_utxos, _wallet_err = await lnd_service.list_unspent(min_confs=0)
+            except Exception:  # noqa: BLE001 — the chain lookup below still runs
+                wallet_utxos = None
+            for wu in wallet_utxos or []:
+                outpoint: Any = wu.get("outpoint") or {}
+                if wu.get("address") == swap.destination_address and outpoint.get("txid_str"):
+                    candidates.append(str(outpoint["txid_str"]).lower())
+            chain_utxos, chain_err = await mempool_fee_service.get_address_utxos(swap.destination_address)
+            if chain_err is not None:
+                errors.append(f"destination address: {chain_err}")
+            for cu in chain_utxos or []:
+                if cu.get("txid"):
+                    candidates.append(str(cu["txid"]).lower())
+        seen: set[str] = set()
+        for txid in candidates:
+            if txid in seen:
+                continue
+            seen.add(txid)
+            hex_, herr = await mempool_fee_service.get_transaction_hex(txid)
+            if herr or not hex_:
+                if txid != (swap.claim_txid or "").lower():
+                    errors.append(f"{txid}: {herr}")
+                continue
+            if lockup_txid in _tx_input_txids(hex_):
+                return txid, None
+        return None, ("; ".join(errors) or None)
+
+    async def _provider_kept_payment(self, swap: BoltzSwap, detail: str) -> None:
+        """End a swap whose provider took our payment while its lockup went
+        to something other than our claim: FAILED, an honest message, an
+        alert."""
+        swap.status = SwapStatus.FAILED
+        swap.error_message = f"{PROVIDER_KEPT_PAYMENT_MARK} {detail}"
+        swap.completed_at = _utc_now()
+        logger.error("Swap %s: %s", swap.boltz_swap_id, swap.error_message)
+        try:
+            from app.services.alert_service import send_alert
+
+            await send_alert(
+                "swap_provider_kept_payment",
+                f"Swap {swap.boltz_swap_id}: {swap.error_message}",
+                details={
+                    "swap_id": swap.boltz_swap_id,
+                    "provider_id": swap.provider_id,
+                    "lockup_txid": swap.lockup_txid,
+                    "lockup_address": swap.boltz_lockup_address,
+                },
+            )
+        except Exception:  # noqa: BLE001 — alerting must not mask the result
+            logger.debug("provider-kept-payment alert emit failed", exc_info=True)
+
+    async def _complete_with_found_claim(self, swap: BoltzSwap, txid: str) -> None:
+        swap.claim_txid = txid
+        swap.status = SwapStatus.COMPLETED
+        swap.error_message = None
+        swap.completed_at = _utc_now()
+        logger.info("Swap %s: our claim %s spent the lockup; complete", swap.boltz_swap_id, txid)
+
+    async def _claim_unspent_lockup(self, db: AsyncSession, swap: BoltzSwap, message: str) -> Optional[str]:
+        """The provider ended the swap on its side, but the lockup is still
+        unspent: claim it by the script path."""
+        swap.status = SwapStatus.CLAIMING
+        swap.error_message = message
+        logger.error("Swap %s: %s", swap.boltz_swap_id, message)
+        _swap, err = await self._claim_step(db, swap, force_unilateral=True)
+        return err
+
+    async def _settled_without_claim(self, db: AsyncSession, swap: BoltzSwap) -> Optional[str]:
+        """``invoice.settled`` with no claim of ours recorded. The swap is
+        complete only if our claim spent the lockup."""
+        state, _hex, err = await self._lockup_output_state(swap)
+        if state == "unknown":
+            swap.error_message = (
+                "The swap service reports your Lightning payment settled, but no claim of this wallet "
+                "is on record and the lockup could not be checked on chain yet. The wallet checks again."
+            )
+            return err
+        if state == "unspent":
+            return await self._claim_unspent_lockup(
+                db,
+                swap,
+                "The swap service reports your Lightning payment settled, but its lockup is still unspent "
+                "and no claim of this wallet is on record. The wallet claims it without the service.",
+            )
+        found, ferr = await self._find_our_claim(swap)
+        if found:
+            await self._complete_with_found_claim(swap, found)
+            return None
+        if ferr:
+            swap.error_message = (
+                "The swap service reports your Lightning payment settled and its lockup is spent; the "
+                "wallet could not yet check whether its own claim spent it, and checks again."
+            )
+            return ferr
+        await self._provider_kept_payment(
+            swap,
+            "The swap service reports the payment settled, but its lockup was spent by a transaction "
+            "that is not this wallet's claim, so the on-chain funds did not reach your destination. "
+            "If a transaction paying your destination for this swap does show up, the funds arrived.",
+        )
+        return None
+
+    async def _provider_refunded(self, db: AsyncSession, swap: BoltzSwap) -> Optional[str]:
+        """``transaction.refunded``: what happened to our payment decides.
+
+        Failed (or never made): it came back, the swap is REFUNDED.
+        Succeeded: the provider has the preimage and took the payment; an
+        unspent lockup is claimed by the script path, a lockup our claim
+        spent completes the swap, anything else is a failure with an alert.
+        Still pending: an unspent lockup is claimed as usual, else we wait
+        for the payment to come back."""
+        status, perr = await self._our_payment_status(swap)
+        if perr is not None or status is None:
+            swap.error_message = (
+                "The swap service reports it refunded its lockup. The wallet could not check your "
+                "Lightning payment yet, and checks again."
+            )
+            return perr
+        if status in ("FAILED", "NOT_INITIATED"):
+            swap.status = SwapStatus.REFUNDED
+            swap.error_message = "The swap service took its on-chain lockup back, so this swap did not complete. " + (
+                "Your Lightning payment came back: LND shows it failed, and the sats are in your channel balance."
+                if status == "FAILED"
+                else "LND shows no Lightning payment from this wallet for it, so nothing was taken."
+            )
+            swap.completed_at = _utc_now()
+            logger.warning("Swap %s refunded by the swap service; our payment %s", swap.boltz_swap_id, status)
+            return None
+        state, _hex, err = await self._lockup_output_state(swap)
+        if state == "unknown":
+            swap.error_message = (
+                "The swap service reports it refunded its lockup. The wallet could not check the lockup "
+                "on chain yet, and checks again."
+            )
+            return err
+        if status != "SUCCEEDED":
+            # In flight (or initiated): the payment has not resolved.
+            if state == "unspent":
+                swap.status = SwapStatus.CLAIMING
+                _swap, cerr = await self._claim_step(db, swap)
+                return cerr
+            swap.error_message = (
+                "The swap service reports it refunded its lockup. Your Lightning payment is still "
+                "pending and should come back; the wallet keeps checking."
+            )
+            return None
+        if state == "unspent":
+            return await self._claim_unspent_lockup(
+                db,
+                swap,
+                "The swap service reports it refunded its lockup, but your Lightning payment went "
+                "through and the lockup is still unspent. The wallet claims it without the service.",
+            )
+        found, ferr = await self._find_our_claim(swap)
+        if found:
+            await self._complete_with_found_claim(swap, found)
+            return None
+        if ferr:
+            swap.error_message = (
+                "The swap service reports it refunded its lockup, and your Lightning payment went "
+                "through. The wallet could not yet check whether its own claim spent the lockup, and "
+                "checks again."
+            )
+            return ferr
+        await self._provider_kept_payment(
+            swap,
+            "LND shows your payment succeeded, so the service received the preimage, and it then "
+            "refunded its lockup to itself instead of letting this wallet claim it. The sats of this "
+            "swap are lost to the service.",
+        )
+        return None
+
+    async def _claim_step(
+        self, db: AsyncSession, swap: BoltzSwap, *, force_unilateral: bool = False
+    ) -> tuple[BoltzSwap, Optional[str]]:
+        """Claim a CLAIMING swap's lockup (see :meth:`_claim_mode`) and
+        commit. A cooperative claim is recorded as sent before it goes
+        out; if it does not give us our claim, the script-path claim runs
+        straight after."""
+        if swap.claim_txid:
+            await db.commit()
+            return swap, None
+        if force_unilateral:
+            mode: Optional[str] = "unilateral"
+            why = "the swap service ended the swap on its side with the lockup unspent"
+        else:
+            mode, why = await self._claim_mode(swap)
+        if mode is None:
+            logger.warning("Swap %s: not claiming: %s", swap.boltz_swap_id, why)
+            await db.commit()
+            return swap, why
+        if mode == "cooperative":
+            lockup_hex, lockup_err = await self.get_lockup_transaction(swap)
+            if lockup_err or not lockup_hex:
+                logger.warning("Failed to fetch lockup tx: %s", lockup_err)
+                await db.commit()
+                return swap, lockup_err or "Lockup transaction unavailable"
+            lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+        else:
+            logger.warning("Swap %s: claiming without the swap service: %s", swap.boltz_swap_id, why)
+            lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
+            if lockup_err or not lockup_hex:
+                await db.commit()
+                return swap, lockup_err or "Lockup transaction unavailable"
+            lockup_problem = await self._unilateral_lockup_problem(swap, lockup_hex)
+        if lockup_problem and lockup_problem.startswith(_LOCKUP_UNCONFIRMED):
+            # Not an error: the claim runs on a later tick, once the lockup
+            # has a confirmation.
+            logger.info("Swap %s: %s", swap.boltz_swap_id, lockup_problem)
+            await db.commit()
+            return swap, None
+        if lockup_problem:
+            logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)
+            await db.commit()
+            return swap, lockup_problem
+
+        # Concurrent-claim guard. ``advance_swap`` can run at the same time
+        # for the same swap (the user-driven ``process_boltz_swap`` retry
+        # and the periodic ``recover_boltz_swaps``). The row is locked
+        # ``FOR UPDATE`` (a narrow SELECT on ``claim_txid`` only, so the
+        # uncommitted in-memory status is kept): a second worker blocks
+        # here until the first commits its ``claim_txid``, then reads it
+        # and does not claim again. (On SQLite the lock is a no-op; the
+        # mempool's double-spend rejection is the backstop there.)
+        existing = await self._claimed_elsewhere(db, swap)
+        if existing:
+            return swap, None
+
+        fee_rate = await self._wallet_fee_rate("high")
+        if mode == "cooperative":
+            if not swap.lockup_txid:
+                from app.services.anonymize.txpolicy import compute_txid_from_hex
+
+                try:
+                    swap.lockup_txid = compute_txid_from_hex(lockup_hex)
+                except Exception:  # noqa: BLE001 — checked to parse above
+                    pass
+            # Recorded (and committed) before the request carrying the
+            # preimage goes out, so that a crash mid-claim still leaves the
+            # swap on the script path. The commit releases the row lock;
+            # take it again.
+            self._record_cooperative_claim_sent(swap)
+            await db.commit()
+            if await self._claimed_elsewhere(db, swap):
+                return swap, None
+            claim_txid, claim_err = await self.cooperative_claim(swap, lockup_hex)
+            if claim_err:
+                logger.error("Claim failed for %s: %s", swap.boltz_swap_id, claim_err)
+                swap.recovery_count = (swap.recovery_count or 0) + 1
+                swap.recovery_attempted_at = _utc_now()
+                fallback_problem = await self._unilateral_lockup_problem(swap, lockup_hex)
+                if fallback_problem:
+                    await db.commit()
+                    return swap, f"{claim_err}; the claim without the swap service waits: {fallback_problem}"
+                logger.warning(
+                    "Swap %s: the cooperative claim did not go through; claiming without the swap service",
+                    swap.boltz_swap_id,
+                )
+                claim_txid, unilateral_err = await self.unilateral_claim(swap, lockup_hex, fee_rate_sat_vb=fee_rate)
+                if unilateral_err:
+                    await db.commit()
+                    return swap, f"{claim_err}; claim without the swap service: {unilateral_err}"
+        else:
+            claim_txid, claim_err = await self.unilateral_claim(swap, lockup_hex, fee_rate_sat_vb=fee_rate)
+            if claim_err:
+                logger.error("Claim without the swap service failed for %s: %s", swap.boltz_swap_id, claim_err)
+                swap.recovery_count = (swap.recovery_count or 0) + 1
+                swap.recovery_attempted_at = _utc_now()
+                await db.commit()
+                return swap, claim_err
+
+        # One more check before persisting: if a concurrent worker
+        # broadcast a different claim tx while our subprocess was running,
+        # keep whichever was already written; the mempool decides which
+        # confirms.
+        post_claim_existing = (await db.execute(select(BoltzSwap.claim_txid).where(BoltzSwap.id == swap.id))).scalar()
+        if post_claim_existing:
+            logger.info(
+                "Swap %s: concurrent claim already wrote txid=%s; not overwriting with %s",
+                swap.boltz_swap_id,
+                post_claim_existing,
+                claim_txid,
+            )
+            swap.claim_txid = post_claim_existing
+            swap.status = SwapStatus.CLAIMED
+            await db.commit()
+            return swap, None
+        assert claim_txid is not None
+        swap.claim_txid = claim_txid
+        swap.status = SwapStatus.CLAIMED
+        swap.error_message = None
+        logger.info("Swap %s claimed: txid=%s", swap.boltz_swap_id, claim_txid)
+
+        # Auto-label the resulting UTXO so it shows up in the dashboard's
+        # UTXO tab with sensible provenance. The claim script always sweeps
+        # to a single output at index 0. Failures here must not break the
+        # swap.
+        try:
+            from app.models.utxo_label import UtxoLabel, UtxoLabelSource
+
+            amt = swap.onchain_amount_sats or swap.invoice_amount_sats
+            db.add(
+                UtxoLabel(
+                    txid=claim_txid.lower(),
+                    vout=0,
+                    label=f"Loop-out: {amt} sats",
+                    source=UtxoLabelSource.AUTO_SWAP,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("auto-label for claim %s failed: %s", claim_txid, exc)
+        await db.commit()
+        return swap, None
+
+    @staticmethod
+    async def _claimed_elsewhere(db: AsyncSession, swap: BoltzSwap) -> Optional[str]:
+        """Lock the row and return a claim txid another worker recorded
+        (promoting the in-memory swap to it), else ``None``."""
+        existing = (
+            await db.execute(select(BoltzSwap.claim_txid).where(BoltzSwap.id == swap.id).with_for_update())
+        ).scalar()
+        if existing:
+            logger.info(
+                "Swap %s: another worker already claimed (claim_txid=%s); not claiming again",
+                swap.boltz_swap_id,
+                existing,
+            )
+            swap.claim_txid = existing
+            swap.status = SwapStatus.CLAIMED
+            await db.commit()
+        return existing
 
     async def advance_swap(
         self,
@@ -2387,6 +2842,11 @@ class BoltzSwapService:
         boltz_status, boltz_data, err = await self.get_swap_status_from_boltz(swap)
         if err:
             logger.warning("Failed to check Boltz status for %s: %s", swap.boltz_swap_id, err)
+            if swap.status == SwapStatus.CLAIMING and not swap.claim_txid and self._preimage_maybe_revealed(swap):
+                # A provider that may hold our preimage and then stops
+                # answering must not stall the claim without it.
+                _swap, claim_err = await self._claim_step(db, swap)
+                return swap, claim_err or err
             return swap, err
 
         old_boltz_status = swap.boltz_status
@@ -2412,26 +2872,20 @@ class BoltzSwapService:
             logger.warning("Swap %s failed: %s", swap.boltz_swap_id, boltz_status)
 
         elif boltz_status == "transaction.refunded":
-            swap.status = SwapStatus.REFUNDED
-            # Reverse-swap semantics (all rows in this table are
-            # direction=REVERSE today): the hold-invoice the wallet
-            # paid only settles when the preimage is revealed on-chain
-            # via our claim. If Boltz refunded the on-chain lockup it
-            # means the preimage was never revealed, Boltz cannot
-            # settle the hold invoice, and LND will auto-cancel the
-            # in-flight HTLC. The user's LN sats stay put; no
-            # action required.
-            swap.error_message = (
-                "The swap service refunded the on-chain lockup. The on-chain leg "
-                "of this swap did not complete; your Lightning HTLC "
-                "will be cancelled and your sats remain in your "
-                "channel balance. No further action required."
-            )
-            swap.completed_at = _utc_now()
-            logger.warning(
-                "Swap %s was refunded by Boltz (on-chain leg incomplete; LN HTLC will auto-cancel)",
-                swap.boltz_swap_id,
-            )
+            # The provider's word alone does not end the swap: our LND says
+            # whether our payment came back or was taken, and the chain
+            # whether the lockup is still there to claim.
+            refund_err = await self._provider_refunded(db, swap)
+            await db.commit()
+            return swap, refund_err
+
+        elif boltz_status == "invoice.settled" and not swap.claim_txid:
+            # Settled with no claim of ours recorded: complete only if our
+            # claim spent the lockup (a claim broadcast whose txid was not
+            # saved is found again); an unspent lockup is claimed now.
+            settled_err = await self._settled_without_claim(db, swap)
+            await db.commit()
+            return swap, settled_err
 
         elif boltz_status == "invoice.settled":
             swap.status = SwapStatus.COMPLETED
@@ -2439,16 +2893,6 @@ class BoltzSwapService:
             if swap.error_message and swap.error_message.startswith("Payment attempt encountered a transient"):
                 swap.error_message = None
             swap.completed_at = _utc_now()
-            # ``invoice.settled`` can race ahead of the claim branch:
-            # the cooperative-claim subprocess may broadcast the claim
-            # but then error (Tor/LND blip) before ``claim_txid`` is
-            # persisted, and Boltz settles the moment the preimage
-            # hits the chain. That leaves a COMPLETED swap with no
-            # ``claim_txid``, which strands consumers that need it.
-            # Best-effort backfill the txid from the wallet's own UTXO
-            # set so the record is complete. See incident 2026-06-16.
-            if not swap.claim_txid:
-                await self._backfill_claim_txid_from_wallet(swap)
             logger.info("Swap %s completed successfully", swap.boltz_swap_id)
 
         # Defensive completion via on-chain confirmation. Boltz
@@ -2563,109 +3007,7 @@ class BoltzSwapService:
                 return swap, swap.error_message
 
             if swap.status == SwapStatus.CLAIMING and not swap.claim_txid:
-                lockup_hex, lockup_err = await self.get_lockup_transaction(swap)
-                if lockup_err:
-                    logger.warning("Failed to fetch lockup tx: %s", lockup_err)
-                    await db.commit()
-                    return swap, lockup_err
-                lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
-                if lockup_problem and lockup_problem.startswith(_LOCKUP_UNCONFIRMED):
-                    # Not an error: the claim runs on a later tick, once the
-                    # lockup has a confirmation.
-                    logger.info("Swap %s: %s", swap.boltz_swap_id, lockup_problem)
-                    await db.commit()
-                    return swap, None
-                if lockup_problem:
-                    logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)
-                    await db.commit()
-                    return swap, lockup_problem
-
-                # Concurrent-claim guard. ``advance_swap`` can be
-                # invoked simultaneously for the same swap by the
-                # user-driven ``process_boltz_swap`` retry task
-                # and the periodic ``recover_boltz_swaps`` task.
-                # Both could pass the earlier ``status == CLAIMING``
-                # gate using the in-memory ``swap`` object loaded
-                # at the top of advance_swap — by the time this
-                # branch runs (after a Boltz round-trip for the
-                # lockup tx), one worker may have already broadcast
-                # the claim and written the txid in a separate
-                # session. The row is locked ``FOR UPDATE`` (a narrow
-                # SELECT on ``claim_txid`` only, so it does not revert
-                # the uncommitted in-memory ``status = CLAIMING``
-                # transition that ``db.refresh`` would): a second
-                # worker blocks here until the first commits its
-                # ``claim_txid``, then reads it and aborts the
-                # duplicate claim, so only one claim subprocess runs
-                # per swap. (On SQLite the lock clause is a no-op; the
-                # mempool's double-spend rejection remains the backstop
-                # there.)
-                pre_claim_existing = (
-                    await db.execute(select(BoltzSwap.claim_txid).where(BoltzSwap.id == swap.id).with_for_update())
-                ).scalar()
-                if pre_claim_existing:
-                    logger.info(
-                        "Swap %s: another worker already claimed (claim_txid=%s); aborting duplicate claim attempt",
-                        swap.boltz_swap_id,
-                        pre_claim_existing,
-                    )
-                    # Promote the in-memory swap to match the DB so
-                    # the caller's response payload is accurate.
-                    swap.claim_txid = pre_claim_existing
-                    swap.status = SwapStatus.CLAIMED
-                    return swap, None
-
-                claim_txid, claim_err = await self.cooperative_claim(swap, lockup_hex)  # type: ignore[arg-type]
-                if claim_err:
-                    logger.error("Claim failed for %s: %s", swap.boltz_swap_id, claim_err)
-                    swap.recovery_count = (swap.recovery_count or 0) + 1
-                    swap.recovery_attempted_at = _utc_now()
-                    await db.commit()
-                    return swap, claim_err
-
-                # One more check before persisting — if a concurrent
-                # worker broadcast a different claim tx while our
-                # subprocess was running, theirs may have won on
-                # chain. Keep whichever was already written; the
-                # mempool decides which tx confirms.
-                post_claim_existing = (
-                    await db.execute(select(BoltzSwap.claim_txid).where(BoltzSwap.id == swap.id))
-                ).scalar()
-                if post_claim_existing:
-                    logger.info(
-                        "Swap %s: concurrent claim already wrote txid=%s; not overwriting with %s",
-                        swap.boltz_swap_id,
-                        post_claim_existing,
-                        claim_txid,
-                    )
-                    swap.claim_txid = post_claim_existing
-                    swap.status = SwapStatus.CLAIMED
-                    return swap, None
-                swap.claim_txid = claim_txid
-                swap.status = SwapStatus.CLAIMED
-                logger.info("Swap %s claimed: txid=%s", swap.boltz_swap_id, claim_txid)
-
-                # Auto-label the resulting UTXO so it shows up in the
-                # dashboard's UTXO tab with sensible provenance. The
-                # Boltz claim script always sweeps to a single output
-                # at index 0. Failures here must not break the swap.
-                try:
-                    from app.models.utxo_label import UtxoLabel, UtxoLabelSource
-
-                    amt = swap.onchain_amount_sats or swap.invoice_amount_sats
-                    # Reached only after the `if claim_err: return` guard
-                    # above, so a successful claim always has a txid.
-                    assert claim_txid is not None
-                    db.add(
-                        UtxoLabel(
-                            txid=claim_txid.lower(),
-                            vout=0,
-                            label=f"Loop-out: {amt} sats",
-                            source=UtxoLabelSource.AUTO_SWAP,
-                        )
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("auto-label for claim %s failed: %s", claim_txid, exc)
+                return await self._claim_step(db, swap)
 
         await db.commit()
         return swap, None

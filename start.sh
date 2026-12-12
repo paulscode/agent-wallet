@@ -1131,10 +1131,11 @@ ${_legacy_key}=${_legacy_val}"
     done
     # Swap provider settings an operator set by hand: kept as they are.
     swap_settings_block=""
-    local _swap_override _swap_max_fee _swap_max_miner
+    local _swap_override _swap_max_fee _swap_max_miner _claim_min_blocks
     _swap_override="$(get_env_unescaped SWAP_PROVIDERS_OVERRIDE "")"
     _swap_max_fee="$(get_env SWAP_MAX_FEE_PERCENT "")"
     _swap_max_miner="$(get_env SWAP_MAX_MINER_FEE_SATS "")"
+    _claim_min_blocks="$(get_env BOLTZ_CLAIM_MIN_BLOCKS_LEFT "")"
     if [[ -n "$_swap_override" ]]; then
         if [[ "$_swap_override" == *"'"* && "$_swap_override" == *'${'* ]]; then
             warn "SWAP_PROVIDERS_OVERRIDE contains ' and \${; it is written double-quoted, where \${ is expanded: check .env"
@@ -1148,6 +1149,10 @@ ${_legacy_key}=${_legacy_val}"
     if [[ -n "$_swap_max_miner" ]]; then
         swap_settings_block="${swap_settings_block:+${swap_settings_block}
 }SWAP_MAX_MINER_FEE_SATS=${_swap_max_miner}"
+    fi
+    if [[ -n "$_claim_min_blocks" ]]; then
+        swap_settings_block="${swap_settings_block:+${swap_settings_block}
+}BOLTZ_CLAIM_MIN_BLOCKS_LEFT=${_claim_min_blocks}"
     fi
     cors_origins="$(get_env CORS_ORIGINS "")"
     enable_sign_address_api="$(get_env ENABLE_SIGN_ADDRESS_API "true")"

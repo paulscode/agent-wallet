@@ -556,6 +556,14 @@ def _no_live_fee_estimate_for_boltz_scripts(monkeypatch, request):
 
     monkeypatch.setattr(BoltzSwapService, "_tip_height_for_check", _tip)
 
+    # The reverse claim's blocks-left check (``_claim_mode``) needs a tip:
+    # claim-flow tests run far from their swap's timeout. Tests of the
+    # check itself patch ``_claim_tip_height``.
+    async def _claim_tip(self):
+        return 1
+
+    monkeypatch.setattr(BoltzSwapService, "_claim_tip_height", _claim_tip)
+
     # The lockup-on-chain check before a claim asks the chain backend too;
     # claim-flow tests run with it passing. Its own tests are marked
     # ``real_chain_lookups``.

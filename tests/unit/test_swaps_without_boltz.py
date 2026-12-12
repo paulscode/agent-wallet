@@ -34,6 +34,7 @@ def _row(**kw) -> BoltzSwap:
         status=SwapStatus.CREATED,
         invoice_amount_sats=100_000,
         destination_address="bcrt1qdest",
+        timeout_block_height=850_000,
         status_history=[],
         preimage_hex="enc",
         claim_private_key_hex="enc",
@@ -554,6 +555,7 @@ async def test_an_unconfirmed_lockup_waits_without_an_error(db_session):
     fee_svc.optional_verify_tx = AsyncMock(return_value=None)
     with (
         patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc),
+        patch.object(svc, "_claim_tip_height", new_callable=AsyncMock, return_value=800_000),
         patch.object(
             svc,
             "get_swap_status_from_boltz",

@@ -217,6 +217,13 @@ class Settings(BaseSettings):
     # timeout, so it must not be far out.
     boltz_reverse_min_timeout_blocks: int = 24
     boltz_submarine_max_timeout_blocks: int = 1008
+    # Reverse swap claim: the cooperative claim sends the provider our
+    # preimage before it co-signs, so a provider that then refuses could
+    # settle our payment and wait for its refund. With fewer blocks than
+    # this left before the swap's timeout, the wallet skips the cooperative
+    # claim and claims by the script path (preimage and our key, no
+    # provider). 1 to 144.
+    boltz_claim_min_blocks_left: int = Field(default=12, ge=1, le=144)
 
     # ── BOLT 12 Gateway ──
     # gRPC target of the bare-LDK onion-message gateway daemon.
@@ -723,7 +730,7 @@ class Settings(BaseSettings):
 
     # ── Alerting ──
     alert_webhook_url: str = ""  # Optional webhook URL for security alerts (Slack, Discord, etc.)
-    alert_webhook_events: str = "login_failed,tor_fallback,lnd_disconnect,rate_limit_bypass,rate_limit_degraded,auth_brute_force,csrf_violation,audit_chain_broken,audit_anchor"  # comma-separated event types
+    alert_webhook_events: str = "login_failed,tor_fallback,lnd_disconnect,rate_limit_bypass,rate_limit_degraded,auth_brute_force,csrf_violation,audit_chain_broken,audit_anchor,swap_provider_kept_payment"  # comma-separated event types
     # Optional shared secret for webhook payload authentication. When set,
     # every alert carries an ``X-Agent-Wallet-Signature: sha256=<hex>``
     # header computed over the canonicalised JSON body. Receivers should

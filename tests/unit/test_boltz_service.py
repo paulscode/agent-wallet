@@ -656,6 +656,7 @@ class TestAdvanceSwap:
             boltz_status=boltz_status,
             invoice_amount_sats=100000,
             destination_address="bcrt1qdest",
+            timeout_block_height=850_000,
             status_history=[],
             preimage_hex="encrypted_preimage",
             claim_private_key_hex="encrypted_key",
@@ -695,41 +696,38 @@ class TestAdvanceSwap:
 
     @pytest.mark.asyncio
     async def test_transaction_refunded(self, db_session, caplog):
-        """REVERSE-swap transaction.refunded is downgraded from CRITICAL.
-
-        Regression: prior code emitted ``logger.error("CRITICAL: ...")``
-        and a misleading "Lightning funds were paid but on-chain funds
-        were not received" message. In reality, for a reverse swap the
-        hold-invoice only settles on preimage reveal — if Boltz refunded
-        the on-chain lockup it means the preimage was never revealed,
-        the wallet's LN HTLC will be cancelled, and the user's sats
-        stay put. No alarm warranted.
-        """
+        """transaction.refunded with our payment FAILED in LND: REFUNDED,
+        saying the payment came back (H1(d): decided by our LND, not by
+        the provider's word), and no alarmist CRITICAL log."""
         import logging
 
         svc = BoltzSwapService()
         swap = self._make_swap()
+        swap.lnd_payment_hash = "ab" * 32
         db_session.add(swap)
         await db_session.commit()
 
         with caplog.at_level(logging.WARNING, logger="app.services.boltz_service"):
-            with patch.object(
-                svc,
-                "get_swap_status_from_boltz",
-                new_callable=AsyncMock,
-                return_value=("transaction.refunded", {}, None),
+            with (
+                patch.object(
+                    svc,
+                    "get_swap_status_from_boltz",
+                    new_callable=AsyncMock,
+                    return_value=("transaction.refunded", {}, None),
+                ),
+                patch(
+                    "app.services.lnd_service.lnd_service.track_payment",
+                    new_callable=AsyncMock,
+                    return_value=({"status": "FAILED"}, None),
+                ),
             ):
                 result_swap, err = await svc.advance_swap(db_session, swap)
 
+        assert err is None
         assert result_swap.status == SwapStatus.REFUNDED
-        # The new message must reassure the operator that their LN
-        # sats are safe and explain the HTLC will auto-cancel.
         message = result_swap.error_message.lower()
-        assert "lightning htlc will be cancelled" in message
-        assert "no further action required" in message
-        # And it must NOT contain the old alarmist phrasing.
+        assert "your lightning payment came back" in message
         assert "lightning funds were paid" not in message
-        # The legacy `logger.error("CRITICAL: ...")` line must be gone.
         for record in caplog.records:
             assert "CRITICAL:" not in record.getMessage(), (
                 f"alarmist CRITICAL log re-introduced: {record.getMessage()!r}"
@@ -738,7 +736,8 @@ class TestAdvanceSwap:
     @pytest.mark.asyncio
     async def test_invoice_settled_marks_completed(self, db_session):
         svc = BoltzSwapService()
-        swap = self._make_swap()
+        swap = self._make_swap(status=SwapStatus.CLAIMED)
+        swap.claim_txid = "c1" * 32
         db_session.add(swap)
         await db_session.commit()
 
@@ -886,70 +885,6 @@ class TestAdvanceSwap:
         assert _tx_pays_address({"vout": [{"address": "bcrt1qexpected"}]}, "bcrt1qexpected") is True
 
     @pytest.mark.asyncio
-    async def test_invoice_settled_backfills_missing_claim_txid(self, db_session):
-        """A cooperative claim can settle the swap before ``claim_txid``
-        is persisted (the claim broadcasts, then the subprocess errors).
-        On ``invoice.settled`` with no claim_txid, advance_swap backfills
-        it from the wallet UTXO sitting at the swap's destination address.
-        Regression for incident 2026-06-16."""
-        svc = BoltzSwapService()
-        swap = self._make_swap()  # claim_txid None, dest bcrt1qdest
-        swap.onchain_amount_sats = 99000
-        db_session.add(swap)
-        await db_session.commit()
-
-        fake_utxos = [
-            {"address": "bcrt1qother", "amount_sat": 1234, "outpoint": {"txid_str": "nope", "output_index": 0}},
-            {"address": "bcrt1qdest", "amount_sat": 99000, "outpoint": {"txid_str": "f6" * 32, "output_index": 0}},
-        ]
-        with (
-            patch.object(
-                svc,
-                "get_swap_status_from_boltz",
-                new_callable=AsyncMock,
-                return_value=("invoice.settled", {}, None),
-            ),
-            patch(
-                "app.services.lnd_service.lnd_service.list_unspent",
-                new_callable=AsyncMock,
-                return_value=(fake_utxos, None),
-            ),
-        ):
-            result_swap, err = await svc.advance_swap(db_session, swap)
-
-        assert result_swap.status == SwapStatus.COMPLETED
-        assert result_swap.claim_txid == "f6" * 32
-        assert result_swap.claim_broadcast_at is not None
-
-    @pytest.mark.asyncio
-    async def test_invoice_settled_backfill_noop_external_destination(self, db_session):
-        """When the claim went to an external (non-wallet) destination —
-        cold storage — there's no wallet UTXO to recover from; the swap
-        still completes cleanly, just without a backfilled claim_txid."""
-        svc = BoltzSwapService()
-        swap = self._make_swap()
-        db_session.add(swap)
-        await db_session.commit()
-
-        with (
-            patch.object(
-                svc,
-                "get_swap_status_from_boltz",
-                new_callable=AsyncMock,
-                return_value=("invoice.settled", {}, None),
-            ),
-            patch(
-                "app.services.lnd_service.lnd_service.list_unspent",
-                new_callable=AsyncMock,
-                return_value=([], None),
-            ),
-        ):
-            result_swap, err = await svc.advance_swap(db_session, swap)
-
-        assert result_swap.status == SwapStatus.COMPLETED
-        assert result_swap.claim_txid is None
-
-    @pytest.mark.asyncio
     async def test_transaction_mempool_triggers_claim(self, db_session):
         svc = BoltzSwapService()
         swap = self._make_swap(status=SwapStatus.INVOICE_PAID)
@@ -1013,6 +948,7 @@ class TestAdvanceSwap:
     async def test_invoice_settled_clears_transient_pay_invoice_error(self, db_session):
         svc = BoltzSwapService()
         swap = self._make_swap(status=SwapStatus.PAYING_INVOICE)
+        swap.claim_txid = "c2" * 32
         swap.error_message = "Payment attempt encountered a transient network error and is being retried automatically."
         db_session.add(swap)
         await db_session.commit()
@@ -1041,10 +977,16 @@ class TestAdvanceSwap:
             ),
             patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=("0200000001...", None)),
             patch.object(svc, "cooperative_claim", new_callable=AsyncMock, return_value=(None, "claim script failed")),
+            patch.object(
+                svc, "unilateral_claim", new_callable=AsyncMock, return_value=(None, "unilateral script failed")
+            ) as unilateral,
         ):
             result_swap, err = await svc.advance_swap(db_session, swap)
 
         assert "claim script failed" in err
+        assert "unilateral script failed" in err
+        # H1(b): the script-path claim was tried straight after.
+        unilateral.assert_awaited_once()
         assert result_swap.recovery_count == 1
 
     @pytest.mark.asyncio
@@ -1352,6 +1294,7 @@ class TestAdvanceSwapAdditional:
             boltz_status=boltz_status,
             invoice_amount_sats=100000,
             destination_address="bcrt1qdest",
+            timeout_block_height=850_000,
             status_history=[],
             preimage_hex="encrypted_preimage",
             claim_private_key_hex="encrypted_key",
@@ -2212,6 +2155,7 @@ class TestAdvanceSwapConcurrentClaimRace:
             id=swap_id,
             api_key_id=uuid4(),
             boltz_swap_id="boltz-race-test",
+            timeout_block_height=850_000,
             status=SwapStatus.CLAIMING,
             boltz_status="transaction.mempool",
             invoice_amount_sats=100_000,
@@ -2353,7 +2297,6 @@ class TestRetryCooperativeClaim:
         svc = BoltzSwapService()
         swap = self._make_swap()
         swap.error_message = "Prior failure"
-        swap.recovery_count = 2
         db_session.add(swap)
         await db_session.commit()
 
@@ -2383,7 +2326,6 @@ class TestRetryCooperativeClaim:
     async def test_failure_increments_recovery_count(self, db_session):
         svc = BoltzSwapService()
         swap = self._make_swap()
-        swap.recovery_count = 1
         db_session.add(swap)
         await db_session.commit()
 
@@ -2400,13 +2342,20 @@ class TestRetryCooperativeClaim:
                 new_callable=AsyncMock,
                 return_value=(None, "Boltz refused"),
             ),
+            patch.object(
+                svc,
+                "unilateral_claim",
+                new_callable=AsyncMock,
+                return_value=(None, "script path failed"),
+            ) as unilateral,
         ):
             txid, err = await svc.retry_cooperative_claim(db_session, swap)
 
         assert txid is None
-        assert err == "Boltz refused"
-        assert swap.recovery_count == 2
-        assert swap.error_message == "Boltz refused"
+        assert err.startswith("Boltz refused") and "script path failed" in err
+        unilateral.assert_awaited_once()
+        assert swap.recovery_count == 1
+        assert swap.error_message == err
 
 
 class TestRetryUnilateralClaim:

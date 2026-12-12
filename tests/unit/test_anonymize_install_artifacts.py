@@ -624,6 +624,7 @@ def test_start_sh_reconfigure_keeps_swap_settings(tmp_path) -> None:
             "SWAP_PROVIDERS_OVERRIDE": override,
             "SWAP_MAX_FEE_PERCENT": "0.9",
             "SWAP_MAX_MINER_FEE_SATS": "12000",
+            "BOLTZ_CLAIM_MIN_BLOCKS_LEFT": "20",
             "LEGACY_BOLTZ_API_URL": "http://boltz-regtest:9001/v2",
             "LEGACY_BOLTZ_REVERSE_ONION_URL": "http://rev.onion/v2",
         }
@@ -634,6 +635,7 @@ def test_start_sh_reconfigure_keeps_swap_settings(tmp_path) -> None:
     assert json.loads(values["SWAP_PROVIDERS_OVERRIDE"]) == json.loads(override)
     assert values["SWAP_MAX_FEE_PERCENT"] == "0.9"
     assert values["SWAP_MAX_MINER_FEE_SATS"] == "12000"
+    assert values["BOLTZ_CLAIM_MIN_BLOCKS_LEFT"] == "20"
     assert values["LEGACY_BOLTZ_API_URL"] == "http://boltz-regtest:9001/v2"
     assert values["LEGACY_BOLTZ_REVERSE_ONION_URL"] == "http://rev.onion/v2"
     # Nothing set: nothing written.

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from app.models.boltz_swap import BoltzSwap, SwapStatus
+from app.services.boltz_service import PROVIDER_KEPT_PAYMENT_MARK, BoltzSwapService
 
 # ─── Thresholds ───────────────────────────────────────────────────────
 
@@ -107,6 +108,8 @@ STATE_CLAIM_RETRY_AVAILABLE = "claim_retry_available"
 STATE_TIMEOUT_WARNING = "timeout_warning"
 STATE_TIMEOUT_IMMINENT = "timeout_imminent"
 STATE_TIMEOUT_PASSED = "timeout_passed"
+STATE_CLAIMING_WITHOUT_PROVIDER = "claiming_without_provider"
+STATE_PROVIDER_KEPT_PAYMENT = "provider_kept_payment"
 STATE_AWAITING_CONFIRMATIONS = "awaiting_confirmations"
 STATE_COMPLETED = "completed"
 STATE_FAILED = "failed"
@@ -122,6 +125,7 @@ _TERMINAL_STATES = frozenset(
         STATE_FAILED,
         STATE_REFUNDED,
         STATE_CANCELLED,
+        STATE_PROVIDER_KEPT_PAYMENT,
     }
 )
 
@@ -279,6 +283,18 @@ def _classify_status(
 
     # ─── Terminal states ─────────────────────────────────────────
     if status == SwapStatus.COMPLETED:
+        if not swap.claim_txid:
+            # Only rows from before 0.5.0: a provider's "settled" no longer
+            # completes a swap without our claim on chain.
+            return RecoveryHint(
+                state=STATE_COMPLETED,
+                severity=SEVERITY_INFO,
+                headline="Swap complete (reported by the swap service)",
+                detail=(
+                    "The swap service reported this swap settled, but no claim transaction of this "
+                    "wallet is on record. Check that the funds reached the destination address."
+                ),
+            )
         return RecoveryHint(
             state=STATE_COMPLETED,
             severity=SEVERITY_OK,
@@ -287,6 +303,18 @@ def _classify_status(
         )
 
     if status == SwapStatus.FAILED:
+        if error_message.startswith(PROVIDER_KEPT_PAYMENT_MARK):
+            return RecoveryHint(
+                state=STATE_PROVIDER_KEPT_PAYMENT,
+                severity=SEVERITY_CRITICAL,
+                headline="The swap service kept your payment",
+                detail=error_message,
+                metadata={
+                    "error_message": error_message,
+                    "lockup_txid": swap.lockup_txid,
+                    "provider_id": swap.provider_id,
+                },
+            )
         if error_message == "Max retries exceeded":
             # Before 0.4.20 a swap whose Boltz stopped answering was marked
             # failed after ~14 h of polling, even when we had paid and Boltz
@@ -314,13 +342,16 @@ def _classify_status(
         )
 
     if status == SwapStatus.REFUNDED:
+        # The swap is REFUNDED only once our LND shows our payment failed
+        # (or never made); its message says which.
         return RecoveryHint(
             state=STATE_REFUNDED,
             severity=SEVERITY_INFO,
-            headline="Swap refunded",
-            detail=(
-                "The swap service returned the lockup funds via the swap's refund path. "
-                "This is the safe outcome when a reverse swap cannot complete."
+            headline="Swap did not complete; payment returned",
+            detail=error_message
+            or (
+                "The swap service took its on-chain lockup back, so this swap did not complete. "
+                "Your Lightning payment was not taken."
             ),
         )
 
@@ -375,6 +406,32 @@ def _classify_status(
             metadata=meta,
         )
 
+    if status == SwapStatus.CLAIMING and not swap.claim_txid and BoltzSwapService._preimage_maybe_revealed(swap):
+        # The provider was sent our preimage (in the cooperative claim
+        # request) and did not co-sign: the wallet claims without it, by
+        # the script path, on every tick while the lockup is unspent.
+        meta_w: dict[str, object] = {"recovery_count": swap.recovery_count or 0}
+        if blocks_until_timeout is not None:
+            meta_w["blocks_until_timeout"] = blocks_until_timeout
+            meta_w["timeout_block_height"] = timeout_height
+            meta_w["current_block_height"] = btc_tip_height
+        return RecoveryHint(
+            state=STATE_CLAIMING_WITHOUT_PROVIDER,
+            severity=SEVERITY_CRITICAL
+            if blocks_until_timeout is not None and blocks_until_timeout <= TIMEOUT_IMMINENT_BLOCKS
+            else SEVERITY_WARNING,
+            headline="Claiming without the swap service",
+            detail=(
+                "The swap service was asked to co-sign the claim and did not give this wallet its "
+                "claim. That request showed it the preimage, so it could take your Lightning payment. "
+                "The wallet now claims the lockup without the service (script path) and keeps "
+                "trying while the lockup is unspent. You can also start that claim yourself."
+                + (f" Last attempt: {error_message}" if error_message else "")
+            ),
+            actions=(ACTION_UNILATERAL_CLAIM,),
+            metadata=meta_w,
+        )
+
     if status == SwapStatus.CLAIMING:
         # Timeout-aware variants come first — they are the most
         # urgent and override the generic "claim retry available"
@@ -406,12 +463,12 @@ def _classify_status(
                     severity=SEVERITY_CRITICAL,
                     headline=f"Timeout imminent ({blocks_until_timeout} blocks)",
                     detail=(
-                        "The lockup expires very soon. Retry the cooperative "
-                        "claim now; if it fails, use the unilateral claim before the "
-                        "timeout. It does not need the swap service, and after the "
-                        "timeout the service can take the lockup back."
+                        "The lockup expires very soon. This close to the timeout the "
+                        "wallet does not ask the swap service to co-sign: it claims "
+                        "without the service (script path), which you can also start "
+                        "now. After the timeout the service can take the lockup back."
                     ),
-                    actions=(ACTION_COOPERATIVE_CLAIM, ACTION_UNILATERAL_CLAIM),
+                    actions=(ACTION_UNILATERAL_CLAIM, ACTION_COOPERATIVE_CLAIM),
                     metadata={
                         "blocks_until_timeout": blocks_until_timeout,
                         "timeout_block_height": timeout_height,
