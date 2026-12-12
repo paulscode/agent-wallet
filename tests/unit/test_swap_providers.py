@@ -255,6 +255,16 @@ def test_migration_constants_match_known_providers() -> None:
     assert KNOWN_PROVIDER_URLS["boltz-canonical"][1] == mod.BOLTZ_CLEARNET_URL
 
 
+def test_every_shipped_provider_is_known() -> None:
+    """A swap whose provider later leaves the signed list still has its
+    onion and clearnet addresses: every shipped provider is in the known
+    list with the same URLs."""
+    text = (Path(__file__).resolve().parents[2] / "app/services/anonymize/operators.json").read_text()
+    for e in json.loads(text):
+        onion, clearnet, _name = KNOWN_PROVIDER_URLS[e["operator_id"]]
+        assert (onion, clearnet) == (e["onion"], e["clearnet_fallback"])
+
+
 # ── existing swaps keep their provider ───────────────────────────────
 
 

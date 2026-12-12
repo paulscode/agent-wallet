@@ -37,15 +37,20 @@ logger = logging.getLogger(__name__)
 # (migration 055 backfills them with it).
 LEGACY_PROVIDER_ID = "boltz-canonical"
 
-# URLs of providers that have been in a 0.4.x registry, so a swap row whose
+# URLs of providers that have been in a registry, so a swap row whose
 # provider has since left the registry still has a clearnet or onion
-# alternative. Mirrors the constants in migration 055.
+# alternative. The 0.4.x ones mirror the constants in migration 055.
 KNOWN_PROVIDER_URLS: dict[str, tuple[str, Optional[str], str]] = {
     # id: (onion, clearnet, display name)
     "boltz-canonical": (
         "http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2",
         "https://api.boltz.exchange/v2",
         "Boltz",
+    ),
+    "satsrouting": (
+        "http://w2mqd2fcbgiop7oyxoes2ozmdnvgon22oipj7vzh2rquepf7cxauauad.onion/v2",
+        "https://satsrouting.exchange/v2",
+        "SATS Routing",
     ),
     "middleway": (
         "http://middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2",
