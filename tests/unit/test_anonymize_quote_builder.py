@@ -149,7 +149,6 @@ def test_result_to_dict_has_stable_shape(_keyset) -> None:
         "min_executed_chunks_for_target_tier",
         "issued_at_unix_s",
         "ttl_s",
-        "uses_liquid",
     }
     assert fixed_keys.issubset(set(out.keys()))
     # Optional fields
@@ -167,83 +166,6 @@ def test_result_to_dict_has_stable_shape(_keyset) -> None:
     )
     assert "submarine_operator_id" not in out  # LN-only never has one
     assert "submarine_chain" not in out
-    # Default request leaves prefer_liquid=False so the result-side
-    # uses_liquid flag is False — the schema includes the key, the
-    # value is False until an opt-in request comes in.
-    assert out["uses_liquid"] is False
-
-
-# ── Option C — per-quote prefer_liquid flag ──────────────────────────
-
-
-def test_prefer_liquid_with_master_switch_off_downgrades_silently(
-    _keyset,
-    monkeypatch,
-) -> None:
-    """Operator hasn't enabled the Liquid hop → opt-in is ignored.
-
-    The result still surfaces the downgrade so the SPA can flag it
-    instead of silently lying to the user. The token also binds
-    ``uses_liquid=False`` so the create endpoint never sets the
-    pipeline marker.
-    """
-    monkeypatch.setattr(settings, "anonymize_liquid_enabled", False)
-    req = QuoteRequest(
-        source_kind="lightning-self",
-        destination_address=_REGTEST_P2TR,
-        requested_amount_sat=250_000,
-        cookie_subject="u",
-        canonical_request_body=b"{}",
-        prefer_liquid=True,
-    )
-    res = build_quote(req, keyset=_keyset)
-    assert res.uses_liquid is False
-    out = result_to_dict(res)
-    assert out["uses_liquid"] is False
-
-
-def test_prefer_liquid_with_master_switch_on_routes_through_liquid(
-    _keyset,
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(settings, "anonymize_liquid_enabled", True)
-    req = QuoteRequest(
-        source_kind="lightning-self",
-        destination_address=_REGTEST_P2TR,
-        requested_amount_sat=250_000,
-        cookie_subject="u",
-        canonical_request_body=b"{}",
-        prefer_liquid=True,
-    )
-    res = build_quote(req, keyset=_keyset)
-    assert res.uses_liquid is True
-    out = result_to_dict(res)
-    assert out["uses_liquid"] is True
-
-
-def test_prefer_liquid_default_is_false(_keyset) -> None:
-    """No opt-in → uses_liquid stays False even with master switch on."""
-    res = build_quote(_qreq(), keyset=_keyset)
-    assert res.uses_liquid is False
-
-
-def test_uses_liquid_is_bound_into_quote_token(_keyset, monkeypatch) -> None:
-    """The token's bound payload must include ``uses_liquid`` so a
-    LN-only token cannot be replayed as a Liquid-opt-in token."""
-    monkeypatch.setattr(settings, "anonymize_liquid_enabled", True)
-    from app.services.anonymize.quote_token import decode_quote_token
-
-    req = QuoteRequest(
-        source_kind="lightning-self",
-        destination_address=_REGTEST_P2TR,
-        requested_amount_sat=250_000,
-        cookie_subject="u",
-        canonical_request_body=b"{}",
-        prefer_liquid=True,
-    )
-    res = build_quote(req, keyset=_keyset)
-    bound = decode_quote_token(res.quote_token, keyset=_keyset)
-    assert bound.get("uses_liquid") is True
 
 
 # ── Rejection paths ──────────────────────────────────────────────────

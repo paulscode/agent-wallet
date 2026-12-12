@@ -50,28 +50,6 @@ STUCK_IN_PAYING_INVOICE_SECONDS: int = 30 * 60
 #: backend isn't seeing the mempool. Either way, alert the operator.
 STUCK_IN_INVOICE_PAID_SECONDS: int = 20 * 60
 
-#: Fallback upper bound for the Liquid dwell. The hop body picks a
-#: dwell duration from ``ANONYMIZE_LIQUID_MAX_DWELL_S`` (default
-#: 24h); when a session sits in ``awaiting_liquid_dwell`` for more
-#: than (configured max + 1h) the session-level classifier marks it
-#: stuck — usually a sign that electrs-liquid is unreachable or
-#: behind. Used only when the session's frozen pipeline policy did
-#: not record an explicit max-dwell value.
-LIQUID_DWELL_STUCK_THRESHOLD_SECONDS: int = 25 * 3600
-
-#: A present leg-2 submarine lockup means the wallet has locked L-BTC
-#: for the final L-BTC→LN swap and it hasn't settled (settlement would
-#: have advanced the session out of ``awaiting_liquid_dwell``). That is
-#: refundable and concerning much sooner than a normal dwell, so the
-#: classifier surfaces the refund levers after this shorter window.
-LIQUID_SUBMARINE_STUCK_THRESHOLD_SECONDS: int = 3600
-
-#: A leg-1 reverse-swap claim broadcast but unconfirmed for longer than
-#: this means the cooperative claim is stuck. The wallet has revealed
-#: the preimage (so its LN funds are committed) and must land the L-BTC
-#: claim, so the classifier surfaces the unilateral claim.
-LIQUID_REVERSE_CLAIM_STUCK_THRESHOLD_SECONDS: int = 3600
-
 #: Grace window after a failed cooperative-claim attempt during which
 #: the classifier soft-pedals the failure (returns INFO "Retrying claim
 #: shortly" rather than WARNING "Claim attempt failed; retry available")
@@ -104,20 +82,6 @@ ACTION_COOPERATIVE_CLAIM = "cooperative_claim"
 ACTION_UNILATERAL_CLAIM = "unilateral_claim"
 ACTION_RETRY_PAYMENT = "retry_payment"
 ACTION_BUMP_FEE = "bump_fee"
-# Liquid round-trip leg-2 (L-BTC→LN submarine) lockup refunds. Map to
-# POST /anonymize/sessions/{id}/liquid-recovery/submarine/{cooperative,
-# unilateral}-refund. Cooperative works anytime Boltz co-signs;
-# unilateral is the post-timeout script-path fallback (the refund leaf has a
-# CHECKLOCKTIMEVERIFY).
-ACTION_LIQUID_COOPERATIVE_REFUND = "liquid_cooperative_refund"
-ACTION_LIQUID_UNILATERAL_REFUND = "liquid_unilateral_refund"
-# Liquid round-trip leg-1 (LN→L-BTC reverse) script-path claim (no timelock
-# on the claim leaf: safe before the timeout, races the refund after it). Maps to
-# POST /anonymize/sessions/{id}/liquid-recovery/reverse/unilateral-claim.
-# Surfaced when the wallet's cooperative claim is stuck after revealing
-# the preimage — the L-BTC must be claimed or the (already-committed) LN
-# funds are lost.
-ACTION_LIQUID_REVERSE_UNILATERAL_CLAIM = "liquid_reverse_unilateral_claim"
 
 # When a claim/lockup tx has been sitting in the mempool for at
 # least this many seconds with no confirmation, the classifier
@@ -619,21 +583,14 @@ _SEVERITY_RANK = {
 }
 
 
-# Liquid-dwell state name. Kept as a string so this module does not
-# need to import the AnonymizeStatus enum (avoids a layering cycle
-# between the recovery classifier and the anonymize models).
-_AWAITING_LIQUID_DWELL = "awaiting_liquid_dwell"
-_HOPPING = "hopping"
-
-
 def aggregate_recovery_hints(
     hints: list[RecoveryHint],
 ) -> Optional[RecoveryHint]:
     """Return the worst-severity hint from a list of per-swap hints.
 
     The Anonymize tab banner surfaces one row per session, but a
-    session can have up to two ``BoltzSwap`` legs (LN↔on-chain and
-    Liquid round-trip). The dashboard renders the most urgent of
+    session can have up to two ``BoltzSwap`` legs (submarine and
+    reverse). The dashboard renders the most urgent of
     the leg-level hints. Ties prefer the first hint passed in
     (caller's ordering wins) so reverse-leg hints take precedence
     over submarine-leg hints when both are at the same severity —
@@ -661,138 +618,3 @@ def aggregate_recovery_hints(
             # wins (reverse-leg precedence).
             worst = h
     return worst
-
-
-def classify_session_recovery_state(
-    *,
-    status: str,
-    updated_at: Optional[datetime],
-    pipeline_json: Optional[dict] = None,
-    liquid_indexer_reachable: Optional[bool] = None,
-    now: Optional[datetime] = None,
-) -> Optional[RecoveryHint]:
-    """Session-level recovery hint independent of per-swap state.
-
-    Today this only fires for ``awaiting_liquid_dwell`` sessions that
-    have been parked longer than the configured Liquid dwell upper
-    bound + 1h. The most common cause is an unreachable
-    electrs-liquid backend — the hop body cannot observe the
-    dwell-output's confirmation depth and the session does not
-    advance.
-
-    Returns ``None`` when no session-level hint applies; callers
-    should fall back to aggregating per-swap hints in that case.
-    """
-    if status not in (_AWAITING_LIQUID_DWELL, _HOPPING):
-        return None
-    if now is None:
-        now = _utc_now()
-    age = _seconds_since(updated_at, now)
-    if age is None:
-        return None
-
-    pj = pipeline_json if isinstance(pipeline_json, dict) else {}
-
-    # ── Leg-1 (LN→L-BTC reverse) claim stuck, in HOPPING ──
-    # The wallet broadcast its cooperative claim (revealing the preimage,
-    # so its LN funds are committed) but it hasn't confirmed. Past the
-    # threshold, surface the post-timeout unilateral claim so the operator
-    # can land the L-BTC directly. Suppressed once a unilateral claim has
-    # been broadcast (waiting for it to confirm) or the claim confirmed.
-    if status == _HOPPING:
-        claim_stuck = bool(
-            pj.get("liquid_lbtc_claim_txid")
-            and not pj.get("liquid_lbtc_claim_confirmed")
-            and not pj.get("liquid_reverse_unilateral_claim_txid")
-        )
-        if not claim_stuck or age < LIQUID_REVERSE_CLAIM_STUCK_THRESHOLD_SECONDS:
-            return None
-        return RecoveryHint(
-            state="liquid_reverse_claim_stuck",
-            severity=SEVERITY_WARNING,
-            headline="Liquid claim stuck — manual claim available",
-            detail=(
-                "Your Liquid round-trip claimed funds from the swap provider, "
-                "but the claim transaction hasn't confirmed. You can broadcast "
-                "a direct claim of your Liquid funds below; it does not need the "
-                "swap provider to co-sign."
-            ),
-            actions=(ACTION_LIQUID_REVERSE_UNILATERAL_CLAIM,),
-            metadata={
-                "seconds_since_update": int(age),
-                "claim_threshold_seconds": LIQUID_REVERSE_CLAIM_STUCK_THRESHOLD_SECONDS,
-            },
-        )
-
-    # ── status == _AWAITING_LIQUID_DWELL from here ──
-    # A present leg-2 submarine lockup means the wallet has locked L-BTC
-    # for the final L-BTC→LN swap and it hasn't settled (settlement would
-    # have advanced the session out of awaiting_liquid_dwell). Those funds
-    # are recoverable, so use the shorter stuck threshold and offer the
-    # refund levers.
-    lockup_present = bool(
-        isinstance(pipeline_json, dict)
-        and pipeline_json.get("liquid_submarine_lock_txid")
-        # Once a refund has been broadcast the lockup is spent — stop
-        # offering the refund levers.
-        and not pipeline_json.get("liquid_submarine_refund_txid")
-    )
-
-    # Resolve the upper bound from the frozen pipeline policy when
-    # available; otherwise fall back to the module-level constant.
-    max_dwell_s: Optional[int] = None
-    if isinstance(pipeline_json, dict):
-        liquid_block = pipeline_json.get("liquid")
-        if isinstance(liquid_block, dict):
-            raw = liquid_block.get("dwell_max_seconds")
-            if isinstance(raw, (int, float)) and raw > 0:
-                max_dwell_s = int(raw)
-    if lockup_present:
-        threshold = LIQUID_SUBMARINE_STUCK_THRESHOLD_SECONDS
-    else:
-        threshold = (max_dwell_s + 3600) if max_dwell_s else LIQUID_DWELL_STUCK_THRESHOLD_SECONDS
-    if age < threshold:
-        return None
-
-    actions: tuple[str, ...] = ()
-    if lockup_present:
-        actions = (ACTION_LIQUID_COOPERATIVE_REFUND, ACTION_LIQUID_UNILATERAL_REFUND)
-        headline = "Liquid swap stuck — refund available"
-        detail = (
-            "Your Liquid round-trip locked funds for the final swap leg, but "
-            "it hasn't settled. You can refund the locked Liquid funds back to "
-            "your wallet below — try the cooperative refund first; use the "
-            "post-timeout refund only if that fails."
-        )
-    else:
-        headline = "Liquid dwell holding longer than expected"
-        if liquid_indexer_reachable is False:
-            detail = (
-                "Your Liquid round-trip is waiting for confirmations from the "
-                "Liquid chain indexer, which is currently unreachable. If you "
-                "operate the indexer yourself, check that the Liquid indexer "
-                "container is running and synced; the session will resume "
-                "automatically once the indexer is back."
-            )
-        else:
-            detail = (
-                "Your Liquid round-trip has been holding longer than the "
-                "configured maximum dwell. The session will resume "
-                "automatically once the Liquid indexer next reports the "
-                "dwell output as spendable. No action is needed if the "
-                "indexer is healthy."
-            )
-
-    return RecoveryHint(
-        state="awaiting_liquid_dwell_stuck",
-        severity=SEVERITY_WARNING,
-        headline=headline,
-        detail=detail,
-        actions=actions,
-        metadata={
-            "seconds_since_update": int(age),
-            "dwell_threshold_seconds": threshold,
-            "liquid_indexer_reachable": liquid_indexer_reachable,
-            "liquid_submarine_lockup_present": lockup_present,
-        },
-    )

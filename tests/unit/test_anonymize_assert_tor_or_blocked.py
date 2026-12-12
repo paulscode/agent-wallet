@@ -30,5 +30,5 @@ def test_assert_tor_or_blocked_raises_when_tor_disabled(monkeypatch) -> None:
 
 def test_call_site_appears_in_error_message(monkeypatch) -> None:
     monkeypatch.setattr(settings, "anonymize_require_tor", False)
-    with pytest.raises(AnonymizeStartupError, match=r"call_site='liquid'"):
-        assert_tor_or_blocked(call_site="liquid")
+    with pytest.raises(AnonymizeStartupError, match=r"call_site='chain_backend'"):
+        assert_tor_or_blocked(call_site="chain_backend")

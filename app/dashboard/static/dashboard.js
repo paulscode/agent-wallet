@@ -482,11 +482,6 @@ document.addEventListener('alpine:init', () => {
         // Debounce timer for the inline-quote auto-fetch. Mirrors
         // Braiins-Deposit's quote-debouncer pattern.
         _anonymizeQuoteDebounceTimer: null,
-        // Option C — per-quote opt-in for the Liquid hop.
-        // The server downgrades silently when its master switch
-        // is off; the response surface ``uses_liquid`` reflects
-        // the post-downgrade decision so we can show a notice.
-        anonymizeWizardPreferLiquid: false,
         // Ext-lightning deposit primitive.
         // ``bolt11`` keeps the legacy single-use blinded invoice
         // flow; ``bolt12`` mints a per-session BOLT 12 offer (and
@@ -570,8 +565,7 @@ document.addEventListener('alpine:init', () => {
         // Per-session recovery hints keyed by session id, populated
         // on toggle-open via a one-shot GET of the session-detail
         // endpoint. The detail endpoint aggregates per-leg BoltzSwap
-        // classifier output and any session-level rules (e.g.
-        // awaiting_liquid_dwell stuck). When unset the banner stays
+        // classifier output. When unset the banner stays
         // hidden — the list endpoint does not enrich rows to keep
         // the polling cost low.
         anonymizeSessionRecovery: {},
@@ -591,22 +585,6 @@ document.addEventListener('alpine:init', () => {
         // ``ANONYMIZE_CLAIM_MIN_CONFIRMATIONS``. Overridden via
         // ``anonymizeApplyClockPolicy`` when /anonymize/policy fires.
         anonymizeClaimMinConfirmations: 2,
-        // Residual L-BTC outputs awaiting operator action. Hydrated
-        // alongside ``anonymizeFetchSessions``. Banner-only state —
-        // an empty ``rows`` array suppresses the banner entirely so
-        // the Anonymize tab stays uncluttered when there is nothing
-        // to recover. ``_busyIds`` flags rows currently driving a
-        // POST so the dashboard can disable the per-row buttons.
-        anonymizeLiquidResiduals: {
-            rows: [],
-            total_value_sat: 0,
-            recoverable_count: 0,
-            recoverable_value_sat: 0,
-            dust_threshold_sat: 0,
-        },
-        anonymizeLiquidResidualsError: '',
-        anonymizeLiquidResidualsLoading: false,
-        _anonymizeLiquidResidualsBusyIds: {},
         // Unix-seconds snapshot the row-countdown helper
         // reads. Updated by a 1-Hz timer (`anonymizeStartSessionsPolling`)
         // so the countdown caption decrements smoothly between the
@@ -637,9 +615,6 @@ document.addEventListener('alpine:init', () => {
             tor_bootstrap_ready: false,
             reconciliation_countdown_threshold_s: 600,
             claim_min_confirmations: 2,
-            // Default false so the Liquid hop UI stays hidden until
-            // /anonymize/policy returns and the operator has opted in.
-            liquid_available: false,
         },
         anonymizePolicyLoaded: false,
         anonymizePolicyLoading: false,
@@ -1120,7 +1095,7 @@ document.addEventListener('alpine:init', () => {
         braiinsDepositEnabled: true,
         // Set from the runtime-config island (backend ANONYMIZE_ENABLED). Default
         // false so the experimental Anonymize tab stays hidden unless the backend
-        // confirms the feature is on; also gates its session/residual polling.
+        // confirms the feature is on; also gates its session polling.
         anonymizeEnabled: false,
         braiinsDepositPresets: [
             50000, 100000, 250000, 500000,
@@ -2623,7 +2598,6 @@ document.addEventListener('alpine:init', () => {
             this.anonymizeWizardSourceKind = 'lightning-self';
             this.anonymizeWizardDestinationAddress = '';
             this.anonymizeWizardRequestedAmountSat = 250000;
-            this.anonymizeWizardPreferLiquid = false;
             this.anonymizeWizardDepositMethod = 'bolt11';
             this.anonymizeQuote = null;
             this.anonymizeQuoteError = '';
@@ -2660,13 +2634,6 @@ document.addEventListener('alpine:init', () => {
                 );
                 this.anonymizePolicy = policy;
                 this.anonymizePolicyLoaded = true;
-                // If the operator hasn't enabled the Liquid hop,
-                // clear any stale prefer_liquid the wizard may have
-                // retained — the checkbox is now hidden and a true
-                // value would silently ride along on every quote.
-                if (!policy || !policy.liquid_available) {
-                    this.anonymizeWizardPreferLiquid = false;
-                }
                 this.anonymizeApplyClockPolicy(policy);
                 // Snap the default requested amount to the nearest
                 // policy-configured bin if the hardcoded default
@@ -2856,9 +2823,6 @@ document.addEventListener('alpine:init', () => {
                 const policy = await this.api('GET', '/anonymize/policy');
                 this.anonymizePolicy = policy;
                 this.anonymizePolicyLoaded = true;
-                if (!policy || !policy.liquid_available) {
-                    this.anonymizeWizardPreferLiquid = false;
-                }
                 this.anonymizeApplyClockPolicy(policy);
                 // Stop polling once the probe is no longer mid-tick
                 // (warmup_completes_at_unix_s cleared) AND status is
@@ -3064,7 +3028,6 @@ document.addEventListener('alpine:init', () => {
                 requested_amount_sat: Number(
                     this.anonymizeWizardRequestedAmountSat,
                 ),
-                prefer_liquid: Boolean(this.anonymizeWizardPreferLiquid),
             };
             // The deposit-method binding is only meaningful
             // for ``ext-lightning``. Sending it on other source kinds
@@ -3537,7 +3500,6 @@ document.addEventListener('alpine:init', () => {
         // fetches in a method that takes no arguments.
         anonymizeInitTab() {
             this.anonymizeFetchSessions();
-            this.anonymizeFetchLiquidResiduals();
         },
 
         async anonymizeFetchSessions(opts) {
@@ -3583,114 +3545,6 @@ document.addEventListener('alpine:init', () => {
             if (!this._anonymizeHasNonTerminalSession()) {
                 this.anonymizeStopSessionsPolling();
             }
-            // Refresh the residual L-BTC banner in lockstep so a
-            // session that completes mid-poll can surface its
-            // dust output without waiting for a separate fetch.
-            this.anonymizeFetchLiquidResiduals({silent: true});
-        },
-
-        // ── Residual L-BTC recovery banner ──────────────────────
-        // Fetches the list of pending residual outputs (dust + above-
-        // threshold) the operator can act on. Tolerates 404 (anonymize
-        // or Liquid hop disabled) by quietly clearing local state so
-        // the banner stays hidden. ``silent`` mirrors the sessions
-        // fetcher — suppresses the Loading flag for background polls.
-        async anonymizeFetchLiquidResiduals(opts) {
-            if (!this.anonymizeEnabled) return;
-            const silent = !!(opts && opts.silent);
-            if (!silent) {
-                this.anonymizeLiquidResidualsError = '';
-                this.anonymizeLiquidResidualsLoading = true;
-            }
-            try {
-                const data = await this.api('GET', '/anonymize/liquid-residuals');
-                this.anonymizeLiquidResiduals = {
-                    rows: (data && data.rows) || [],
-                    total_value_sat: (data && data.total_value_sat) || 0,
-                    recoverable_count: (data && data.recoverable_count) || 0,
-                    recoverable_value_sat: (data && data.recoverable_value_sat) || 0,
-                    dust_threshold_sat: (data && data.dust_threshold_sat) || 0,
-                };
-                if (silent) this.anonymizeLiquidResidualsError = '';
-            } catch (e) {
-                // 404 = anonymize or Liquid hop disabled. Treat as
-                // "nothing to show" rather than surfacing an error.
-                const status = e && e.status;
-                if (status === 404) {
-                    this.anonymizeLiquidResiduals = {
-                        rows: [], total_value_sat: 0,
-                        recoverable_count: 0, recoverable_value_sat: 0,
-                        dust_threshold_sat: 0,
-                    };
-                    this.anonymizeLiquidResidualsError = '';
-                } else {
-                    this.anonymizeLiquidResidualsError =
-                        (e && e.message) || 'Load failed';
-                }
-            } finally {
-                if (!silent) this.anonymizeLiquidResidualsLoading = false;
-            }
-        },
-
-        anonymizeResidualRowBusy(residualId) {
-            return !!(
-                this._anonymizeLiquidResidualsBusyIds
-                && this._anonymizeLiquidResidualsBusyIds[residualId]
-            );
-        },
-
-        async _anonymizeResidualPost(residualId, suffix, confirmMsg) {
-            if (this.anonymizeResidualRowBusy(residualId)) return;
-            if (confirmMsg) {
-                const ok = await this.askConfirm({body: confirmMsg});
-                if (!ok) return;
-            }
-            // Vue-style reactive assignment so Alpine picks up the
-            // change. We use a fresh object rather than mutating in
-            // place to keep the reactive dependency tracking working
-            // for the Alpine x-bind:disabled expressions.
-            this._anonymizeLiquidResidualsBusyIds = Object.assign(
-                {}, this._anonymizeLiquidResidualsBusyIds || {},
-                {[residualId]: true},
-            );
-            this.anonymizeLiquidResidualsError = '';
-            try {
-                await this.api(
-                    'POST',
-                    '/anonymize/liquid-residuals/' + encodeURIComponent(residualId)
-                        + '/' + suffix,
-                );
-                await this.anonymizeFetchLiquidResiduals({silent: true});
-            } catch (e) {
-                this.anonymizeLiquidResidualsError =
-                    (e && e.message) || 'Action failed';
-            } finally {
-                const next = Object.assign(
-                    {}, this._anonymizeLiquidResidualsBusyIds || {},
-                );
-                delete next[residualId];
-                this._anonymizeLiquidResidualsBusyIds = next;
-            }
-        },
-
-        anonymizeResidualSwapOut(residualId) {
-            return this._anonymizeResidualPost(
-                residualId,
-                'swap-out',
-                'Initiate a submarine swap to recover this L-BTC residual to Lightning?',
-            );
-        },
-
-        anonymizeResidualAcknowledgeDust(residualId) {
-            return this._anonymizeResidualPost(
-                residualId,
-                'acknowledge-dust',
-                'Mark this residual as economically-unrecoverable dust and hide it from the banner?',
-            );
-        },
-
-        anonymizeResidualUnacknowledgeDust(residualId) {
-            return this._anonymizeResidualPost(residualId, 'unacknowledge-dust');
         },
 
         // Terminal statuses mirror ``ANONYMIZE_TERMINAL_STATUSES`` in
@@ -3789,7 +3643,8 @@ document.addEventListener('alpine:init', () => {
                 ln_holding: 'Holding Lightning payment',
                 delaying: 'Privacy delay',
                 hopping: 'Mixing',
-                awaiting_liquid_dwell: 'Privacy delay (Liquid)',
+                // Historical status of the removed Liquid option; never produced.
+                awaiting_liquid_dwell: 'Stopped (Liquid option removed)',
                 exiting: 'Sending to your address',
                 confirming: this._anonymizeConfirmingLabel(s),
                 completed: 'Done',
@@ -3826,7 +3681,7 @@ document.addEventListener('alpine:init', () => {
                 ln_holding: 'Payment received. Privacy delay starts soon.',
                 delaying: 'Waiting before next step (improves privacy).',
                 hopping: 'Routing your funds through privacy hops.',
-                awaiting_liquid_dwell: 'Holding on Liquid for privacy.',
+                awaiting_liquid_dwell: 'The Liquid option was removed and this session was stopped.',
                 exiting: 'Final payment going out.',
                 confirming: 'Waiting for blockchain confirmations.',
                 completed: 'Funds delivered to your address.',
@@ -4450,98 +4305,8 @@ document.addEventListener('alpine:init', () => {
                 await this._anonymizeRefundInFlow(sessionId);
                 return;
             }
-            if (kind === 'liquid_cooperative_refund') {
-                await this._anonymizeLiquidRefund(sessionId, 'cooperative');
-                return;
-            }
-            if (kind === 'liquid_unilateral_refund') {
-                await this._anonymizeLiquidRefund(sessionId, 'unilateral');
-                return;
-            }
-            if (kind === 'liquid_reverse_unilateral_claim') {
-                await this._anonymizeLiquidReverseClaim(sessionId);
-                return;
-            }
         },
 
-        /** True when the session's recovery hint lists ``actionId`` —
-         *  drives the Liquid-refund buttons in the recovery banner. The
-         *  recovery hint is only present once the detail panel has
-         *  fetched it (see ``_anonymizeFetchSessionRecovery``). */
-        anonymizeRecoveryHasAction(s, actionId) {
-            const r = this.anonymizeRecoveryFor(s);
-            return !!(r && Array.isArray(r.actions) && r.actions.includes(actionId));
-        },
-
-        /** Refund the wallet's locked L-BTC submarine lockup (Liquid
-         *  round-trip leg 2). ``cooperative`` co-signs with Boltz (works
-         *  anytime); ``unilateral`` is the post-timeout script-path
-         *  fallback. The endpoints enforce their own preconditions and
-         *  return a clean error if not applicable. */
-        async _anonymizeLiquidRefund(sessionId, mode) {
-            const isUnilateral = mode === 'unilateral';
-            if (!await this.askConfirm({
-                body: isUnilateral
-                    ? 'Broadcast a unilateral (post-timeout) refund of your locked '
-                        + 'Liquid funds back to your wallet? Use this only if the '
-                        + 'cooperative refund has failed.'
-                    : 'Refund your locked Liquid funds back to your wallet? This '
-                        + 'co-signs a refund transaction with the swap provider.',
-                ok: 'Refund',
-                cancel: 'Not now',
-            })) return;
-            const path = isUnilateral ? 'unilateral-refund' : 'cooperative-refund';
-            try {
-                await this.api(
-                    'POST',
-                    '/anonymize/sessions/' + sessionId
-                        + '/liquid-recovery/submarine/' + path,
-                );
-                this._anonymizeShowToast('Liquid refund started');
-            } catch (e) {
-                this._anonymizeShowToast(
-                    (e && e.message) || 'Liquid refund failed',
-                );
-            }
-            await this.anonymizeFetchSessions();
-            // Refresh the open detail panel's recovery banner so the
-            // buttons reflect the new state.
-            if (this.anonymizeSessionDetailOpen) {
-                await this._anonymizeFetchSessionRecovery(this.anonymizeSessionDetailOpen);
-            }
-        },
-
-        /** Broadcast the unilateral (script-path) claim of the wallet's
-         *  L-BTC from the leg-1 reverse swap. Used when the cooperative
-         *  claim is stuck after the preimage was revealed (so the LN
-         *  funds are committed and the L-BTC must be landed). The session
-         *  resumes on its own once the claim confirms. */
-        async _anonymizeLiquidReverseClaim(sessionId) {
-            if (!await this.askConfirm({
-                body: 'Broadcast a direct claim of your Liquid funds back to your '
-                    + 'wallet? Use this when the normal claim is stuck. It does not '
-                    + 'need the swap provider to co-sign. The session continues '
-                    + 'once the claim confirms.',
-                ok: 'Claim',
-                cancel: 'Not now',
-            })) return;
-            try {
-                await this.api(
-                    'POST',
-                    '/anonymize/sessions/' + sessionId
-                        + '/liquid-recovery/reverse/unilateral-claim',
-                );
-                this._anonymizeShowToast('Liquid claim broadcast');
-            } catch (e) {
-                this._anonymizeShowToast(
-                    (e && e.message) || 'Liquid claim failed',
-                );
-            }
-            await this.anonymizeFetchSessions();
-            if (this.anonymizeSessionDetailOpen) {
-                await this._anonymizeFetchSessionRecovery(this.anonymizeSessionDetailOpen);
-            }
-        },
 
         async _anonymizeReconciliationRetry(sessionId) {
             // Try again is idempotent + reversible → no confirm dialog.

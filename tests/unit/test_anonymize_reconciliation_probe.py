@@ -51,7 +51,7 @@ async def _reset_service():
     # unclosed-event-loop ResourceWarnings that pytest's
     # ``filterwarnings = ["error"]`` setting elevates to test
     # failures during the next test's collection. Pre-existing
-    # test-isolation bug surfaced once grpc/wallycore deps were
+    # test-isolation bug surfaced once grpc deps were
     # installed.
     from app.services.anonymize import service as _svc_mod
 

@@ -62,7 +62,6 @@ body:
       options:
         - docker-compose (default)
         - docker-compose with Tor (`docker-compose.tor-split.yml`)
-        - docker-compose with Liquid (`docker-compose.liquid.yml`)
         - standalone Python (`start.sh`)
         - other / not applicable
     validations:

@@ -27,6 +27,22 @@ def _parse_str_list(val: str) -> list[str]:
     return [s.strip() for s in val.split(",") if s.strip()]
 
 
+# Tor SOCKS listener labels removed from the default layout. An old
+# ``ANONYMIZE_TOR_SOCKS_PORTS`` value in a user's ``.env`` may still list
+# them; the parser drops them instead of failing.
+_REMOVED_TOR_SOCKS_LISTENERS: frozenset[str] = frozenset({"liquid"})
+_removed_tor_listener_logged = False
+
+
+def _note_removed_tor_listeners(labels: list[str]) -> None:
+    global _removed_tor_listener_logged
+    _removed_tor_listener_logged = True
+    logging.getLogger(__name__).info(
+        "ANONYMIZE_TOR_SOCKS_PORTS lists removed listener(s) %s; ignoring them",
+        ", ".join(labels),
+    )
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -944,7 +960,6 @@ class Settings(BaseSettings):
     anonymize_self_pay_split_min_channels: int = 3
     anonymize_self_pay_fee_limit_sats: int = 5000
     anonymize_priv_channel_default_capacity_sat: int = 1_000_000
-    anonymize_liquid_enabled: bool = False
     # Operator-managed peer blocklist (e.g. exchange-owned hubs).
     # Comma-separated 33-byte hex pubkeys.
     anonymize_peer_blocklist: str = ""
@@ -981,7 +996,7 @@ class Settings(BaseSettings):
     # SOCKS listener layout — JSON object or
     # ``label=port,label=port`` comma list. Empty => disabled.
     anonymize_tor_socks_ports: str = (
-        "boltz_submarine=9050,boltz_reverse=9051,liquid=9052,"
+        "boltz_submarine=9050,boltz_reverse=9051,"
         "chain_backend=9053,bip353_dns=9054,quote_cache_refresh=9055,"
         "chain_backend_general=9056,chain_backend_anonymize=9057"
     )
@@ -1360,8 +1375,8 @@ class Settings(BaseSettings):
     # The supervisor watches _LND_BREAKER + corroborating signals
     # and runs a staggered HSFETCH → NEWNYM → SIGHUP → healthcheck
     # ladder when LND's hidden service goes unreachable via our
-    # Tor proxy. See docs/anonymize_troubleshooting.md "Liquid backend
-    # not ready yet". Motivated by stale-descriptor incidents where
+    # Tor proxy. See docs/anonymize_troubleshooting.md "Deployment
+    # troubleshooting". Motivated by stale-descriptor incidents where
     # LND's hidden service becomes unreachable via the Tor proxy.
     #
     # Master kill switch. ``false`` reverts to today's audit-only
@@ -1469,83 +1484,6 @@ class Settings(BaseSettings):
     anonymize_multi_output_schedule_min_s: int = 3600
     anonymize_multi_output_schedule_max_s: int = 21600
 
-    # Liquid hop.
-    # The Liquid hop is opt-in (`anonymize_liquid_enabled`); even when
-    # enabled, the seed MUST be configured or startup refuses.
-    anonymize_liquid_seed_fernet: str = ""
-    # SLIP-77 seed derivation version (0 or 1). 0 seeds SLIP-77 from the
-    # Fernet first-key bytes verbatim; 1 runs them through a
-    # domain-separated HKDF so the Liquid spend authority is independent
-    # of the at-rest encryption key. The default is 0 so an existing
-    # deployment keeps deriving the same Liquid addresses; move to 1 only
-    # while no Liquid funds are in flight (a Liquid dwell output exists
-    # only inside an active session), since the two versions produce
-    # different on-chain keys.
-    anonymize_liquid_seed_derivation_version: int = 0
-    anonymize_liquid_min_dwell_s: int = 3 * 3600
-    anonymize_liquid_max_dwell_s: int = 24 * 3600
-    # Liquid leg's per-operator quote dwell.
-    anonymize_liquid_quote_dwell_min_s: int = 60
-    anonymize_liquid_quote_dwell_max_s: int = 600
-    # Boltz chain-swap API endpoints (LN↔L-BTC↔LN). Empty disables
-    # the corresponding side of the round-trip.
-    boltz_chain_ln_to_lbtc_api_url: str = ""
-    boltz_chain_lbtc_to_ln_api_url: str = ""
-    # L-BTC asset id allow-list. Mainnet + testnet have
-    # well-known constants (see ``liquid_ct.LBTC_ASSET_ID_*``);
-    # regtest is operator-config-dependent (the regtest L-BTC asset
-    # id is determined by the elementsd network parameters). When
-    # set, this value overrides any built-in default — operators
-    # who want to pin a non-default asset id can do so explicitly.
-    # 64-char lowercase hex (no ``0x`` prefix); empty falls back to
-    # the built-in default per ``BITCOIN_NETWORK``.
-    anonymize_liquid_btc_asset_id: str = ""
-
-    # Electrs-liquid endpoint the wallet's
-    # ``ElectrumLiquidBackend`` connects to. Internal-network Docker
-    # deployments use the overlay's ``electrs-liquid:50001``;
-    # external-host deployments expose the indexer via Tor and the
-    # operator supplies the onion URL here. Format:
-    # ``tcp://host:port`` or ``ssl://host:port``.
-    anonymize_liquid_electrum_url: str = ""
-    # Runtime gate guarding the Liquid hop's end-to-end path. The
-    # claim ceremony (cooperative MuSig2 + Liquid tx assembly) needs
-    # a Node subprocess extension that the operator must validate
-    # against a real Boltz regtest harness before flipping this to
-    # ``true``. Default false so unverified deployments cannot start
-    # a stuck session.
-    anonymize_liquid_integration_verified: bool = False
-
-    # Liquid fee oracle. Cached + clamped so per-quote reads
-    # never trigger egress to the backend (defeats per-session
-    # timing-correlation). The recurring oracle-refresh task polls the
-    # backend on ``anonymize_liquid_fee_rate_cache_ttl_s`` cadence and
-    # writes the cache; quote-time reads are synchronous + cache-only.
-    # Floor/ceiling clamp the reported rate so a misbehaving backend
-    # cannot produce a "fee-zero" or "fee-drain" quote.
-    anonymize_liquid_fee_rate_floor_sat_per_vb: float = 0.1
-    anonymize_liquid_fee_rate_ceiling_sat_per_vb: float = 1000.0
-    anonymize_liquid_fee_rate_cache_ttl_s: int = 300
-    anonymize_liquid_fee_rate_default_target_blocks: int = 6
-
-    # Liquid residual swap-out dust threshold. Residual L-BTC
-    # outputs at wallet-controlled addresses below this size cannot
-    # be economically recovered via an L-BTC->LN submarine swap —
-    # the operator fee + Liquid network fee exceeds the residual
-    # itself. The recovery banner still surfaces sub-threshold
-    # outputs (for operator awareness + audit) but disables the
-    # swap-out button on them; an explicit "acknowledge as dust"
-    # admin action stamps the row so it stops contributing to the
-    # banner total. Conservative default; refine if telemetry shows
-    # operator fees moving meaningfully.
-    liquid_residual_dust_threshold_sat: int = 5000
-    # How often the residual-balance scan task polls
-    # electrs-liquid for unspent wallet-controlled outputs. The
-    # scan only runs at all when at least one Liquid hop has been
-    # attempted in the wallet's history (avoids unnecessary egress
-    # on LN-only deployments).
-    liquid_residual_scan_interval_s: int = 15 * 60
-
     @property
     def anonymize_amount_bins_list(self) -> list[int]:
         """Parse ``anonymize_amount_bins_sat`` into a sorted ascending list."""
@@ -1574,18 +1512,30 @@ class Settings(BaseSettings):
 
     @property
     def anonymize_tor_socks_ports_dict(self) -> dict[str, int]:
-        """Parse ``anonymize_tor_socks_ports`` into a dict."""
+        """Parse ``anonymize_tor_socks_ports`` into a dict.
+
+        Listener labels in :data:`_REMOVED_TOR_SOCKS_LISTENERS` are dropped
+        (with one log line per process): an ``.env`` written by an older
+        release still lists them, and the torrc no longer opens their port,
+        so keeping them would show a dead listener in health.
+        """
         out: dict[str, int] = {}
         raw = self.anonymize_tor_socks_ports.strip()
         if not raw:
             return out
         if raw.startswith("{"):
-            return {str(k): int(v) for k, v in json.loads(raw).items()}
-        for part in raw.split(","):
-            if "=" not in part:
-                continue
-            k, _, v = part.partition("=")
-            out[k.strip()] = int(v.strip())
+            out = {str(k): int(v) for k, v in json.loads(raw).items()}
+        else:
+            for part in raw.split(","):
+                if "=" not in part:
+                    continue
+                k, _, v = part.partition("=")
+                out[k.strip()] = int(v.strip())
+        dropped = sorted(k for k in out if k in _REMOVED_TOR_SOCKS_LISTENERS)
+        for k in dropped:
+            del out[k]
+        if dropped and not _removed_tor_listener_logged:
+            _note_removed_tor_listeners(dropped)
         return out
 
     @property
@@ -1686,15 +1636,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_anonymize_seed_material(self) -> "Settings":
-        """Validate decoy / Liquid seed material at config load.
+        """Validate decoy seed material at config load.
 
         When the features that consume this material are enabled, a
         missing or malformed value is rejected here so every process
         fails closed at startup rather than at the first session that
         derives an address. Mirrors the strength the call sites enforce:
         the decoy account key folds into a BIP-32 derivation and needs at
-        least 16 bytes; the decoy and Liquid seeds are Fernet bundles
-        whose every comma-separated key must be a 44-char urlsafe-base64
+        least 16 bytes; the decoy seed is a Fernet bundle whose every comma-separated key must be a 44-char urlsafe-base64
         string decoding to 32 bytes.
         """
 
@@ -1720,18 +1669,6 @@ class Settings(BaseSettings):
                     "ANONYMIZE_DECOY_SEED_FERNET must be a comma-separated list of "
                     "44-char urlsafe-base64 Fernet keys when the decoy seed is enabled."
                 )
-
-        if self.anonymize_liquid_enabled and not _bundle_ok((self.anonymize_liquid_seed_fernet or "").strip()):
-            raise ValueError(
-                "ANONYMIZE_LIQUID_SEED_FERNET must be a comma-separated list of "
-                "44-char urlsafe-base64 Fernet keys when the Liquid hop is enabled "
-                "(ANONYMIZE_LIQUID_ENABLED=true)."
-            )
-        if self.anonymize_liquid_seed_derivation_version not in (0, 1):
-            raise ValueError(
-                "ANONYMIZE_LIQUID_SEED_DERIVATION_VERSION must be 0 or 1; got "
-                f"{self.anonymize_liquid_seed_derivation_version}."
-            )
         return self
 
     @model_validator(mode="after")

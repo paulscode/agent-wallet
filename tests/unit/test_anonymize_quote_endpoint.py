@@ -669,7 +669,6 @@ async def test_quote_response_shape_is_stable(_quote_keyset) -> None:
         "min_executed_chunks_for_target_tier",
         "issued_at_unix_s",
         "ttl_s",
-        "uses_liquid",
     }
     assert fixed_keys.issubset(set(out.keys()))
     # The only optional fields that should appear on an LN-only quote

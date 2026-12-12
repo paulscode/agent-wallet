@@ -259,7 +259,7 @@ function pickBtcNetwork(name) {
  * Surface the final refund-tx hex out-of-band to the parent.
  *
  * The transport is ``BOLTZ_TX_OUT_FILE`` (a temp-file path the
- * anonymize wrapper exports) — same protocol as the Liquid scripts and
+ * anonymize wrapper exports), the same protocol as the other Boltz scripts and
  * robust against Node's own fd 3.
  */
 function maybeWriteFd3(hex) {

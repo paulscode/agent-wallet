@@ -25,7 +25,8 @@ tls.cert
 *.orig
 *~
 # First-run key/seed backups written next to .env by start.sh. These hold
-# the raw SECRET_KEY and Liquid seed in cleartext and must stay out of git.
+# the raw SECRET_KEY (and, from releases with the removed Liquid option, the
+# Liquid seed) in cleartext and must stay out of git.
 secret-key-backup-*.txt
 liquid-seed-backup-*.txt
 

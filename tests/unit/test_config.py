@@ -247,3 +247,36 @@ class TestDatabaseSslValidator:
     def test_sqlite_allowed(self):
         s = self._settings(DATABASE_URL="sqlite+aiosqlite://")
         assert s.database_require_ssl is False
+
+
+class TestTorSocksPortsRemovedListener:
+    """An .env from an older release lists the removed ``liquid`` Tor
+    listener. The parser drops it with one log line instead of failing,
+    so health does not show a dead listener."""
+
+    def _ports(self, raw: str) -> dict[str, int]:
+        from app.core.config import settings
+
+        with patch.object(settings, "anonymize_tor_socks_ports", raw):
+            return settings.anonymize_tor_socks_ports_dict
+
+    def test_default_has_no_removed_listener(self):
+        from app.core.config import Settings
+
+        default = Settings.model_fields["anonymize_tor_socks_ports"].default
+        assert "9052" not in default
+
+    def test_old_listener_dropped_from_comma_list(self, caplog):
+        import app.core.config as config_mod
+
+        with patch.object(config_mod, "_removed_tor_listener_logged", False):
+            with caplog.at_level("INFO", logger="app.core.config"):
+                ports = self._ports("boltz_submarine=9050,liquid=9052,chain_backend=9053")
+                again = self._ports("boltz_submarine=9050,liquid=9052,chain_backend=9053")
+        assert ports == {"boltz_submarine": 9050, "chain_backend": 9053}
+        assert again == ports
+        logged = [r for r in caplog.records if "removed listener" in r.getMessage()]
+        assert len(logged) == 1
+
+    def test_old_listener_dropped_from_json(self):
+        assert self._ports('{"boltz_reverse": 9051, "liquid": 9052}') == {"boltz_reverse": 9051}

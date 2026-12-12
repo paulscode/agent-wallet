@@ -17,7 +17,7 @@ Per BIP-353:
 Threat-model constraints from:
 
 * Lookups go over a **dedicated** SOCKS listener (``bip353_dns``),
-  never shared with Boltz / Liquid / chain-backend traffic.
+  never shared with Boltz / chain-backend traffic.
 * The DoH provider must not log; default
   ``ANONYMIZE_BIP353_DOH_ENDPOINT=https://dns.mullvad.net/dns-query``
   is non-logging by stated policy. Other providers (Quad9) are

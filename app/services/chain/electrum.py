@@ -155,7 +155,7 @@ class ElectrumClient:
         self._tip_lock = asyncio.Lock()
 
         # Reconnect-log throttling. The supervisor retries forever
-        # while the backend (e.g. electrs-liquid during Liquid IBD)
+        # while the backend (e.g. an indexer during its initial sync)
         # is unreachable, which would otherwise emit two log lines
         # every ~30s indefinitely and bury other diagnostics. We
         # log the *first* failure of a streak at WARNING, identical
@@ -488,7 +488,7 @@ class ElectrumClient:
         # First attempt of a streak logs at INFO; subsequent retries
         # while the backend is unreachable are demoted to DEBUG so
         # the supervisor doesn't spam two log lines per ~30s during
-        # extended outages (e.g. electrs-liquid during Liquid IBD).
+        # extended outages (e.g. an indexer during its initial sync).
         connect_log = logger.info if self._consecutive_failures == 0 else logger.debug
         connect_log(
             "electrum: connecting to %s://%s:%d",

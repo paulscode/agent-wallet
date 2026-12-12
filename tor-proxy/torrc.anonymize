@@ -1,6 +1,7 @@
 # Tor configuration for the anonymize-only pool (split mode).
 #
-# Eight SOCKS5 listeners on 9050-9057 — one per anonymize call site.
+# Seven SOCKS5 listeners on 9050-9051 and 9053-9057, one per anonymize
+# call site (9052 is unused; it belonged to the removed Liquid option).
 # Independent guard set + DataDirectory from the LND pool, so a
 # wedge on this side doesn't affect LND circuits and vice versa.
 # This is the file the tor-anonymize container loads when the
@@ -9,7 +10,6 @@
 # Listener layout (same as the unified torrc):
 #   9050 — boltz_submarine
 #   9051 — boltz_reverse
-#   9052 — liquid
 #   9053 — chain_backend
 #   9054 — bip353_dns
 #   9055 — quote_cache_refresh
@@ -31,7 +31,6 @@ SocksPolicy reject *
 
 SocksPort 0.0.0.0:9050 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9051 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
-SocksPort 0.0.0.0:9052 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9053 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9054 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9055 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
@@ -50,7 +49,7 @@ MaxCircuitDirtiness 600
 
 # LongLivedPorts. Less critical here than on the LND pool
 # (anonymize traffic is request/response with shorter natural
-# lifetimes) but still useful for the liquid hop's longer streams.
+# lifetimes) but still useful for longer-lived streams.
 LongLivedPorts 21,22,706,1863,5050,5190,5222,5223,6523,6667,6697,8080,8332,8333,8334,9735
 
 # Scrub onion addresses + peer fingerprints from notice

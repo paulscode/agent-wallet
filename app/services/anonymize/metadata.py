@@ -42,7 +42,6 @@ ANONYMIZE_RUNTIME_STATE_KEYS: frozenset[str] = frozenset(
         # listener class plus the aggregate.
         "circuit_rebuild_bucket:listener=boltz_submarine",
         "circuit_rebuild_bucket:listener=boltz_reverse",
-        "circuit_rebuild_bucket:listener=liquid",
         "circuit_rebuild_bucket:listener=chain_backend",
         "circuit_rebuild_bucket:listener=bip353_dns",
         "circuit_rebuild_bucket:listener=quote_cache_refresh",

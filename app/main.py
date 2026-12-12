@@ -588,71 +588,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
     except Exception as e:  # noqa: BLE001
         logger.warning("BOLT 12 invreq reconciliation failed: %s", e)
 
-    # Liquid fee-oracle refresh task. Polls the
-    # backend on the configured cadence so quote-time reads are
-    # cache-only with no per-quote egress. Only fires when the Liquid
-    # hop is enabled; otherwise the cache stays empty and quotes that
-    # try to use it surface ``no_cache`` (the safe-side ceiling).
-    _liquid_fee_oracle_task: asyncio.Task[None] | None = None
-    try:
-        from app.services.anonymize.hops.liquid import is_liquid_hop_enabled
-    except Exception:  # noqa: BLE001
-        is_liquid_hop_enabled = lambda: False  # type: ignore[assignment]  # noqa: E731  # one-line import-fallback shim
-    if is_liquid_hop_enabled():
-        try:
-            from app.services.anonymize.hop_dispatcher import (
-                build_default_liquid_hop_deps,
-            )
-            from app.services.anonymize.liquid_fee_oracle import (
-                get_liquid_fee_oracle,
-            )
-
-            # Pull the same deps the dispatcher caches so the oracle
-            # and the hop body share one ElectrumClient connection.
-            _liquid_deps = build_default_liquid_hop_deps()
-            if _liquid_deps is not None:
-                # The deps' backend is the same instance the dispatcher
-                # uses; pluck it out via a fresh build_default call.
-                # The cache is the dict-shaped LiquidHopDeps; the
-                # backend isn't directly exposed there, so we rebuild
-                # an ElectrumLiquidBackend dedicated to the oracle.
-                # Construction is cheap (no socket open until first
-                # call), so the duplicate is fine.
-                from app.services.anonymize.liquid_backend import (
-                    ElectrumLiquidBackend,
-                )
-                from app.services.chain.electrum import ElectrumClient
-
-                _oracle_client = ElectrumClient(settings.anonymize_liquid_electrum_url)
-                _oracle_backend = ElectrumLiquidBackend(_oracle_client)
-                _oracle = get_liquid_fee_oracle(_oracle_backend)
-
-                _oracle_interval = max(30, int(settings.anonymize_liquid_fee_rate_cache_ttl_s))
-
-                async def _liquid_fee_oracle_refresh_loop() -> None:
-                    while True:
-                        try:
-                            await _oracle.refresh()
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                "liquid fee-oracle refresh failed: %s",
-                                exc,
-                            )
-                        try:
-                            await asyncio.sleep(_oracle_interval)
-                        except asyncio.CancelledError:
-                            return
-
-                _liquid_fee_oracle_task = asyncio.create_task(
-                    _liquid_fee_oracle_refresh_loop(),
-                    name="liquid-fee-oracle-refresh",
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "liquid fee-oracle task not started: %s",
-                exc,
-            )
-
     # Periodic HTTP-client recycle. Cycles upstream clients on
     # a fixed interval so leaked sockets / stale TLS sessions /
     # connection-pool wedges get forcibly cleaned. Circuit breakers
@@ -869,14 +804,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
         _recycle_task.cancel()
         try:
             await _recycle_task
-        except (asyncio.CancelledError, Exception):
-            pass
-
-    # Cancel the Liquid fee-oracle refresh loop.
-    if _liquid_fee_oracle_task is not None:
-        _liquid_fee_oracle_task.cancel()
-        try:
-            await _liquid_fee_oracle_task
         except (asyncio.CancelledError, Exception):
             pass
 

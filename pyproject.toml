@@ -34,11 +34,6 @@ dependencies = [
     "protobuf>=4.25,<7.0",
     "coincurve>=20,<22",
     "dnspython>=2.9.2,<3.0",
-    # Liquid Confidential Transactions support (Liquid hop). Provides
-    # Pedersen commitments, rangeproofs, surjection proofs, SLIP-77
-    # master blinding key derivation, and Elements/Liquid tx
-    # serialisation. Authored by Blockstream; bundles libsecp256k1-zkp.
-    "wallycore>=1.5.0,<2.0",
     # Security floors for transitive deps (request-path / crypto chain).
     # pip-audit-flagged advisories require at least these versions.
     "starlette>=1.3.1",
@@ -92,16 +87,8 @@ asyncio_mode = "auto"
 # Explicit, as newer pytest-asyncio warns when it is unset (an error here).
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-# The -W flag below also suppresses the swigvarlink warning at
-# interpreter shutdown (after pytest's own filterwarnings have stopped
-# applying); the in-session filter below is kept for symmetry.
-addopts = ["-W", "ignore:builtin type swigvarlink:DeprecationWarning"]
 filterwarnings = [
     "error",
-    # wallycore (SWIG-wrapped Libwally) emits this at interpreter
-    # shutdown on Python 3.12+. Upstream SWIG fix tracked at
-    # https://github.com/swig/swig/issues/2659 — nothing for us to fix.
-    "ignore:builtin type swigvarlink has no __module__ attribute:DeprecationWarning",
     # Cross-test event-loop pollution: some pytest-asyncio tests
     # leave background tasks pinned to an event loop that's then
     # destroyed by pytest's teardown, surfacing as
@@ -221,7 +208,3 @@ ignore_errors = true
 module = ["grpc", "grpc.aio"]
 ignore_missing_imports = true
 
-[[tool.mypy.overrides]]
-# wallycore (Blockstream libwally) ships no type stubs / py.typed marker.
-module = ["wallycore"]
-ignore_missing_imports = true

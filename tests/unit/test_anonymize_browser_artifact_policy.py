@@ -198,19 +198,6 @@ def test_step1_form_is_merged_braiins_style() -> None:
     assert "<!-- Step 3: review -->" not in block
 
 
-def test_step1_liquid_toggle_above_source_picker() -> None:
-    """The Liquid hop opt-in renders ABOVE the 'Where should the
-    sats come from?' source picker — placement is a deliberate UX
-    call so users see the advanced privacy switch before they
-    commit to a source kind."""
-    block = _anonymize_tab_block()
-    liquid_idx = block.find("'liquid-route'")
-    source_label_idx = block.find("Where should the sats come from?")
-    assert liquid_idx > 0
-    assert source_label_idx > 0
-    assert liquid_idx < source_label_idx, "Liquid hop toggle should render above the source picker"
-
-
 def test_dashboard_js_exposes_merged_form_helpers() -> None:
     """The new merged-form Step 1 relies on a handful of JS helpers
     that the template references; pin them so a refactor that
@@ -422,7 +409,7 @@ def test_wizard_banner_predicate_gates_on_onchain_source() -> None:
 
 def test_quote_fetch_skips_when_destination_empty() -> None:
     """The form-first rework auto-triggers ``anonymizeFetchQuote`` on
-    source-kind / amount / Liquid-toggle changes. If the user hasn't
+    source-kind / amount changes. If the user hasn't
     typed a destination yet, the server returns an opaque 422 and the
     UI would surface a misleading "preview failed" error. The fetch
     helper MUST silently bail when the destination is empty."""

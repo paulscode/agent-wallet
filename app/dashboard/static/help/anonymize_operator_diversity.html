@@ -128,7 +128,7 @@
     offers single-operator Boltz at the cost of capping the tier at
     <code>moderate</code>. All other privacy defenses — Tor stream
     isolation, amount binning, MPP fragmentation, randomized
-    inter-leg delay, optional Liquid hop — apply on every session
+    inter-leg delay: apply on every session
     regardless of the operator pair.
   </p>
 </div>
@@ -198,11 +198,6 @@
       <td>MPP fragmentation</td>
       <td>Lightning payments are split across paths, weakening any
         "this LN node paid me" signal.</td>
-    </tr>
-    <tr>
-      <td>Liquid round-trip hop</td>
-      <td>Interposes a Confidential-Transactions-blinded L-BTC dwell
-        between the two legs (when enabled).</td>
     </tr>
   </tbody>
 </table>

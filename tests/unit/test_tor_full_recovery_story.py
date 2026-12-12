@@ -5,8 +5,8 @@ This test ties together today's three layers of recovery and pins
 the contract that each layer holds up its end:
 
   Layer 1 (today's patches): `Connection failed:` keeps state
-    recoverable (BoltzSwap stays in PAYING_INVOICE / Liquid hop
-    returns noop / reverse hop returns noop).
+    recoverable (BoltzSwap stays in PAYING_INVOICE / reverse hop
+    returns noop).
   Layer 2 (watchdog): notices the Tor breaker open, fires NEWNYM
     after the in-flight check passes. State invalidation hooks
     fire.

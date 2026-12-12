@@ -67,7 +67,7 @@ def backend_configured(monkeypatch):
     monkeypatch.setattr(
         settings,
         "anonymize_tor_socks_ports",
-        "boltz_submarine=9050,boltz_reverse=9051,liquid=9052,"
+        "boltz_submarine=9050,boltz_reverse=9051,"
         "chain_backend=9053,bip353_dns=9054,quote_cache_refresh=9055,"
         "chain_backend_general=9056,chain_backend_anonymize=9057",
     )

@@ -80,7 +80,6 @@ _TRANSITIONS: dict[str, frozenset[str]] = {
             AnonymizeStatus.REFUNDING.value,
             AnonymizeStatus.FAILED.value,
             AnonymizeStatus.AWAITING_RECONCILIATION.value,
-            AnonymizeStatus.AWAITING_LIQUID_DWELL.value,
         }
     ),
     AnonymizeStatus.EXITING.value: frozenset(
@@ -122,14 +121,11 @@ _TRANSITIONS: dict[str, frozenset[str]] = {
             AnonymizeStatus.FAILED.value,
         }
     ),
+    # Historical status of the removed Liquid option. Never produced;
+    # an old row may only be failed (migration 053 already does that).
     AnonymizeStatus.AWAITING_LIQUID_DWELL.value: frozenset(
         {
-            AnonymizeStatus.HOPPING.value,
-            AnonymizeStatus.DELAYING.value,
-            AnonymizeStatus.EXITING.value,
-            AnonymizeStatus.REFUNDING.value,
             AnonymizeStatus.FAILED.value,
-            AnonymizeStatus.AWAITING_RECONCILIATION.value,
         }
     ),
     AnonymizeStatus.REFUNDING.value: frozenset(

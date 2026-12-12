@@ -2126,7 +2126,7 @@ class BoltzSwapService:
             # via our claim. If Boltz refunded the on-chain lockup it
             # means the preimage was never revealed, Boltz cannot
             # settle the hold invoice, and LND will auto-cancel the
-            # in-flight HTLC. The user's LN sats stay liquid; no
+            # in-flight HTLC. The user's LN sats stay put; no
             # action required.
             swap.error_message = (
                 "Boltz refunded the on-chain lockup. The on-chain leg "

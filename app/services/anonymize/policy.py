@@ -103,9 +103,6 @@ def score(pipeline: Pipeline, env: PipelineEnv) -> ScoreReport:
     if any(h.kind == "priv_channel" for h in pipeline.hops):
         points += 2
         breakdown.append("hop: priv_channel +2")
-    if any(h.kind == "liquid" for h in pipeline.hops):
-        points += 3
-        breakdown.append("hop: liquid +3")
 
     # ── timing ──────────────────────────────────────────────────
     if pipeline.delay_policy.min_seconds >= 3600:
@@ -134,9 +131,13 @@ def score(pipeline: Pipeline, env: PipelineEnv) -> ScoreReport:
     if env.has_onchain_source and not env.distinct_operators:
         cap = min_tier(cap, "moderate")
         notes.append("on-chain source without distinct operators is capped at `moderate`")
-    if env.has_onchain_source and not any(h.kind == "liquid" for h in pipeline.hops):
+    if env.has_onchain_source:
         cap = min_tier(cap, "moderate")
-        notes.append("on-chain source without a Liquid round-trip is capped at `moderate`")
+        notes.append(
+            "on-chain entry and exit cap at `moderate`: an on-chain entry and exit are the "
+            "same amount bin within a few days. Anyone who sees both can narrow your session "
+            "to the other sessions of that size in that window."
+        )
     if not env.amount_is_binned:
         cap = min_tier(cap, "weak")
         notes.append("un-binned amounts are capped at `weak`")

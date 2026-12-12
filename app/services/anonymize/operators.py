@@ -43,15 +43,6 @@ class OperatorEntry:
     attested_min_24h_volume_satoshis: int = 0
     clearnet_fallback: str | None = None  # informational only
     last_audit_date: str | None = None
-    # Optional capability declaration — set of Boltz chain-swap pair
-    # ids (e.g. ``"BTC/LBTC"``) the operator advertises. When EMPTY
-    # the loader treats the operator as a capability-undeclared
-    # legacy registry entry; the Liquid-leg selector falls back to
-    # registry-inclusion as implicit capability so older signed
-    # registries keep working without re-signing. Populate this
-    # field at the next signing rotation to make capability gating
-    # authoritative.
-    chain_swap_pairs: tuple[str, ...] = ()
 
 
 # documented Boltz create-swap fields. The set is conservative
@@ -179,11 +170,6 @@ def load_operator_registry(
         if not isinstance(item, dict):
             raise RegistryLoadError(f"{p}[{i}]: entry is not an object")
         try:
-            raw_pairs = item.get("chain_swap_pairs") or ()
-            if isinstance(raw_pairs, str):
-                # Tolerate a single string for forward-compat.
-                raw_pairs = (raw_pairs,)
-            chain_swap_pairs = tuple(str(p).strip() for p in raw_pairs if str(p).strip())
             entry = OperatorEntry(
                 operator_id=item["operator_id"],
                 onion=item["onion"],
@@ -191,7 +177,6 @@ def load_operator_registry(
                 attested_min_24h_volume_satoshis=int(item.get("attested_min_24h_volume_satoshis", 0)),
                 clearnet_fallback=item.get("clearnet_fallback"),
                 last_audit_date=item.get("last_audit_date"),
-                chain_swap_pairs=chain_swap_pairs,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise RegistryLoadError(f"{p}[{i}]: malformed entry ({exc})") from exc
@@ -334,168 +319,6 @@ def resolve_reverse_leg_url(prefer_onion: bool = True) -> str:
     if settings.boltz_reverse_api_url:
         return settings.boltz_reverse_api_url
     return settings.boltz_api_url
-
-
-# ── Liquid-leg operator selection ────────────────────────────────
-
-# Pair id Boltz advertises for the LN↔L-BTC chain-swap on the
-# public ``/v2/pairs/chain`` endpoint. Operators that declare this
-# in ``chain_swap_pairs`` are eligible for the Liquid hop.
-LIQUID_CHAIN_SWAP_PAIR: str = "BTC/LBTC"
-
-
-def _operator_supports_liquid_chain_swap(entry: "OperatorEntry") -> bool:
-    """True iff ``entry`` advertises L-BTC chain-swap support.
-
-    Backwards-compat: an empty ``chain_swap_pairs`` tuple means the
-    registry entry pre-dates the capability-declaration schema. In
-    that case we fall back to registry-inclusion as implicit support
-    so older signed registries don't need an immediate re-sign just
-    to use the Liquid hop. Populate the field at the next signing
-    rotation to make gating authoritative.
-    """
-    if not entry.chain_swap_pairs:
-        return True
-    return LIQUID_CHAIN_SWAP_PAIR in entry.chain_swap_pairs
-
-
-def _sort_key_liquid_candidate(entry: "OperatorEntry") -> tuple[int, str, int]:
-    """Same ordering policy as
-    :func:`operator_selection._sort_key_last_audit` — most-recently-
-    audited first, then by attested 24h volume descending. Inlined
-    here to avoid the cross-module import; the two helpers MUST
-    return equivalent rankings for the same input.
-    """
-    raw = (entry.last_audit_date or "").strip()
-    if not raw:
-        date_key: tuple[int, str] = (1, "")
-    else:
-        flipped = "".join(str(9 - int(ch)) if ch.isdigit() else ch for ch in raw)
-        date_key = (0, flipped)
-    return (
-        date_key[0],
-        date_key[1],
-        -int(entry.attested_min_24h_volume_satoshis or 0),
-    )
-
-
-@dataclass(frozen=True)
-class LiquidLegSelection:
-    """Resolved (LN→L-BTC, L-BTC→LN) operator pair for the Liquid hop.
-
-    The two operator slots MAY collide on ``boltz-canonical`` when
-    only one Liquid-capable operator is in the registry (or when
-    one of the env-pin overrides points at the canonical URL); the
-    caller chooses whether to refuse the session or accept reduced
-    diversity. The default in :func:`build_default_liquid_hop_deps`
-    is to log a warning and proceed — the Liquid hop is opt-in and
-    the operator who chose to enable it is presumed to accept the
-    minimum-diversity deployment.
-    """
-
-    ln_to_lbtc_url: str
-    lbtc_to_ln_url: str
-    ln_to_lbtc_operator_id: str | None
-    lbtc_to_ln_operator_id: str | None
-    legs_distinct: bool
-
-
-def select_liquid_leg_urls(
-    registry: list["OperatorEntry"] | None = None,
-) -> LiquidLegSelection:
-    """Pick (LN→L-BTC, L-BTC→LN) Boltz operators for the Liquid hop.
-
-    Policy mirrors :func:`operator_selection._compute_chain` for the
-    LN↔on-chain swap chain:
-
-    * **LN→L-BTC** (reverse-analog — the leg that lands in the
-      L-BTC dwell pool whose anonymity set dominates the hop's
-      privacy gain): prefer ``boltz-canonical`` (largest L-BTC
-      mempool throughput).
-    * **L-BTC→LN** (submarine-analog): prefer the
-      most-recently-audited non-canonical operator by attested 24h
-      volume desc, then the next, then fall back to
-      ``boltz-canonical`` when no diverse operator is available.
-
-    Env overrides win over registry resolution:
-
-    * ``BOLTZ_CHAIN_LN_TO_LBTC_API_URL`` pins the reverse-analog leg.
-    * ``BOLTZ_CHAIN_LBTC_TO_LN_API_URL`` pins the submarine-analog leg.
-
-    Returns a :class:`LiquidLegSelection` whose URL fields are
-    guaranteed non-empty. Raises :class:`RuntimeError` when no URL
-    can be resolved (registry empty AND env unset) — the caller
-    surfaces that to the operator at startup.
-    """
-    env_ln_to_lbtc = (settings.boltz_chain_ln_to_lbtc_api_url or "").strip()
-    env_lbtc_to_ln = (settings.boltz_chain_lbtc_to_ln_api_url or "").strip()
-
-    if registry is None:
-        try:
-            registry = load_signed_operator_registry()
-        except Exception:  # noqa: BLE001 — env-only deployments
-            registry = []
-
-    eligible = [e for e in registry if _operator_supports_liquid_chain_swap(e)]
-
-    # Reverse-analog leg (LN→L-BTC). Prefer the env pin, then the
-    # canonical Boltz entry, then the highest-ranked eligible
-    # operator (which usually is canonical anyway).
-    ln_to_lbtc_url = env_ln_to_lbtc
-    ln_to_lbtc_op: str | None = None
-    if not ln_to_lbtc_url:
-        canonical = next(
-            (e for e in eligible if e.operator_id == "boltz-canonical"),
-            None,
-        )
-        if canonical is not None:
-            ln_to_lbtc_url = canonical.onion
-            ln_to_lbtc_op = canonical.operator_id
-        elif eligible:
-            top = sorted(eligible, key=_sort_key_liquid_candidate)[0]
-            ln_to_lbtc_url = top.onion
-            ln_to_lbtc_op = top.operator_id
-
-    # Submarine-analog leg (L-BTC→LN). Prefer the env pin, then the
-    # highest-ranked non-canonical operator (Middleway → Eldamar),
-    # then canonical as last resort.
-    lbtc_to_ln_url = env_lbtc_to_ln
-    lbtc_to_ln_op: str | None = None
-    if not lbtc_to_ln_url:
-        non_canonical = sorted(
-            [e for e in eligible if e.operator_id != "boltz-canonical"],
-            key=_sort_key_liquid_candidate,
-        )
-        if non_canonical:
-            top = non_canonical[0]
-            lbtc_to_ln_url = top.onion
-            lbtc_to_ln_op = top.operator_id
-        else:
-            canonical = next(
-                (e for e in eligible if e.operator_id == "boltz-canonical"),
-                None,
-            )
-            if canonical is not None:
-                lbtc_to_ln_url = canonical.onion
-                lbtc_to_ln_op = canonical.operator_id
-
-    if not ln_to_lbtc_url or not lbtc_to_ln_url:
-        raise RuntimeError(
-            "select_liquid_leg_urls: no Liquid chain-swap operator "
-            "URL available. Either populate the signed operator "
-            "registry with a Liquid-capable entry, or set "
-            "BOLTZ_CHAIN_LN_TO_LBTC_API_URL and "
-            "BOLTZ_CHAIN_LBTC_TO_LN_API_URL as explicit overrides."
-        )
-
-    legs_distinct = canonicalize_operator_url(ln_to_lbtc_url) != canonicalize_operator_url(lbtc_to_ln_url)
-    return LiquidLegSelection(
-        ln_to_lbtc_url=ln_to_lbtc_url,
-        lbtc_to_ln_url=lbtc_to_ln_url,
-        ln_to_lbtc_operator_id=ln_to_lbtc_op,
-        lbtc_to_ln_operator_id=lbtc_to_ln_op,
-        legs_distinct=legs_distinct,
-    )
 
 
 def assert_distinct_leg_urls_configured() -> None:
@@ -1168,8 +991,6 @@ def assert_url_pair_distinct(submarine_url: str, reverse_url: str) -> None:
 
 
 __all__ = [
-    "LIQUID_CHAIN_SWAP_PAIR",
-    "LiquidLegSelection",
     "OperatorEntry",
     "RegistryLoadError",
     "RegistrySignatureError",
@@ -1185,7 +1006,6 @@ __all__ = [
     "resolve_operator_url_from_registry",
     "resolve_submarine_leg_url",
     "resolve_reverse_leg_url",
-    "select_liquid_leg_urls",
     "assert_distinct_leg_urls_configured",
     "has_distinct_legs_configured",
 ]

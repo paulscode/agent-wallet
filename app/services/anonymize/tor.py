@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Per-call-site Tor SOCKS listener resolution + control-port helpers.
 
-Every call site (boltz_submarine, boltz_reverse, liquid,
+Every call site (boltz_submarine, boltz_reverse,
 chain_backend, bip353_dns, quote_cache_refresh) is bound to its own
 SOCKS listener so circuits cannot be shared across call sites.
 

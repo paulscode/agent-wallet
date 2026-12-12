@@ -18,7 +18,6 @@ on-chain self-source path.
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,11 +27,6 @@ from app.models.anonymize_session import AnonymizeSession
 from .hops.bolt12_pay import (
     Bolt12PayHopDeps,
     execute_bolt12_pay_hop_step,
-)
-from .hops.liquid import (
-    LiquidHopDeps,
-    execute_liquid_hop_step,
-    is_liquid_hop_enabled,
 )
 from .hops.ln_self_pay import (
     LnSelfPayHopDeps,
@@ -907,239 +901,6 @@ def build_default_priv_channel_hop_deps() -> PrivChannelHopDeps:
     )
 
 
-def build_default_liquid_hop_deps() -> LiquidHopDeps | None:
-    """Bind the production adapters for the Liquid round-trip hop.
-
-    Returns ``None`` when the Liquid hop is disabled
-    (``ANONYMIZE_LIQUID_ENABLED=false``, the default) — callers
-    must skip the Liquid path in that case. Returns a fully-wired
-    :class:`LiquidHopDeps` instance when enabled, composing against:
-
-    * :class:`ElectrumLiquidBackend` over an
-      :class:`ElectrumClient` configured for
-      ``ANONYMIZE_LIQUID_ELECTRUM_URL``.
-    * Two :class:`LiquidSwapClient` instances — one per leg.
-      The LN→L-BTC client targets the reverse-analog operator (by
-      default ``boltz-canonical``, since the L-BTC dwell output
-      benefits from the largest mempool anonymity set). The L-BTC→LN
-      client targets the submarine-analog operator (the
-      most-recently-audited non-canonical Liquid-capable operator,
-      with canonical as last-resort fallback). Both are resolved by
-      :func:`operators.select_liquid_leg_urls`, which honours
-      ``BOLTZ_CHAIN_LN_TO_LBTC_API_URL`` /
-      ``BOLTZ_CHAIN_LBTC_TO_LN_API_URL`` as optional per-leg
-      pin-overrides.
-    * LND-side adapters wired against the wallet's ``lnd_service``.
-    * SLIP-77 master blinding key derived from
-      ``ANONYMIZE_LIQUID_SEED_FERNET``.
-
-    The factory caches its result module-locally so the
-    ``ElectrumClient`` connection + ``swap_state`` map are stable
-    across dispatcher calls within a single process.
-    """
-    from app.core.config import settings as _settings
-
-    if not is_liquid_hop_enabled():
-        return None
-
-    global _LIQUID_HOP_DEPS_CACHE
-    cached = _LIQUID_HOP_DEPS_CACHE
-    if cached is not None:
-        return cached
-
-    from app.services.chain.electrum import ElectrumClient
-
-    from .liquid_backend import ElectrumLiquidBackend
-    from .liquid_hop_adapters import build_liquid_hop_deps
-    from .liquid_seed import (
-        load_liquid_master_blinding_key,
-        resolve_liquid_btc_asset_id,
-        resolve_liquid_network,
-    )
-    from .liquid_swap import LiquidSwapClient
-
-    electrum_url_raw = (_settings.anonymize_liquid_electrum_url or "").strip()
-    if not electrum_url_raw:
-        raise RuntimeError("ANONYMIZE_LIQUID_ELECTRUM_URL must be set when ANONYMIZE_LIQUID_ENABLED=true")
-    master_key = load_liquid_master_blinding_key()
-    if master_key is None:
-        raise RuntimeError("ANONYMIZE_LIQUID_SEED_FERNET must be set when ANONYMIZE_LIQUID_ENABLED=true")
-    asset_id = resolve_liquid_btc_asset_id()
-    network = resolve_liquid_network()
-
-    client = ElectrumClient(electrum_url_raw)
-    backend = ElectrumLiquidBackend(client)
-
-    # Per-leg operator selection — mirrors the LN↔on-chain leg-picking
-    # policy in operator_selection._compute_chain: canonical Boltz on
-    # the high-anonymity-set leg (LN→L-BTC, where the L-BTC dwell
-    # output joins the largest mempool), alt operator (Middleway →
-    # Eldamar fallback) on the submarine-analog leg (L-BTC→LN).
-    # ``BOLTZ_CHAIN_LN_TO_LBTC_API_URL`` / ``BOLTZ_CHAIN_LBTC_TO_LN_API_URL``
-    # remain as explicit pin-overrides; empty values fall through to
-    # registry-driven selection.
-    from .operators import select_liquid_leg_urls
-
-    try:
-        legs = select_liquid_leg_urls()
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f"Liquid hop enabled but no chain-swap operator URL is "
-            f"available: {exc}. Populate the signed operator registry "
-            f"or set BOLTZ_CHAIN_LN_TO_LBTC_API_URL + "
-            f"BOLTZ_CHAIN_LBTC_TO_LN_API_URL."
-        ) from exc
-
-    # Audit-trail emission: forensic record of which operator IDs
-    # this process bound for each Liquid leg on first dispatch.
-    # Surfaced as a structured log event so SIEM forwarders and
-    # operators tailing logs can correlate per-session swap activity
-    # back to the operator-pair selection that produced it. Emitted
-    # once per cache fill (i.e. once per process lifetime in steady
-    # state); the cache reset hook re-emits it on the next call.
-    from .metadata import ANONYMIZE_LOGGER_NAME as _ANL
-
-    logging.getLogger(_ANL).info(
-        "anonymize_liquid_operators_selected ln_to_lbtc=%s lbtc_to_ln=%s legs_distinct=%s",
-        legs.ln_to_lbtc_operator_id or legs.ln_to_lbtc_url,
-        legs.lbtc_to_ln_operator_id or legs.lbtc_to_ln_url,
-        legs.legs_distinct,
-    )
-
-    if not legs.legs_distinct:
-        # Diagnostic warning: both legs collapsed to the same operator
-        # (single-operator-Liquid deployment). The hop still works but
-        # the inter-leg unlinkability the registry split is designed
-        # to provide is forfeit. Operators can either accept this
-        # (smaller-deployment Liquid is opt-in) or add a second
-        # Liquid-capable operator to the registry.
-        from .metadata import ANONYMIZE_LOGGER_NAME as _ANL
-
-        logging.getLogger(_ANL).warning(
-            "liquid-hop: both chain-swap legs target the same operator "
-            "(ln_to_lbtc=%s, lbtc_to_ln=%s); inter-leg unlinkability "
-            "is reduced",
-            legs.ln_to_lbtc_operator_id or legs.ln_to_lbtc_url,
-            legs.lbtc_to_ln_operator_id or legs.lbtc_to_ln_url,
-        )
-
-    swap_client = LiquidSwapClient(base_url=legs.ln_to_lbtc_url)
-    submarine_swap_client = LiquidSwapClient(base_url=legs.lbtc_to_ln_url) if legs.legs_distinct else swap_client
-
-    # LN-side adapters — thin shims over the wallet's lnd_service so
-    # the hop body doesn't drag in the full service module.
-    async def _lnd_send_payment(
-        *,
-        payment_request: str,
-        amount_sat: int,
-    ) -> tuple[Any, str | None]:
-        from app.services.lnd_service import lnd_service
-
-        try:
-            # The amount is encoded in the BOLT11 ``payment_request``;
-            # ``send_payment_v2`` doesn't accept a separate amount
-            # kwarg. (We keep ``amount_sat`` on the adapter signature
-            # for parity with the Liquid swap-state book-keeping that
-            # the caller threads through.) ``_=amount_sat`` is here
-            # only to flag that we're intentionally discarding the
-            # argument.
-            _ = amount_sat
-            result = await lnd_service.send_payment_v2(
-                payment_request=payment_request,
-            )
-            return result, None
-        except Exception as exc:  # noqa: BLE001
-            return None, f"lnd_send_payment failed: {exc}"
-
-    # Shared between the create + observe adapters so the observer
-    # can pull the wallet-minted invoice's ``payment_hash`` keyed by
-    # the Boltz swap id the hop body persists in ``pipeline_json``.
-    swap_state: dict[str, dict[str, Any]] = {}
-
-    async def _lnd_observe_invoice_settled(
-        *,
-        swap_id: str,
-        session_id: Any,
-    ) -> tuple[bool, str | None]:
-        """Resolve the L-BTC→LN settlement by looking up our invoice.
-
-        The L-BTC→LN create adapter stashes the wallet-minted
-        invoice's ``payment_hash_hex`` in ``swap_state[swap_id]``.
-        Boltz pays that invoice once it claims the wallet's L-BTC
-        lockup; LND's ``lookup_invoice`` reflects the settlement.
-        """
-        from app.services.lnd_service import lnd_service
-
-        _ = session_id
-        if not swap_id:
-            return False, "missing swap_id"
-        state = swap_state.get(str(swap_id))
-        if state is None:
-            return False, f"no per-swap state for {swap_id!r}"
-        payment_hash_hex = str(state.get("payment_hash_hex") or "")
-        if not payment_hash_hex:
-            return False, "no payment_hash recorded for swap"
-        try:
-            info, err = await lnd_service.lookup_invoice(payment_hash_hex)
-        except Exception as exc:  # noqa: BLE001
-            return False, f"lookup_invoice failed: {exc}"
-        if err is not None or info is None:
-            return False, err or "lookup_invoice returned no invoice"
-        # LND's ``InvoiceInfo.settled`` is True only after the
-        # routed payment has been claimed via the preimage reveal.
-        settled = info.get("settled") if isinstance(info, dict) else getattr(info, "settled", False)
-        return bool(settled), None
-
-    async def _lnd_create_invoice(
-        *,
-        amount_sat: int,
-        memo: str,
-    ) -> tuple[Any, str | None]:
-        from app.services.lnd_service import lnd_service
-
-        try:
-            result, err = await lnd_service.create_invoice(
-                amount_sats=int(amount_sat),
-                memo=str(memo),
-            )
-        except Exception as exc:  # noqa: BLE001
-            return None, f"lnd_create_invoice failed: {exc}"
-        if err is not None or result is None:
-            return None, err or "lnd_create_invoice returned no invoice"
-        # Translate LND's ``payment_request`` / ``r_hash`` to the
-        # adapter contract's ``bolt11`` / ``payment_hash``.
-        return {
-            "bolt11": result.get("payment_request"),
-            "payment_hash": result.get("r_hash"),
-        }, None
-
-    deps = build_liquid_hop_deps(
-        backend=backend,
-        swap_client=swap_client,
-        submarine_swap_client=submarine_swap_client,
-        lnd_send_payment=_lnd_send_payment,
-        lnd_observe_invoice_settled=_lnd_observe_invoice_settled,
-        lnd_create_invoice=_lnd_create_invoice,
-        master_blinding_key=master_key,
-        expected_asset_id=asset_id,
-        network=network,
-        swap_state=swap_state,
-        ln_to_lbtc_operator_id=legs.ln_to_lbtc_operator_id,
-        lbtc_to_ln_operator_id=legs.lbtc_to_ln_operator_id,
-    )
-    _LIQUID_HOP_DEPS_CACHE = deps
-    return deps
-
-
-def reset_default_liquid_hop_deps_cache() -> None:
-    """Reset the module-local cache; intended for tests + supervisor restarts."""
-    global _LIQUID_HOP_DEPS_CACHE
-    _LIQUID_HOP_DEPS_CACHE = None
-
-
-_LIQUID_HOP_DEPS_CACHE: "LiquidHopDeps | None" = None
-
-
 def build_default_bolt12_pay_hop_deps() -> Bolt12PayHopDeps:
     """Bind the production adapter for the BOLT 12-exit hop body.
 
@@ -1331,10 +1092,6 @@ def default_hop_step_fn() -> HopStepFn:
     """Return a hop-step fn bound to the production adapters.
 
     The fn dispatches by status + source kind:
-    * Status ``awaiting_liquid_dwell`` → Liquid hop body
-      (unambiguous; this status only exists for the Liquid hop).
-    * Status ``hopping`` + ``pipeline_json["uses_liquid"]`` set →
-      Liquid hop body for the LN→L-BTC and L-BTC→LN legs.
     * LN-self source (``funding`` / ``ln_holding``) → self-pay hop
       body, which fires the circular self-payment.
     * On-chain source (``sourcing`` / ``funding`` / ``ln_holding``)
@@ -1345,8 +1102,6 @@ def default_hop_step_fn() -> HopStepFn:
     submarine_deps = build_default_submarine_hop_deps()
     bolt12_pay_deps = build_default_bolt12_pay_hop_deps()
     ln_self_pay_deps = build_default_ln_self_pay_hop_deps()
-    # Liquid deps may be None when the hop is disabled (the default).
-    liquid_deps = build_default_liquid_hop_deps()
 
     async def _fn(db: AsyncSession, session: AnonymizeSession) -> Any:
         source_kind = (session.source_kind or "").lower()
@@ -1354,15 +1109,8 @@ def default_hop_step_fn() -> HopStepFn:
         is_ln_self = source_kind == "lightning-self"
         status = (session.status or "").lower()
         pj = session.pipeline_json or {}
-        uses_liquid = bool(pj.get("uses_liquid", False))
         exit_kind = ((pj.get("exit") or {}).get("kind") or "reverse").lower()
 
-        # Status awaiting_liquid_dwell is unambiguous — always Liquid.
-        if status == "awaiting_liquid_dwell" and liquid_deps is not None:
-            return await execute_liquid_hop_step(db, session, liquid_deps)
-        # Mid-pipeline Liquid leg: hopping status + uses_liquid marker.
-        if status == "hopping" and uses_liquid and liquid_deps is not None:
-            return await execute_liquid_hop_step(db, session, liquid_deps)
         # BOLT 12 exit. Only fires once the session has
         # reached EXITING; pre-exit hops (sourcing / funding /
         # ln_holding / hopping) still route through the standard
@@ -1395,10 +1143,8 @@ __all__ = [
     "HopStepFn",
     "build_default_bolt12_pay_hop_deps",
     "build_default_ln_self_pay_hop_deps",
-    "build_default_liquid_hop_deps",
     "build_default_priv_channel_hop_deps",
     "build_default_reverse_hop_deps",
     "build_default_submarine_hop_deps",
     "default_hop_step_fn",
-    "reset_default_liquid_hop_deps_cache",
 ]

@@ -93,16 +93,16 @@ async def test_round_robin_cursor_progresses_and_wraps() -> None:
         fake,
     ):
         visited: list[str] = []
-        # Default config has 8 listeners.
-        for _ in range(8):
+        # Default config has 7 listeners.
+        for _ in range(7):
             result = await probe_next_listener()
             assert result is not None
             visited.append(result.name)
-        # Wrap: 9th call must visit the same listener as the 1st.
-        result9 = await probe_next_listener()
+        # Wrap: 8th call must visit the same listener as the 1st.
+        result8 = await probe_next_listener()
 
-    assert len(set(visited)) == 8, f"round-robin must visit each listener exactly once per cycle, got: {visited}"
-    assert result9.name == visited[0], "cursor must wrap back to the first listener"
+    assert len(set(visited)) == 7, f"round-robin must visit each listener exactly once per cycle, got: {visited}"
+    assert result8.name == visited[0], "cursor must wrap back to the first listener"
 
 
 @pytest.mark.asyncio
@@ -140,12 +140,12 @@ async def test_snapshot_carries_ages_and_last_error() -> None:
             raise RuntimeError("connect timeout")
 
     with patch("httpx.AsyncClient", return_value=_Client()):
-        await probe_one_listener("liquid", 9052)
+        await probe_one_listener("chain_backend", 9053)
 
     snap = get_snapshot()
-    assert "liquid" in snap
-    entry = snap["liquid"]
-    assert entry["port"] == 9052
+    assert "chain_backend" in snap
+    entry = snap["chain_backend"]
+    assert entry["port"] == 9053
     assert entry["ok"] is False
     assert "connect timeout" in entry["last_error"]
     # Age was just measured; must be very small.

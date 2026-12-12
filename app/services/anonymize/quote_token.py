@@ -85,10 +85,6 @@ class QuoteTokenPayload:
     # item 7 OWASP bindings — defaulted so existing callers compile.
     cookie_subject_hmac: bytes = b""
     canonical_request_body_hash: bytes = b""
-    # Option C — bound into the token so a token issued for a
-    # Liquid-opt-in quote cannot be replayed against the LN-only path
-    # (and vice versa). Defaulted so existing callers compile.
-    uses_liquid: bool = False
     # Chain-walk
     # outcome the session-create handler emits into the per-session
     # audit row. Empty for LN-only quotes (no chain walk happens).
@@ -117,8 +113,6 @@ def canonical_quote_payload(p: QuoteTokenPayload) -> bytes:
         # Bind cookie subject + canonical body hash.
         "cookie_subject_hmac": base64.b64encode(p.cookie_subject_hmac).decode("ascii"),
         "canonical_request_body_hash": base64.b64encode(p.canonical_request_body_hash).decode("ascii"),
-        # Option C
-        "uses_liquid": bool(p.uses_liquid),
         # Chain-walk outcome (informational; bound to deny
         # post-hoc swap of the audit-row source attribution).
         "selection_source": str(p.selection_source or ""),

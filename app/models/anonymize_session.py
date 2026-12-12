@@ -39,7 +39,6 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
@@ -67,6 +66,10 @@ class AnonymizeStatus(str, enum.Enum):
     COMPLETED_WITH_REORG_UNCERTAINTY = "completed_with_reorg_uncertainty"
     AWAITING_RECONCILIATION = "awaiting_reconciliation"
     AWAITING_CHANNEL_CLOSE = "awaiting_channel_close"
+    # Historical only: the removed Liquid option defined this status but
+    # nothing ever moved a session into it. Migration 053 moves any such
+    # row to ``failed``; the value stays so old rows and audit records
+    # still parse. Never produced.
     AWAITING_LIQUID_DWELL = "awaiting_liquid_dwell"
     CANCELLED = "cancelled"
     REFUNDING = "refunding"
@@ -176,29 +179,9 @@ class AnonymizeSession(Base):
     reverse_swap_id: Mapped[Optional[UUID]] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     reverse_operator_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-    # Per-leg operator attribution for the Liquid round-trip hop.
-    # Unlike the non-Liquid path, Liquid swaps don't get BoltzSwap
-    # rows — state lives in ``pipeline_json`` + an in-process cache.
-    # These columns let recovery code answer "which operator handled
-    # leg N of this Liquid session" without re-deriving it from the
-    # process-cached ``LiquidLegSelection``. NULL on sessions that
-    # don't use the Liquid hop. No distinct-CHECK: single-operator
-    # Liquid deployments legitimately collapse both legs.
-    liquid_reverse_operator_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    liquid_submarine_operator_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-
     priv_channel_point: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     deposit_invoice_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     deposit_address: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-
-    # Per-session Liquid blinding-derivation index (Fernet-
-    # encrypted at-rest so a DB-snapshot adversary cannot enumerate
-    # Liquid hops by walking the index). Liquid hop only; NULL on
-    # sessions that don't use the Liquid hop.
-    liquid_blinding_seed_enc: Mapped[Optional[bytes]] = mapped_column(
-        LargeBinary,
-        nullable=True,
-    )
 
     # reuse-detection hash + key generation index.
     destination_address_blake2b_keyed: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
@@ -488,95 +471,6 @@ class AnonymizeQuoteTokenKeyGeneration(Base):
     )
 
 
-class LiquidResidualOutput(Base):
-    """Unspent L-BTC at a wallet-controlled address awaiting recovery.
-
-    Populated by the periodic ``scan_residual_liquid_balances``
-    task: it queries electrs-liquid for outputs at addresses
-    derived from the wallet's master Liquid blinding seed (via
-    SLIP-77) that are not associated with a still-active anonymize
-    session, and upserts each finding here. Recovery is via a
-    one-shot L-BTC->LN submarine swap (one swap per row for v1).
-
-    The row exists for the lifetime of the residual: even after
-    ``recovered_at`` is set, the row stays in-place so the operator
-    audit page can render the full history. The recovery banner
-    excludes rows with a non-NULL ``recovered_at`` OR
-    ``dust_acknowledged_at`` so swept and acknowledged-dust rows
-    stop nagging.
-
-    ``session_id`` is FK to ``anonymize_session.id`` with
-    ON DELETE SET NULL: retention purges the session row long
-    before the residual audit needs to retain it.
-    """
-
-    __tablename__ = "liquid_residual_outputs"
-
-    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
-    session_id: Mapped[Optional[UUID]] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("anonymize_session.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    txid: Mapped[str] = mapped_column(Text, nullable=False)
-    vout: Mapped[int] = mapped_column(Integer, nullable=False)
-    asset_id: Mapped[str] = mapped_column(Text, nullable=False)
-    value_sat: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    address: Mapped[str] = mapped_column(Text, nullable=False)
-    derivation_path: Mapped[str] = mapped_column(Text, nullable=False)
-    discovered_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        default=_utc_now,
-    )
-    last_seen_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        default=_utc_now,
-    )
-    recovered_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-    # Boltz swap id of the L-BTC->LN submarine swap used to sweep
-    # this output. NULL until ``recovered_at`` is set.
-    recovered_swap_id: Mapped[Optional[str]] = mapped_column(
-        Text,
-        nullable=True,
-    )
-    dust_acknowledged_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            "txid",
-            "vout",
-            name="uq_liquid_residual_outpoint",
-        ),
-        CheckConstraint(
-            "value_sat > 0",
-            name="ck_liquid_residual_value_positive",
-        ),
-        CheckConstraint(
-            "vout >= 0",
-            name="ck_liquid_residual_vout_nonneg",
-        ),
-        # A residual UTXO is swept by exactly one swap. The partial
-        # unique index turns any second stamp of ``recovered_swap_id``
-        # into a loud failure rather than a silent double-spend, even if
-        # a future caller bypasses the row-level serialization in
-        # ``initiate_residual_recovery``.
-        Index(
-            "uq_liquid_residual_recovered_swap_id",
-            "recovered_swap_id",
-            unique=True,
-            postgresql_where=text("recovered_swap_id IS NOT NULL"),
-        ),
-    )
-
-
 __all__ = [
     "AnonymizeStatus",
     "AnonymizeSourceKind",
@@ -591,5 +485,4 @@ __all__ = [
     "AnonymizeDecoyOutput",
     "AnonymizeQuoteTokenKeyGeneration",
     "AnonymizeSessionOutput",
-    "LiquidResidualOutput",
 ]

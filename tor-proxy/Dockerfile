@@ -1,5 +1,5 @@
-# Tor SOCKS5 proxy for the wallet. Provides 8 isolated SOCKS listeners
-# on ports 9050-9057 — one per anonymize call-site, plus the shared LND
+# Tor SOCKS5 proxy for the wallet. Provides 7 isolated SOCKS listeners
+# on ports 9050-9051 and 9053-9057, one per anonymize call-site, plus the shared LND
 # listener on 9050. See ./torrc for the listener/port assignments and
 # the anonymize design notes for the threat-model rationale.
 #
@@ -60,7 +60,7 @@ USER tor
 # 9100 is the ControlPort (torrc) used by the wallet's
 # bootstrap probes / NEWNYM watchdog. Bound to the container network
 # only; not exposed to the host.
-EXPOSE 9050 9051 9052 9053 9054 9055 9056 9057 9100
+EXPOSE 9050 9051 9053 9054 9055 9056 9057 9100
 
 # Circuit-validating healthcheck. Verifies (a) every SOCKS
 # listener has its TCP port bound (catches torrc typos) AND (b) a
@@ -83,7 +83,7 @@ EXPOSE 9050 9051 9052 9053 9054 9055 9056 9057 9100
 # `https://mempool.space/...` would have masked a real Tor wedge
 # under the previous --insecure behaviour.
 HEALTHCHECK --interval=60s --timeout=20s --retries=3 --start-period=180s \
-  CMD for p in 9050 9051 9052 9053 9054 9055 9056 9057; do \
+  CMD for p in 9050 9051 9053 9054 9055 9056 9057; do \
         nc -z 127.0.0.1 $p || exit 1; \
       done \
   && SUCCESS=0; \

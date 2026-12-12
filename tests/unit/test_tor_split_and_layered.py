@@ -89,11 +89,11 @@ def test_torrc_lnd_has_one_socks_port() -> None:
     assert "9050" in socks_lines[0]
 
 
-def test_torrc_anonymize_has_eight_socks_ports() -> None:
+def test_torrc_anonymize_has_seven_socks_ports() -> None:
     text = _TORRC_ANON.read_text(encoding="utf-8")
     socks_lines = [ln for ln in text.splitlines() if ln.strip().startswith("SocksPort ") and "0.0.0.0:" in ln]
-    assert len(socks_lines) == 8, (
-        f"torrc.anonymize must declare eight SocksPorts (one per call site); got {len(socks_lines)}."
+    assert len(socks_lines) == 7, (
+        f"torrc.anonymize must declare seven SocksPorts (one per call site); got {len(socks_lines)}."
     )
 
 

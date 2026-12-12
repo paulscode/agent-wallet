@@ -855,37 +855,3 @@ async def test_create_with_bolt11_default_does_not_emit_offer(
     from app.services.anonymize.service import get_anonymize_service
 
     await get_anonymize_service().stop()
-
-
-@pytest.mark.asyncio
-async def test_finalize_liquid_submarine_refund_terminalizes_session(db_session) -> None:
-    """After a Liquid leg-2 lockup refund, the helper records the refund
-    marker and moves the session to FAILED, so the per-session loop stops
-    polling for a settlement that will never come and the dashboard stops
-    offering the (now spent-UTXO) refund button."""
-    from uuid import uuid4
-
-    from app.dashboard.api import _finalize_liquid_submarine_refund
-
-    sess = AnonymizeSession(
-        id=uuid4(),
-        status=AnonymizeStatus.AWAITING_LIQUID_DWELL.value,
-        source_kind="onchain-self",
-        requested_amount_sat=250_000,
-        bin_amount_sat=250_000,
-        pipeline_json={"liquid_submarine_lock_txid": "ab" * 32},
-        quote_hmac=b"z" * 32,
-        destination_address_enc=b"ct",
-        destination_script_type="p2tr",
-        pipeline_schema_version=10,
-        destination_address_blake2b_keyed=b"\xef" * 32,
-        destination_reuse_key_generation=0,
-    )
-    db_session.add(sess)
-    await db_session.commit()
-
-    await _finalize_liquid_submarine_refund(db_session, session=sess, txid="refundtx123")
-
-    assert sess.status == AnonymizeStatus.FAILED.value
-    assert sess.pipeline_json["liquid_submarine_refund_txid"] == "refundtx123"
-    assert sess.last_error and "refund" in sess.last_error.lower()

@@ -23,7 +23,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -68,9 +68,6 @@ from app.services.lnd_service import lnd_service
 from app.services.lnd_types import Outpoint
 from app.services.lnurl_service import get_lnurl_service
 from app.services.mempool_fee_service import mempool_fee_service
-
-if TYPE_CHECKING:
-    from app.services.anonymize.liquid_residual_recovery import ResidualRecoveryDeps
 
 logger = logging.getLogger(__name__)
 
@@ -3018,28 +3015,22 @@ async def _build_session_recovery(
     db: AsyncSession,
     *,
     swap_ids: list[Any],
-    session_status: Optional[str],
-    session_updated_at: Any,
-    session_pipeline_json: Any,
 ) -> dict[str, Any] | None:
     """Aggregate a recovery hint for a session that has up to two
     underlying ``BoltzSwap`` legs.
 
-    Loads each non-None swap id, runs the per-swap classifier, then
-    folds in a session-level hint (today: ``awaiting_liquid_dwell``
-    stuck longer than the configured upper bound). The worst-severity
-    hint is returned in the same shape the cold-storage serializer
+    Loads each non-None swap id and runs the per-swap classifier. The
+    worst-severity hint is returned in the same shape the cold-storage serializer
     emits, so the dashboard banner template renders identically
     across Cold Storage, Braiins, and Anonymize.
 
-    Returns ``None`` on no swap rows AND no session-level hint, so
-    callers can suppress the ``recovery`` field entirely.
+    Returns ``None`` on no swap rows, so callers can suppress the
+    ``recovery`` field entirely.
     """
     from app.models.boltz_swap import BoltzSwap
     from app.services.boltz_recovery import (
         aggregate_recovery_hints,
         classify_recovery_state,
-        classify_session_recovery_state,
     )
 
     tip = mempool_fee_service.cached_tip_height
@@ -3081,33 +3072,6 @@ async def _build_session_recovery(
             )
         except Exception:  # noqa: BLE001
             logger.exception("session recovery: classifier failed for %s", sid)
-
-    # Session-level rule: awaiting_liquid_dwell stuck. Probe electrs-
-    # liquid reachability so the hint copy can distinguish "indexer
-    # is down" from "dwell just running long".
-    indexer_reachable: bool | None = None
-    try:
-        if settings.anonymize_liquid_enabled:
-            from app.services.anonymize.liquid_fee_oracle import (
-                is_liquid_indexer_reachable,
-            )
-
-            indexer_reachable = is_liquid_indexer_reachable()
-    except Exception:  # noqa: BLE001
-        indexer_reachable = None
-
-    try:
-        session_hint = classify_session_recovery_state(
-            status=str(session_status or ""),
-            updated_at=session_updated_at,
-            pipeline_json=session_pipeline_json if isinstance(session_pipeline_json, dict) else None,
-            liquid_indexer_reachable=indexer_reachable,
-        )
-    except Exception:  # noqa: BLE001
-        logger.exception("session recovery: session-level classifier failed")
-        session_hint = None
-    if session_hint is not None:
-        hints.append(session_hint)
 
     worst = aggregate_recovery_hints(hints)
     if worst is None:
@@ -4793,17 +4757,12 @@ async def dash_anonymize_session_detail(
     body = project_session_detail(sess, events=events)
 
     # Attach the aggregated recovery hint when the session has any
-    # underlying BoltzSwap legs (LN↔on-chain or Liquid round-trip),
-    # or when the session-level classifier surfaces a hint (e.g.
-    # awaiting_liquid_dwell stuck). The dashboard banner reads
+    # underlying BoltzSwap legs (LN↔on-chain). The dashboard banner reads
     # ``recovery.state`` / ``severity`` to decide whether to render.
     try:
         recovery = await _build_session_recovery(
             db,
             swap_ids=[sess.submarine_swap_id, sess.reverse_swap_id],
-            session_status=sess.status,
-            session_updated_at=sess.updated_at,
-            session_pipeline_json=sess.pipeline_json,
         )
         if recovery is not None:
             body["recovery"] = recovery
@@ -4890,10 +4849,6 @@ async def dash_anonymize_quote(
             "anonymize quote rejected: requested_amount_sat not coercible to int",
         )
         return destination_rejected_response()
-    # Option C — per-quote opt-in for the Liquid round-trip
-    # hop. Coerced to a strict bool so truthy strings ("yes", "1")
-    # are NOT silently accepted — the SPA must send JSON ``true``.
-    prefer_liquid = body.get("prefer_liquid", False) is True
     # Per-quote ext-lightning deposit method. ``None`` falls
     # back to the operator-wide
     # ``ANONYMIZE_EXT_LIGHTNING_DEPOSIT_METHOD`` setting in the
@@ -4958,7 +4913,6 @@ async def dash_anonymize_quote(
         requested_amount_sat=requested_amount_sat,
         cookie_subject=cookie_subject,
         canonical_request_body=body_bytes,
-        prefer_liquid=prefer_liquid,
         exit_kind=exit_kind,  # type: ignore[arg-type]
         bolt12_offer=bolt12_offer,
         bip353_handle=bip353_handle,
@@ -5547,26 +5501,6 @@ async def dash_anonymize_create_session(
             except Exception:  # noqa: BLE001
                 pass
 
-    # Option C — persist the per-quote Liquid opt-in into the
-    # session's pipeline_json so :func:`default_hop_step_fn` routes
-    # the HOPPING legs through the Liquid hop body. The flag is bound
-    # into the quote token (decoded into ``bound`` above), so a
-    # tampered create-body cannot flip the route here.
-    liquid_blinding_seed_enc: bytes | None = None
-    if bool(bound.get("uses_liquid", False)):
-        pipeline_obj["uses_liquid"] = True
-        # Assign a fresh per-session SLIP-77 derivation
-        # index and persist it Fernet-wrapped so the leg-1 claim
-        # adapter can derive a wallet-owned CT destination address.
-        from app.services.anonymize.liquid_seed import (
-            encrypt_session_blinding_seed_index,
-            generate_session_blinding_seed_index,
-        )
-
-        liquid_blinding_seed_enc = encrypt_session_blinding_seed_index(
-            generate_session_blinding_seed_index(),
-        )
-
     # Pull the bound
     # operator IDs from the verified quote token so the session row
     # carries them in dedicated columns (the hop_dispatcher also
@@ -5588,7 +5522,6 @@ async def dash_anonymize_create_session(
         pipeline_schema_version=int(pipeline_obj.get("schema_version", 10)),
         destination_address_blake2b_keyed=reuse_hash,
         destination_reuse_key_generation=reuse_generation,
-        liquid_blinding_seed_enc=liquid_blinding_seed_enc,
         submarine_operator_id=bound_submarine_op,
         reverse_operator_id=bound_reverse_op,
     )
@@ -6659,665 +6592,6 @@ async def _transition_session_endpoint(
     return project_session_summary(sess)
 
 
-# ── Residual L-BTC recovery (Liquid hop tail) ─────────────────────────
-#
-# When the LN->L-BTC leg of a Liquid hop succeeds but the L-BTC->LN
-# leg is unrecoverable through cooperative + unilateral channels,
-# wallet-controlled L-BTC accumulates at the per-session SLIP-77
-# address. ``scan_residual_liquid_balances`` (app/tasks/...) detects
-# this and upserts rows into ``liquid_residual_outputs``. The three
-# endpoints below let the operator drive the recovery flow from the
-# dashboard:
-#
-# * ``GET ../liquid-residuals``   — list rows for the banner.
-# * ``POST .../swap-out``         — one-shot L-BTC->LN sweep.
-# * ``POST .../acknowledge-dust`` — silence sub-threshold rows.
-# * ``POST .../unacknowledge-dust`` — reverse the above.
-
-
-def _residual_to_dict(row: Any) -> dict[str, Any]:
-    """Project a ``LiquidResidualOutput`` ORM row to a JSON dict."""
-    threshold = int(settings.liquid_residual_dust_threshold_sat)
-    return {
-        "id": str(row.id),
-        "session_id": str(row.session_id) if row.session_id else None,
-        "txid": row.txid,
-        "vout": int(row.vout),
-        "asset_id": row.asset_id,
-        "value_sat": int(row.value_sat),
-        "address": row.address,
-        "derivation_path": row.derivation_path,
-        "discovered_at": row.discovered_at.isoformat() if row.discovered_at else None,
-        "last_seen_at": row.last_seen_at.isoformat() if row.last_seen_at else None,
-        "recovered_at": row.recovered_at.isoformat() if row.recovered_at else None,
-        "recovered_swap_id": row.recovered_swap_id,
-        "dust_acknowledged_at": (row.dust_acknowledged_at.isoformat() if row.dust_acknowledged_at else None),
-        "is_dust": int(row.value_sat) < threshold,
-        "dust_threshold_sat": threshold,
-    }
-
-
-@router.get(
-    "/anonymize/liquid-residuals",
-    dependencies=[Depends(_require_auth)],
-)
-async def dash_anonymize_liquid_residuals_list(
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """List residual L-BTC rows that still need operator attention.
-
-    The dashboard banner queries this. ``include_resolved=true`` is
-    deliberately NOT supported here — the audit-history view is a
-    separate concern. We return rows that are either recoverable
-    (above-dust, not yet swept) or dust (still surfaced so the
-    operator can acknowledge them) and exclude already-recovered
-    or already-acknowledged rows.
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-
-    from sqlalchemy import select as _select
-
-    from app.models.anonymize_session import LiquidResidualOutput
-
-    rows = (
-        (
-            await db.execute(
-                _select(LiquidResidualOutput)
-                .where(LiquidResidualOutput.recovered_at.is_(None))
-                .where(LiquidResidualOutput.dust_acknowledged_at.is_(None))
-                .order_by(LiquidResidualOutput.discovered_at.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-    threshold = int(settings.liquid_residual_dust_threshold_sat)
-    recoverable = [r for r in rows if int(r.value_sat) >= threshold]
-    return {
-        "rows": [_residual_to_dict(r) for r in rows],
-        "total_value_sat": sum(int(r.value_sat) for r in rows),
-        "recoverable_count": len(recoverable),
-        "recoverable_value_sat": sum(int(r.value_sat) for r in recoverable),
-        "dust_threshold_sat": threshold,
-    }
-
-
-def _residual_recovery_deps_factory() -> "Optional[ResidualRecoveryDeps]":
-    """Indirection point so tests can monkey-patch the factory.
-
-    Production callers go straight to
-    :func:`build_default_residual_recovery_deps`; tests bind a
-    fixture-built ``ResidualRecoveryDeps`` here.
-    """
-    from app.services.anonymize.liquid_residual_recovery import (
-        build_default_residual_recovery_deps,
-    )
-
-    return build_default_residual_recovery_deps()
-
-
-async def _load_residual_row(db: AsyncSession, residual_id: str) -> Any:
-    """Load a residual row by string UUID or raise ``HTTPException(404)``."""
-    from uuid import UUID
-
-    from sqlalchemy import select as _select
-
-    from app.models.anonymize_session import LiquidResidualOutput
-
-    try:
-        rid = UUID(residual_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="not found")
-    row = (await db.execute(_select(LiquidResidualOutput).where(LiquidResidualOutput.id == rid))).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=404, detail="not found")
-    return row
-
-
-async def _emit_residual_audit(
-    db: AsyncSession,
-    *,
-    row: Any,
-    kind: str,
-    detail_json: dict[str, Any],
-) -> None:
-    """Record a residual-recovery action on the session's event log.
-
-    No-op when the originating session has been retention-purged
-    (``session_id`` is NULL) — there's nowhere to attach the event.
-    """
-    if row.session_id is None:
-        return
-    from app.models.anonymize_session import AnonymizeSessionEvent
-
-    db.add(
-        AnonymizeSessionEvent(
-            session_id=row.session_id,
-            kind=kind,
-            detail_json={"residual_id": str(row.id), **detail_json},
-        )
-    )
-
-
-@router.post(
-    "/anonymize/liquid-residuals/{residual_id}/swap-out",
-    dependencies=[Depends(_require_auth_csrf)],
-)
-async def dash_anonymize_liquid_residual_swap_out(
-    residual_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """One-shot L-BTC->LN swap-out for a residual output.
-
-    Driven by :func:`initiate_residual_recovery`. On success the
-    row's ``recovered_swap_id`` is stamped and a Boltz submarine
-    swap is in flight; the operator pays the LN invoice and the
-    wallet observes settlement on the next polling tick (or via
-    the synchronous post-broadcast check on this same call when
-    Boltz happens to settle inside the regtest window).
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-
-    from app.services.anonymize.liquid_residual_recovery import (
-        ResidualRecoveryError,
-        ResidualRecoveryNotEligibleError,
-        ResidualRecoveryNotFoundError,
-        initiate_residual_recovery,
-    )
-
-    row = await _load_residual_row(db, residual_id)
-    deps = _residual_recovery_deps_factory()
-    if deps is None:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "code": "liquid_disabled",
-                "detail": (
-                    "Liquid hop is not enabled or required configuration "
-                    "is missing; cannot drive an L-BTC recovery swap."
-                ),
-            },
-        )
-
-    try:
-        result = await initiate_residual_recovery(
-            db=db,
-            residual_id=row.id,
-            deps=deps,
-        )
-    except ResidualRecoveryNotFoundError:
-        return JSONResponse(status_code=404, content={"detail": "not found"})
-    except ResidualRecoveryNotEligibleError as exc:
-        return JSONResponse(
-            status_code=409,
-            content={"code": "not_eligible", "detail": str(exc)},
-        )
-    except ResidualRecoveryError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={"code": "recovery_failed", "detail": str(exc)},
-        )
-
-    await _emit_residual_audit(
-        db,
-        row=row,
-        kind="liquid_residual_swap_out_initiated",
-        detail_json={
-            "swap_id": result.swap_id,
-            "lockup_address": result.lockup_address,
-            "lockup_txid": result.lockup_txid,
-            "expected_amount_sat": result.expected_amount_sat,
-            "recovered_at_set": result.recovered_at_set,
-        },
-    )
-    await db.commit()
-    return {
-        "residual_id": str(result.residual_id),
-        "swap_id": result.swap_id,
-        "lockup_address": result.lockup_address,
-        "lockup_txid": result.lockup_txid,
-        "expected_amount_sat": result.expected_amount_sat,
-        "recovered_at_set": result.recovered_at_set,
-    }
-
-
-@router.post(
-    "/anonymize/liquid-residuals/{residual_id}/acknowledge-dust",
-    dependencies=[Depends(_require_auth_csrf)],
-)
-async def dash_anonymize_liquid_residual_acknowledge_dust(
-    residual_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """Mark a sub-threshold residual as acknowledged-dust.
-
-    The row stays in the table for audit purposes; it just stops
-    contributing to the banner total. Refuses to acknowledge a row
-    that is at-or-above the dust threshold — those are recoverable
-    and shouldn't be silenced.
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    row = await _load_residual_row(db, residual_id)
-    if row.recovered_at is not None:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "code": "already_recovered",
-                "detail": (
-                    "residual was recovered at "
-                    f"{row.recovered_at.isoformat()}; acknowledge is "
-                    "only meaningful on un-recovered rows"
-                ),
-            },
-        )
-    threshold = int(settings.liquid_residual_dust_threshold_sat)
-    if int(row.value_sat) >= threshold:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "code": "above_threshold",
-                "detail": (
-                    f"residual value {row.value_sat} sat is at or above "
-                    f"the dust threshold {threshold} sat; this row is "
-                    "recoverable via swap-out — refusing to acknowledge"
-                ),
-            },
-        )
-    if row.dust_acknowledged_at is not None:
-        return _residual_to_dict(row)
-    from datetime import datetime, timezone
-
-    row.dust_acknowledged_at = datetime.now(timezone.utc)
-    await _emit_residual_audit(
-        db,
-        row=row,
-        kind="liquid_residual_dust_acknowledged",
-        detail_json={"value_sat": int(row.value_sat)},
-    )
-    await db.commit()
-    return _residual_to_dict(row)
-
-
-@router.post(
-    "/anonymize/liquid-residuals/{residual_id}/unacknowledge-dust",
-    dependencies=[Depends(_require_auth_csrf)],
-)
-async def dash_anonymize_liquid_residual_unacknowledge_dust(
-    residual_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """Reverse a prior dust-acknowledgement.
-
-    Useful when fee dynamics shift such that a previously-dust
-    residual is now economically recoverable — clearing the
-    acknowledgement re-surfaces the row in the banner.
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    row = await _load_residual_row(db, residual_id)
-    if row.dust_acknowledged_at is None:
-        return _residual_to_dict(row)
-    row.dust_acknowledged_at = None
-    await _emit_residual_audit(
-        db,
-        row=row,
-        kind="liquid_residual_dust_unacknowledged",
-        detail_json={"value_sat": int(row.value_sat)},
-    )
-    await db.commit()
-    return _residual_to_dict(row)
-
-
-# ── Liquid swap recovery endpoints ────────────────────────────────────
-#
-# Out-of-band levers for in-flight Liquid swaps that cannot make
-# forward progress under the hop loop. Each addresses the swap by
-# ``(session_id, leg)`` rather than swap_id because Liquid sessions
-# do not produce ``BoltzSwap`` rows — per-leg state lives in
-# ``pipeline_json["liquid_swap_state_enc"]``.
-
-
-async def _load_anonymize_session_for_recovery(
-    db: AsyncSession,
-    session_id: str,
-    *,
-    lock: bool = False,
-) -> Any:
-    """Load + return an ``AnonymizeSession`` row for a recovery action.
-
-    Returns the row, or raises ``HTTPException(404)`` on a malformed
-    id / missing / soft-deleted row. The caller emits the audit
-    event on the session id.
-
-    Pass ``lock=True`` on a broadcasting action to hold the row under
-    ``FOR UPDATE`` for the life of the transaction: a concurrent refund/claim
-    for the same session blocks here until the first commits its progress
-    marker, then re-reads it and is rejected before broadcasting a second
-    spend. (SQLite cannot lock rows, so it falls back to a plain read.)
-    """
-    from sqlalchemy import select as _select
-
-    from app.models.anonymize_session import AnonymizeSession
-
-    try:
-        sid = UUID(session_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Not Found")
-    stmt = _select(AnonymizeSession).where(AnonymizeSession.id == sid).where(AnonymizeSession.deleted_at.is_(None))
-    if lock:
-        try:
-            row = (await db.execute(stmt.with_for_update())).scalar_one_or_none()
-        except Exception:  # noqa: BLE001 — dialect without row locking (SQLite)
-            row = (await db.execute(stmt)).scalar_one_or_none()
-    else:
-        row = (await db.execute(stmt)).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Not Found")
-    return row
-
-
-async def _emit_liquid_recovery_audit(
-    db: AsyncSession,
-    *,
-    session: Any,
-    kind: str,
-    detail_json: dict[str, Any],
-) -> None:
-    """Stamp a session-level event row for a Liquid recovery action."""
-    from app.models.anonymize_session import AnonymizeSessionEvent
-
-    db.add(
-        AnonymizeSessionEvent(
-            session_id=session.id,
-            kind=kind,
-            detail_json=dict(detail_json),
-        )
-    )
-
-
-async def _finalize_liquid_submarine_refund(
-    db: AsyncSession,
-    *,
-    session: Any,
-    txid: Any,
-) -> None:
-    """Terminalize a session whose Liquid leg-2 lockup was just refunded.
-
-    The refund tx returns the wallet's L-BTC, but the round-trip can no
-    longer complete, so the session must leave ``awaiting_liquid_dwell``:
-    otherwise the per-session loop keeps polling for a settlement that
-    will never arrive and the dashboard keeps offering the (now
-    spent-UTXO) refund button. We record the refund txid as a marker
-    (the recovery classifier stops offering the levers once it's set)
-    and move the session to FAILED with a clear reason. The transition
-    is best-effort — a session in an unexpected status still gets the
-    marker and a successful refund response."""
-    from app.models.anonymize_session import AnonymizeStatus
-    from app.services.anonymize.service import get_anonymize_service
-    from app.services.anonymize.state_machine import IllegalStateTransitionError
-
-    pj = dict(session.pipeline_json or {})
-    pj["liquid_submarine_refund_txid"] = str(txid or "")
-    session.pipeline_json = pj
-    session.last_error = "Liquid round-trip leg refunded to your wallet; the mix was aborted."
-    try:
-        await get_anonymize_service().transition_session(
-            db,
-            session,
-            to_status=AnonymizeStatus.FAILED.value,
-            reason="liquid_submarine_refunded",
-        )
-    except IllegalStateTransitionError:
-        logger.warning(
-            "liquid refund: session %s could not be terminalized from status %s",
-            getattr(session, "id", "?"),
-            getattr(session, "status", "?"),
-        )
-
-
-def _mark_liquid_reverse_unilateral_claim(session: Any, *, txid: Any) -> None:
-    """Record that a post-timeout unilateral claim was broadcast for the
-    leg-1 reverse swap. The recovery classifier stops re-offering the
-    claim once this marker is set (so the operator can't double-broadcast
-    while it confirms). No status change is made — the pipeline resumes on
-    its own: ``_step_observe_claim_confirmation`` watches the wallet credit
-    by swap id, not a specific claim txid, so the unilateral claim's
-    L-BTC landing is observed and the session advances normally."""
-    pj = dict(session.pipeline_json or {})
-    pj["liquid_reverse_unilateral_claim_txid"] = str(txid or "")
-    session.pipeline_json = pj
-
-
-def _liquid_recovery_error_response(exc: Exception) -> JSONResponse:
-    """Translate a recovery-module exception into a JSON error."""
-    from app.services.anonymize.liquid_swap_recovery import (
-        LiquidRecoveryOperatorMissingError,
-        LiquidRecoveryStateMissingError,
-        LiquidRecoveryUnknownLegError,
-    )
-
-    if isinstance(exc, LiquidRecoveryUnknownLegError):
-        return JSONResponse(
-            status_code=400,
-            content={"code": "unknown_leg", "detail": str(exc)},
-        )
-    if isinstance(exc, LiquidRecoveryStateMissingError):
-        return JSONResponse(
-            status_code=409,
-            content={"code": "state_missing", "detail": str(exc)},
-        )
-    if isinstance(exc, LiquidRecoveryOperatorMissingError):
-        return JSONResponse(
-            status_code=409,
-            content={"code": "operator_missing", "detail": str(exc)},
-        )
-    return JSONResponse(
-        status_code=502,
-        content={"code": "recovery_failed", "detail": str(exc)},
-    )
-
-
-@router.post(
-    "/anonymize/sessions/{session_id}/liquid-recovery/submarine/cooperative-refund",
-    dependencies=[Depends(_require_auth_csrf)],
-)
-async def dash_anonymize_liquid_cooperative_refund(
-    session_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """Cooperative MuSig2 refund of the wallet's L-BTC submarine lockup.
-
-    Works while Boltz is reachable and willing to co-sign. Does NOT
-    require ``timeoutBlockHeight`` to have passed; for the post-
-    timeout fallback see the unilateral-refund endpoint.
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-
-    from app.services.anonymize.liquid_swap_recovery import (
-        LiquidRecoveryError,
-        cooperative_refund_submarine_leg,
-    )
-
-    sess = await _load_anonymize_session_for_recovery(db, session_id, lock=True)
-    if (sess.pipeline_json or {}).get("liquid_submarine_refund_txid"):
-        return JSONResponse(
-            status_code=409,
-            content={"code": "already_refunded", "detail": "A submarine-leg refund has already been broadcast."},
-        )
-    try:
-        result = await cooperative_refund_submarine_leg(session=sess)
-    except LiquidRecoveryError as exc:
-        return _liquid_recovery_error_response(exc)
-    except Exception as exc:  # subprocess / upstream failure
-        return JSONResponse(
-            status_code=502,
-            content={
-                "code": "subprocess_failed",
-                "detail": sanitize_upstream_error(str(exc), "liquid-recovery"),
-            },
-        )
-
-    await _emit_liquid_recovery_audit(
-        db,
-        session=sess,
-        kind="liquid_swap_cooperative_refund_initiated",
-        detail_json={
-            "leg": result.leg,
-            "boltz_swap_id": result.boltz_swap_id,
-            "txid": result.txid,
-            "mode": result.mode,
-            "operator_id": result.operator_id,
-        },
-    )
-    await _finalize_liquid_submarine_refund(db, session=sess, txid=result.txid)
-    await db.commit()
-    return {
-        "session_id": result.session_id,
-        "leg": result.leg,
-        "boltz_swap_id": result.boltz_swap_id,
-        "txid": result.txid,
-        "mode": result.mode,
-        "operator_id": result.operator_id,
-    }
-
-
-@router.post(
-    "/anonymize/sessions/{session_id}/liquid-recovery/submarine/unilateral-refund",
-    dependencies=[Depends(_require_auth_csrf)],
-)
-async def dash_anonymize_liquid_unilateral_refund(
-    session_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """Post-timeout script-path refund of the L-BTC submarine lockup.
-
-    Used when Boltz refuses to cooperate AND the lockup's
-    ``timeoutBlockHeight`` has been reached on the Liquid chain.
-    The JS subprocess is the authority on the timeout check.
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-
-    from app.services.anonymize.liquid_swap_recovery import (
-        LiquidRecoveryError,
-        unilateral_refund_submarine_leg,
-    )
-
-    sess = await _load_anonymize_session_for_recovery(db, session_id, lock=True)
-    if (sess.pipeline_json or {}).get("liquid_submarine_refund_txid"):
-        return JSONResponse(
-            status_code=409,
-            content={"code": "already_refunded", "detail": "A submarine-leg refund has already been broadcast."},
-        )
-    try:
-        result = await unilateral_refund_submarine_leg(session=sess)
-    except LiquidRecoveryError as exc:
-        return _liquid_recovery_error_response(exc)
-    except Exception as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "code": "subprocess_failed",
-                "detail": sanitize_upstream_error(str(exc), "liquid-recovery"),
-            },
-        )
-
-    await _emit_liquid_recovery_audit(
-        db,
-        session=sess,
-        kind="liquid_swap_unilateral_refund_initiated",
-        detail_json={
-            "leg": result.leg,
-            "boltz_swap_id": result.boltz_swap_id,
-            "txid": result.txid,
-            "mode": result.mode,
-            "operator_id": result.operator_id,
-        },
-    )
-    await _finalize_liquid_submarine_refund(db, session=sess, txid=result.txid)
-    await db.commit()
-    return {
-        "session_id": result.session_id,
-        "leg": result.leg,
-        "boltz_swap_id": result.boltz_swap_id,
-        "txid": result.txid,
-        "mode": result.mode,
-        "operator_id": result.operator_id,
-    }
-
-
-@router.post(
-    "/anonymize/sessions/{session_id}/liquid-recovery/reverse/unilateral-claim",
-    dependencies=[Depends(_require_auth_csrf)],
-)
-async def dash_anonymize_liquid_unilateral_claim(
-    session_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    """Post-timeout script-path claim of Boltz's reverse-swap lockup.
-
-    Used when the wallet revealed the preimage but the cooperative
-    claim never landed AND the lockup's ``timeoutBlockHeight`` has
-    been reached. The JS subprocess broadcasts the script-path
-    claim directly via electrs-liquid so this works even if Boltz
-    is offline.
-    """
-    if not settings.anonymize_enabled:
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-
-    from app.services.anonymize.liquid_swap_recovery import (
-        LiquidRecoveryError,
-        unilateral_claim_reverse_leg,
-    )
-
-    sess = await _load_anonymize_session_for_recovery(db, session_id, lock=True)
-    if (sess.pipeline_json or {}).get("liquid_reverse_unilateral_claim_txid"):
-        return JSONResponse(
-            status_code=409,
-            content={"code": "already_claimed", "detail": "A reverse-leg unilateral claim has already been broadcast."},
-        )
-    try:
-        result = await unilateral_claim_reverse_leg(session=sess)
-    except LiquidRecoveryError as exc:
-        return _liquid_recovery_error_response(exc)
-    except Exception as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "code": "subprocess_failed",
-                "detail": sanitize_upstream_error(str(exc), "liquid-recovery"),
-            },
-        )
-
-    await _emit_liquid_recovery_audit(
-        db,
-        session=sess,
-        kind="liquid_swap_unilateral_claim_initiated",
-        detail_json={
-            "leg": result.leg,
-            "boltz_swap_id": result.boltz_swap_id,
-            "txid": result.txid,
-            "mode": result.mode,
-            "operator_id": result.operator_id,
-        },
-    )
-    _mark_liquid_reverse_unilateral_claim(sess, txid=result.txid)
-    await db.commit()
-    return {
-        "session_id": result.session_id,
-        "leg": result.leg,
-        "boltz_swap_id": result.boltz_swap_id,
-        "txid": result.txid,
-        "mode": result.mode,
-        "operator_id": result.operator_id,
-    }
-
-
 @router.get(
     "/anonymize/policy",
     dependencies=[Depends(_require_auth)],
@@ -7327,19 +6601,10 @@ async def dash_anonymize_policy(request: Request) -> Any:
     if not settings.anonymize_enabled:
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     from app.services.anonymize.disclosures import disclosures_for_source_kind
-    from app.services.anonymize.liquid_fee_oracle import is_liquid_indexer_reachable
     from app.services.anonymize.operators import (
         has_distinct_legs_configured,
         load_signed_operator_registry,
     )
-
-    def _is_liquid_indexer_reachable_safe() -> bool:
-        if not (settings.anonymize_liquid_enabled and settings.anonymize_liquid_integration_verified):
-            return False
-        try:
-            return is_liquid_indexer_reachable()
-        except Exception:  # noqa: BLE001
-            return False
 
     # Does this deployment have two distinct Boltz operator
     # URLs configured? When False, on-chain sessions are admitted but
@@ -7395,8 +6660,8 @@ async def dash_anonymize_policy(request: Request) -> Any:
         # ``destination_rejected`` after the round-trip.
         "bitcoin_network": settings.bitcoin_network,
         "tier_concurrency_cap": settings.anonymize_tier_cap_dict,
-        # Currently-enabled hop kinds; submarine, priv_channel, and
-        # liquid are surfaced here when those hops are enabled.
+        # Currently-enabled hop kinds; submarine and priv_channel are
+        # surfaced here when those hops are enabled.
         "enabled_hop_kinds": ["ln_self_pay", "reverse"],
         "enabled_source_kinds": [
             "lightning-self",
@@ -7409,22 +6674,6 @@ async def dash_anonymize_policy(request: Request) -> Any:
             "max_s": settings.anonymize_default_delay_max_s,
         },
         "operator_registry_size": int(operator_registry_size),
-        # Liquid hop availability. The SPA reads this to hide the
-        # "Route through Liquid" checkbox + its info-tip when the
-        # operator has not enabled the Liquid hop. Hidden also when
-        # the operator-side verification gate is closed (i.e. the
-        # deployment opted into Liquid but flagged the integration
-        # unverified). Without these UI-side gates the wizard
-        # would show a checkbox whose backend silently no-ops.
-        "liquid_available": bool(settings.anonymize_liquid_enabled and settings.anonymize_liquid_integration_verified),
-        # Best-effort signal that the electrs-liquid indexer is
-        # currently responsive. Sourced from the Liquid fee-oracle's
-        # cache freshness: when the periodic refresh has succeeded
-        # within its TTL, the indexer is reachable. ``False`` when
-        # Liquid is disabled or when the indexer has gone silent —
-        # the SPA renders a recovery banner in the latter case so
-        # operators know hops will stall until connectivity returns.
-        "liquid_indexer_reachable": _is_liquid_indexer_reachable_safe(),
         # Operator-diversity advisory. The SPA reads
         # ``distinct_operators`` to decide whether to surface the
         # single-operator banner on the wizard's source-kind step.
@@ -8412,9 +7661,6 @@ async def braiins_deposit_session_detail(
                 getattr(session, "boltz_swap_id", None),
                 getattr(session, "submarine_boltz_swap_id", None),
             ],
-            session_status=getattr(session, "status", None) and (getattr(session.status, "value", session.status)),
-            session_updated_at=getattr(session, "updated_at", None),
-            session_pipeline_json=None,
         )
         if recovery is not None:
             body["recovery"] = recovery

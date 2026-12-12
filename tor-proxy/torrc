@@ -1,4 +1,4 @@
-# Tor configuration for Agent Wallet — 8 isolated SOCKS5 listeners.
+# Tor configuration for Agent Wallet: 7 isolated SOCKS5 listeners.
 #
 # Each anonymize leg uses a dedicated SOCKS port so its streams never
 # share a circuit with another leg's. LND traffic shares 9050 with the
@@ -8,7 +8,6 @@
 #
 #   9050 — boltz_submarine        (also LND in single-Tor v1)
 #   9051 — boltz_reverse
-#   9052 — liquid
 #   9053 — chain_backend
 #   9054 — bip353_dns
 #   9055 — quote_cache_refresh
@@ -35,7 +34,6 @@ SocksPolicy reject *
 
 SocksPort 0.0.0.0:9050 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9051 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
-SocksPort 0.0.0.0:9052 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9053 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9054 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth
 SocksPort 0.0.0.0:9055 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth

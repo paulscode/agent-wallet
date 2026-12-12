@@ -12,7 +12,6 @@ the ``node`` subprocess.
 
 import json
 import subprocess
-from types import SimpleNamespace
 
 import pytest
 
@@ -67,24 +66,9 @@ def _call_reverse():
     )
 
 
-def _call_liquid():
-    return blv.verify_liquid_lockup_address(
-        swap_tree={"claimLeaf": {}, "refundLeaf": {}},
-        lockup_address="el1ptest",
-        network="liquidregtest",
-        preimage_hash_hex="ab" * 32,
-        timeout_block_height=900_100,
-        swap_type="submarine",
-        verify_leaf="refund",
-        refund_public_key_hex="aa" * 32,
-        asset_id_hex="cc" * 32,
-    )
-
-
 _ALL = [
     pytest.param(_call_submarine, id="submarine"),
     pytest.param(_call_reverse, id="reverse"),
-    pytest.param(_call_liquid, id="liquid"),
 ]
 
 
@@ -176,54 +160,6 @@ class TestPayloadShape:
         assert p["verifyLeaf"] == "claim"
         assert p["claimPublicKey"] == "aa" * 32
         assert p["refundPublicKey"] == "bb" * 32
-
-    def test_liquid_payload_includes_asset_and_leaf(self, monkeypatch):
-        captured = {}
-        monkeypatch.setattr(blv.subprocess, "run", _fake_run_factory(captured))
-        _call_liquid()
-        p = captured["input"]
-        assert p["assetId"] == "cc" * 32
-        assert p["swapType"] == "submarine"
-        assert p["verifyLeaf"] == "refund"
-        assert p["refundPublicKey"] == "aa" * 32
-
-    def test_liquid_reverse_maps_swap_type_and_claim_leaf(self, monkeypatch):
-        captured = {}
-        monkeypatch.setattr(blv.subprocess, "run", _fake_run_factory(captured))
-        blv.verify_liquid_lockup_address(
-            swap_tree={"claimLeaf": {}, "refundLeaf": {}},
-            lockup_address="el1ptest",
-            network="liquidregtest",
-            preimage_hash_hex="ab" * 32,
-            timeout_block_height=900_100,
-            swap_type="reverse",
-            verify_leaf="claim",
-            claim_public_key_hex="dd" * 32,
-        )
-        p = captured["input"]
-        assert p["swapType"] == "reverse"
-        assert p["verifyLeaf"] == "claim"
-        assert p["claimPublicKey"] == "dd" * 32
-        assert "assetId" not in p  # omitted when not supplied
-
-
-class TestSerializeSwapTree:
-    def test_dict_passthrough(self):
-        tree = {"claimLeaf": {"version": 1, "output": "ab"}}
-        assert blv._serialize_swap_tree(tree) is tree
-
-    def test_dataclass_like_serialized(self):
-        leaf = lambda v, o: SimpleNamespace(version=v, output=o)  # noqa: E731
-        tree = SimpleNamespace(claim_leaf=leaf(192, "aa"), refund_leaf=leaf(192, "bb"))
-        out = blv._serialize_swap_tree(tree)
-        assert out == {
-            "claimLeaf": {"version": 192, "output": "aa"},
-            "refundLeaf": {"version": 192, "output": "bb"},
-        }
-
-    def test_missing_leaves_passthrough(self):
-        tree = SimpleNamespace(something_else=1)
-        assert blv._serialize_swap_tree(tree) is tree
 
 
 def test_scripts_dir_points_at_repo_scripts():

@@ -583,16 +583,6 @@ def run_anonymize_startup_gates() -> dict[str, bool | int]:
     # chain-composition env vars against the loaded registry. Raises
     # AnonymizeStartupError on any misconfiguration.
     assert_operator_chain_env_resolves()
-    # Liquid hop startup gates. No-op when the
-    # Liquid hop is disabled; raises LiquidSeedError when enabled but
-    # the seed or asset-id config is missing/malformed.
-    from .liquid_seed import (
-        assert_liquid_btc_asset_id_configured,
-        assert_liquid_seed_configured,
-    )
-
-    assert_liquid_seed_configured()
-    assert_liquid_btc_asset_id_configured()
     # Quote-cache integrity key — required so cached operator data is
     # always signed and verifiable on read.
     assert_quote_cache_signing_key_loadable()

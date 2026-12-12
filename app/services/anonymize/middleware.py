@@ -74,9 +74,9 @@ class AnonymizeTimingMiddleware(BaseHTTPMiddleware):
 
         Every anonymize state-changing POST is floored: the quote family
         (``/quote`` and ``/quote/multi``) shares the quote floor; every other
-        anonymize POST — ``sessions``, ``sessions/multi``, ``cancel``,
-        ``refund``, ``reconciliation/*``, ``spend-override``,
-        ``liquid-recovery/*`` — shares the (larger) create floor. Flooring
+        anonymize POST (``sessions``, ``sessions/multi``, ``cancel``,
+        ``refund``, ``reconciliation/*``, ``spend-override``) shares the
+        (larger) create floor. Flooring
         only the two exact original paths left the reuse-match vs malformed vs
         success timing oracle open on every other write route.
         """

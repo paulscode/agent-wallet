@@ -15,7 +15,7 @@ nothing. Catch it at creation instead — before any funds move.
 This is a purely **local** check: it reads our own node's channel
 balances via ``lnd_service.inbound_capacity`` and never makes a
 third-party request, so it does NOT touch the egress-isolation
-invariant the anonymize Boltz/Liquid hops depend on
+invariant the anonymize Boltz hops depend on
 (``test_anonymize_boltz_egress``). The companion **Tier-2 routability
 probe** from the Braiins feature is deliberately *omitted* here: it
 fetches Boltz node pubkeys over the shared, non-isolated Boltz

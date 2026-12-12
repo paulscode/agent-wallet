@@ -75,11 +75,6 @@ class QuoteRequest:
     requested_amount_sat: int
     cookie_subject: str  # the dashboard cookie subject (sub claim)
     canonical_request_body: bytes  # raw bytes of the request body
-    # Option C — per-quote opt-in for the Liquid round-trip
-    # hop. The runtime decision combines this with the operator-wide
-    # ``ANONYMIZE_LIQUID_ENABLED`` master switch; defaults to False so
-    # existing callers continue to get the LN-only pipeline.
-    prefer_liquid: bool = False
     # Set when the destination came from a BIP-353 handle
     # whose record published only a BOLT 12 offer (no on-chain
     # fallback). The endpoint resolves the handle before calling the
@@ -118,12 +113,6 @@ class QuoteResult:
     min_executed_chunks_for_target_tier: int
     issued_at_unix_s: int
     ttl_s: int
-    # Option C — True when the session will route through the
-    # Liquid round-trip hop. Computed as ``request.prefer_liquid AND
-    # anonymize_liquid_enabled``; the SPA renders this back to the
-    # operator so an opt-in that the server downgraded (because the
-    # operator has the master switch off) is visible.
-    uses_liquid: bool = False
     # Operator-ID
     # fields the SPA renders directly. None for LN-only quotes.
     submarine_operator_id: str | None = None
@@ -192,15 +181,16 @@ def build_quote(
     # individually sees both ends of the mix. Single-operator
     # deployments are still admitted: the session is honestly
     # tier-capped at ``moderate`` by the scorer (see
-    # :func:`policy.score` — distinct-operators / Liquid-round-trip /
-    # ≥3-registry-size caps stack against single-operator on-chain),
+    # :func:`policy.score`: distinct-operators / on-chain entry and
+    # exit / ≥3-registry-size caps stack against single-operator on-chain),
     # and the SPA renders a "single-operator deployment" advisory
     # banner (with a Learn more link to
     # docs/anonymize_operator_diversity.md) so the user understands
     # the trust posture before committing. Operators who configure
     # a second Boltz onion via ``BOLTZ_SUBMARINE_ONION_URL`` +
-    # ``BOLTZ_REVERSE_ONION_URL`` get the banner suppressed and
-    # the tier ceiling rises to ``strong`` automatically.
+    # ``BOLTZ_REVERSE_ONION_URL`` get the banner suppressed; the
+    # on-chain entry and exit cap still holds on-chain sources at
+    # ``moderate``.
 
     min_sat = int(settings.anonymize_min_sat)
     max_sat = int(settings.anonymize_max_sat)
@@ -483,13 +473,6 @@ def build_quote(
     )
     body_hash = hashlib.sha256(request.canonical_request_body).digest()
 
-    # Option C — the per-quote opt-in only takes effect when
-    # the operator has the Liquid hop master switch on. A request
-    # asking for Liquid against an operator that hasn't enabled it
-    # downgrades silently to the LN-only pipeline; the SPA sees the
-    # downgrade via :class:`QuoteResult.uses_liquid` and can flag it.
-    uses_liquid = bool(request.prefer_liquid) and bool(getattr(settings, "anonymize_liquid_enabled", False))
-
     payload = QuoteTokenPayload(
         canonical_pipeline_json=canonical,
         bin_amount_sat=bin_amount,
@@ -508,7 +491,6 @@ def build_quote(
         ttl_s=ttl,
         cookie_subject_hmac=cookie_hmac,
         canonical_request_body_hash=body_hash,
-        uses_liquid=uses_liquid,
         # Bind chain-walk outcome for the session-create
         # handler's audit emission.
         selection_source=(selection.selection_source if selection is not None else ""),
@@ -549,7 +531,6 @@ def build_quote(
         ),
         issued_at_unix_s=issued,
         ttl_s=ttl,
-        uses_liquid=uses_liquid,
         submarine_operator_id=sampled_submarine_id,
         reverse_operator_id=sampled_reverse_id,
         submarine_chain_primary_attempted=sub_primary,
@@ -570,7 +551,6 @@ def result_to_dict(r: QuoteResult) -> dict[str, Any]:
         "min_executed_chunks_for_target_tier": (r.min_executed_chunks_for_target_tier),
         "issued_at_unix_s": r.issued_at_unix_s,
         "ttl_s": r.ttl_s,
-        "uses_liquid": bool(r.uses_liquid),
     }
     # Only attach the chain-trajectory fields when a
     # submarine leg actually ran. LN-only quotes leave them off

@@ -7,9 +7,7 @@ Provides async DB sessions, FastAPI test client, and mock services.
 """
 
 import asyncio
-import atexit
 import os
-import warnings
 from typing import AsyncGenerator
 from uuid import uuid4
 
@@ -64,87 +62,6 @@ _socket.getaddrinfo = _local_only_getaddrinfo
 _socket.socket.connect = _local_only_connect  # type: ignore[method-assign]
 _socket.socket.connect_ex = _local_only_connect_ex  # type: ignore[method-assign]
 
-# ─── Warning filters that survive into interpreter shutdown ──────────
-#
-# wallycore (SWIG-wrapped libwally) emits this at Python 3.12+
-# interpreter shutdown:
-#
-#   sys:1: DeprecationWarning: builtin type swigvarlink has no
-#   __module__ attribute
-#
-# Upstream tracking: https://github.com/swig/swig/issues/2659.
-#
-# Neither the pyproject ``filterwarnings`` list nor pytest's ``-W``
-# flag suppress it: pytest's session-end teardown resets
-# ``warnings.filters`` before the wallycore C extension fires its
-# shutdown warning. Registering a filter at module-import time here
-# only works for warnings emitted during the test session; once
-# pytest resets the filters at session end, we lose coverage of the
-# actual shutdown moment.
-#
-# Strategy: register the filter both at import time (covers during-
-# session) AND via an ``atexit`` handler (covers post-session +
-# during interpreter shutdown). ``atexit`` callbacks run AFTER
-# pytest's session teardown but BEFORE the C extension's module
-# cleanup, so the filter is re-installed in time to suppress the
-# shutdown warning.
-_SWIG_FILTER_KWARGS: dict = {
-    "action": "ignore",
-    "message": "builtin type swigvarlink has no __module__ attribute",
-    "category": DeprecationWarning,
-}
-warnings.filterwarnings(**_SWIG_FILTER_KWARGS)
-
-
-def _reinstall_swig_filter() -> None:
-    # ``simplefilter`` resets ``warnings.filters`` first, so this
-    # forcefully removes any pytest-installed "error" filter that
-    # would otherwise turn the wallycore shutdown warning into an
-    # error trace. The filter is intentionally broader than
-    # ``filterwarnings(message=...)``: at interpreter shutdown there
-    # is no remaining test code to mask real DeprecationWarnings, so
-    # an unconditional ``ignore`` is safe.
-    warnings.simplefilter("ignore", DeprecationWarning)
-
-
-atexit.register(_reinstall_swig_filter)
-
-
-def _suppress_swigvarlink_stderr() -> None:
-    # Belt-and-braces fallback: the warnings-filter approach above
-    # works on focused test runs but pytest's session-end machinery
-    # appears to re-arm warning-as-error on full-suite runs, so the
-    # wallycore C extension's shutdown DeprecationWarning still leaks
-    # to stderr. The warning's text arrives in fragments
-    # ("sys:1: DeprecationWarning:" and the message body in separate
-    # writes), so a simple substring check on a single write misses
-    # part of it. Buffer writes until a newline, then drop the whole
-    # line if it mentions the upstream-SWIG marker. Anything else
-    # passes through unchanged.
-    import sys
-
-    real_write = sys.stderr.write
-    buf: list[str] = []
-
-    def _filtered_write(text: str) -> int:
-        if "\n" not in text:
-            buf.append(text)
-            return len(text)
-        head, _, tail = text.rpartition("\n")
-        line = "".join(buf) + head + "\n"
-        buf.clear()
-        if tail:
-            buf.append(tail)
-        if "swigvarlink" in line or ("DeprecationWarning" in line and line.strip().endswith("DeprecationWarning:")):
-            return len(text)
-        real_write(line)
-        return len(text)
-
-    sys.stderr.write = _filtered_write  # type: ignore[method-assign]
-
-
-atexit.register(_suppress_swigvarlink_stderr)
-
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -195,14 +112,6 @@ os.environ["BOLT12_GATEWAY_GRPC"] = ""
 # exercise the subscribers monkeypatch these flags back on.
 os.environ["BOLT12_SETTLEMENT_SUBSCRIBER_ENABLED"] = "false"
 os.environ["BOLT12_HTLC_EVENT_SUBSCRIBER_ENABLED"] = "false"
-# Tests must not pick up a developer's local
-# ``ANONYMIZE_LIQUID_ENABLED=true`` from .env — bootstrapping the
-# Liquid hop deps requires an L-BTC asset id that has no built-in
-# regtest value, and the orchestrator tests do not care about the
-# Liquid path. Tests that exercise Liquid surfaces monkeypatch
-# ``anonymize_liquid_enabled`` on locally.
-os.environ["ANONYMIZE_LIQUID_ENABLED"] = "false"
-os.environ["ANONYMIZE_LIQUID_INTEGRATION_VERIFIED"] = "false"
 
 # ─── SQLite compatibility for PostgreSQL UUID columns ─────────────────
 # Replace PGUUID columns with a string-backed UUID type when creating

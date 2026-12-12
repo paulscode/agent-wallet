@@ -305,24 +305,6 @@ def test_start_sh_refuses_legacy_change_me_password_strings() -> None:
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="bash not available")
-def test_start_sh_refuses_default_elementsd_password_when_liquid_enabled() -> None:
-    """When the operator enables the Liquid overlay, the
-    elementsd RPC password must not still be the shipped
-    placeholder."""
-    env = textwrap.dedent("""\
-        POSTGRES_PASSWORD=strong-pg-pw
-        REDIS_PASSWORD=strong-redis-pw
-        SECRET_KEY=an-actual-64-char-secret-key-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-        ENABLE_LIQUID=true
-        ELEMENTSD_RPC_PASSWORD=change-me-in-production
-    """)
-    result = _run_validate_secrets(env)
-    assert result.returncode != 0, (
-        "_validate_env_secrets accepted the shipped elementsd placeholder while ENABLE_LIQUID=true"
-    )
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="bash not available")
 def test_start_sh_validate_secrets_accepts_real_credentials() -> None:
     """The happy path: real (non-placeholder) credentials succeed."""
     env = textwrap.dedent("""\
@@ -350,3 +332,43 @@ def test_env_example_uses_replace_me_placeholders() -> None:
     # And the old defaults are gone.
     assert "change-me-strong-password" not in text
     assert "change-me-redis-password" not in text
+
+
+def _run_upgrade_env(env_text: str, tmp_path: Path) -> str:
+    """Run ``_upgrade_env_drop_liquid_listener`` against a temp .env and
+    return the file's contents afterwards."""
+    env_path = tmp_path / ".env"
+    env_path.write_text(env_text, encoding="utf-8")
+    env_path.chmod(0o600)
+    harness = f"""\
+ENV_FILE="{env_path}"
+info() {{ echo "INFO: $*"; }}
+{_extract_bash_function("_upgrade_env_drop_liquid_listener")}
+_upgrade_env_drop_liquid_listener
+"""
+    subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True, timeout=15)
+    assert (env_path.stat().st_mode & 0o777) == 0o600
+    return env_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="bash not available")
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            "boltz_submarine=9050,boltz_reverse=9051,liquid=9052,chain_backend=9053",
+            "boltz_submarine=9050,boltz_reverse=9051,chain_backend=9053",
+        ),
+        ("liquid=9052,chain_backend=9053", "chain_backend=9053"),
+        ("chain_backend=9053,liquid=9052", "chain_backend=9053"),
+        ('"boltz_reverse=9051,liquid=9052"', '"boltz_reverse=9051"'),
+        ("boltz_reverse=9051,chain_backend=9053", "boltz_reverse=9051,chain_backend=9053"),
+    ],
+)
+def test_start_sh_upgrade_drops_old_liquid_tor_listener(before: str, after: str, tmp_path: Path) -> None:
+    """An .env from an older release lists the removed ``liquid=9052``
+    Tor listener; the upgrade step removes only that entry and keeps
+    every other line, including a stored Liquid seed."""
+    seed = "ANONYMIZE_LIQUID_SEED_FERNET=" + "A" * 43 + "="
+    out = _run_upgrade_env(f"X=1\nANONYMIZE_TOR_SOCKS_PORTS={before}\n{seed}\n", tmp_path)
+    assert out == f"X=1\nANONYMIZE_TOR_SOCKS_PORTS={after}\n{seed}\n"

@@ -730,7 +730,7 @@ class TestAdvanceSwap:
         hold-invoice only settles on preimage reveal — if Boltz refunded
         the on-chain lockup it means the preimage was never revealed,
         the wallet's LN HTLC will be cancelled, and the user's sats
-        remain liquid. No alarm warranted.
+        stay put. No alarm warranted.
         """
         import logging
 

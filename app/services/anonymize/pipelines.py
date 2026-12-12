@@ -8,8 +8,7 @@ pipeline" — is enforced both at session-creation time and at hop-
 execution boundaries (so a corrupted DB row cannot bypass the rule).
 
 The lightning-side sources use the ``ln_self_pay`` + ``reverse``
-hops; the on-chain self-source and Liquid round-trip paths add the
-rest.
+hops; the on-chain self-source path adds the rest.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from app.models.anonymize_session import AnonymizeSourceKind
 # pipeline. ``ln_self_pay`` and ``reverse`` serve the LN-source path;
 # the others are accepted by validators only when their feature guard
 # is enabled.
-HopKind = Literal["submarine", "ln_self_pay", "priv_channel", "liquid", "reverse"]
+HopKind = Literal["submarine", "ln_self_pay", "priv_channel", "reverse"]
 
 
 @dataclass(frozen=True)

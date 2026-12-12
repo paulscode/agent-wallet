@@ -3002,117 +3002,6 @@
                             middleware and contains no inline JS (item 1).
                         -->
                         <div x-show="activeTab === 'anonymize'" x-cloak x-init="anonymizeInitTab()">
-                            <!-- Liquid indexer reachability banner.
-                                 Visible only when the policy endpoint reports
-                                 ``liquid_indexer_reachable: false`` while the
-                                 Liquid round-trip hop is enabled. Indicates
-                                 the wallet-side electrs-liquid backend is
-                                 unreachable or stale, which will park any
-                                 ``awaiting_liquid_dwell`` sessions until the
-                                 backend recovers. -->
-                            <template x-if="anonymizePolicyLoaded && anonymizePolicy && anonymizePolicy.liquid_available && anonymizePolicy.liquid_indexer_reachable === false">
-                                <div class="bg-neon-yellow/10 border border-neon-yellow/30 rounded-lg p-3 mb-4 flex items-start gap-2">
-                                    <i data-lucide="alert-triangle" class="w-4 h-4 text-neon-yellow flex-shrink-0 mt-0.5"></i>
-                                    <div class="flex-1 min-w-0">
-                                        <p class="text-xs font-medium text-neon-yellow">Liquid backend not ready yet</p>
-                                        <p class="text-[11px] text-gray-300 mt-1">
-                                            The wallet cannot reach the Liquid chain indexer right now.
-                                            Liquid round-trip sessions will be unavailable, and any
-                                            in-flight sessions will pause at the dwell step until the
-                                            indexer reports as healthy.
-                                        </p>
-                                        <p class="text-[11px] text-gray-300 mt-1">
-                                            <span class="font-medium text-neon-yellow/90">First-time setup:</span>
-                                            if you just enabled Liquid, this is expected. The
-                                            <code class="text-[10px] bg-black/30 px-1 rounded">elementsd</code>
-                                            container must complete its initial block download
-                                            (typically several hours on first run) before
-                                            <code class="text-[10px] bg-black/30 px-1 rounded">electrs-liquid</code>
-                                            can start indexing (another hour or two). This banner will
-                                            clear automatically once both are caught up — you can leave
-                                            the stack running in the background.
-                                        </p>
-                                        <p class="text-[11px] text-gray-300 mt-1">
-                                            If you operate the indexer container yourself and the wait
-                                            has been longer than a day, check that
-                                            <code class="text-[10px] bg-black/30 px-1 rounded">elementsd</code>
-                                            and <code class="text-[10px] bg-black/30 px-1 rounded">electrs-liquid</code>
-                                            are running.
-                                        </p>
-                                    </div>
-                                </div>
-                            </template>
-                            <!-- Residual L-BTC recovery banner.
-                                 Surfaced whenever the ``/anonymize/liquid-residuals``
-                                 endpoint returns one or more pending
-                                 rows: outputs that the post-completion
-                                 scan has located on-chain but that
-                                 have not yet been recovered or
-                                 acknowledged as dust. Per-row controls
-                                 invoke the dashboard endpoints to
-                                 drive the lbtc→LN submarine swap
-                                 (recoverable rows) or to acknowledge
-                                 as dust (sub-threshold rows). -->
-                            <template x-if="anonymizeLiquidResiduals && anonymizeLiquidResiduals.rows && anonymizeLiquidResiduals.rows.length > 0">
-                                <div class="bg-neon-yellow/5 border border-neon-yellow/30 rounded-lg p-3 mb-4">
-                                    <div class="flex items-start gap-2 mb-2">
-                                        <i data-lucide="droplet" class="w-4 h-4 text-neon-yellow flex-shrink-0 mt-0.5"></i>
-                                        <div class="flex-1 min-w-0">
-                                            <p class="text-xs font-medium text-neon-yellow">
-                                                Residual L-BTC awaiting recovery
-                                            </p>
-                                            <p class="text-[11px] text-gray-300 mt-1">
-                                                One or more anonymize sessions left a Liquid output
-                                                that was not swept into the destination payment.
-                                                Recover above-threshold residuals via a Boltz
-                                                submarine swap to Lightning; acknowledge sub-threshold
-                                                rows as dust to hide them.
-                                            </p>
-                                            <p class="text-[11px] text-gray-400 mt-1">
-                                                <span x-text="anonymizeLiquidResiduals.recoverable_count"></span>
-                                                recoverable
-                                                (<span x-text="anonymizeLiquidResiduals.recoverable_value_sat"></span> sat),
-                                                dust threshold
-                                                <span x-text="anonymizeLiquidResiduals.dust_threshold_sat"></span>
-                                                sat.
-                                            </p>
-                                        </div>
-                                    </div>
-                                    <p x-show="anonymizeLiquidResidualsError"
-                                       class="text-[11px] text-red-400 mt-1"
-                                       x-text="anonymizeLiquidResidualsError"></p>
-                                    <ul class="mt-2 divide-y divide-navy-700 border-t border-navy-700">
-                                        <template x-for="r in anonymizeLiquidResiduals.rows" x-bind:key="r.id">
-                                            <li class="flex items-center justify-between gap-3 py-2">
-                                                <div class="min-w-0 flex-1">
-                                                    <p class="text-xs text-white font-mono truncate"
-                                                       x-text="(r.value_sat) + ' sat · ' + (r.address || '').slice(0, 22) + '…'"></p>
-                                                    <p class="text-[11px] text-gray-500"
-                                                       x-text="(r.txid || '').slice(0, 16) + ':' + r.vout + (r.is_dust ? ' · below dust threshold' : '')"></p>
-                                                </div>
-                                                <div class="flex items-center gap-2">
-                                                    <template x-if="!r.is_dust">
-                                                        <button type="button"
-                                                                class="px-2.5 py-1 rounded text-[11px] font-medium bg-neon-cyan/15 border border-neon-cyan/30 text-neon-cyan hover:bg-neon-cyan/25 disabled:opacity-50"
-                                                                :disabled="anonymizeResidualRowBusy(r.id)"
-                                                                x-on:click="anonymizeResidualSwapOut(r.id)">
-                                                            Swap to Lightning
-                                                        </button>
-                                                    </template>
-                                                    <template x-if="r.is_dust">
-                                                        <button type="button"
-                                                                class="px-2.5 py-1 rounded text-[11px] font-medium bg-navy-800 border border-navy-700 text-gray-300 hover:bg-navy-700 disabled:opacity-50"
-                                                                :disabled="anonymizeResidualRowBusy(r.id)"
-                                                                x-on:click="anonymizeResidualAcknowledgeDust(r.id)">
-                                                            Acknowledge as dust
-                                                        </button>
-                                                    </template>
-                                                </div>
-                                            </li>
-                                        </template>
-                                    </ul>
-                                </div>
-                            </template>
                             <div class="bg-navy-900 border border-navy-700 rounded-lg p-4 mb-4">
                                 <div class="flex items-center justify-between gap-3 mb-2">
                                     <h3 class="text-sm font-medium text-white flex items-center gap-2">
@@ -3233,9 +3122,8 @@
                                                 <!- Per-session recovery banner.
                                                      Fed by the on-toggle fetch of the session
                                                      detail endpoint; aggregates the worst
-                                                     severity across the LN↔on-chain and
-                                                     Liquid hop swap legs plus any session-
-                                                     level hint (e.g. liquid dwell stuck).
+                                                     severity across the submarine and
+                                                     reverse swap legs.
                                                      Hidden when the classifier says ok/info.
                                                 -->
                                                 <template x-if="anonymizeRecoveryVisible(s)">
@@ -3251,36 +3139,6 @@
                                                                    x-text="(anonymizeRecoveryFor(s) || {}).headline"></p>
                                                                 <p class="text-[11px] text-gray-300 mt-0.5"
                                                                    x-text="(anonymizeRecoveryFor(s) || {}).detail"></p>
-                                                                <!-- Liquid leg-2 lockup refund levers. Surfaced
-                                                                     by the recovery classifier when the wallet's
-                                                                     L-BTC submarine lockup is stuck. Cooperative
-                                                                     first; unilateral (script-path, no timelock) as fallback. -->
-                                                                <template x-if="anonymizeRecoveryHasAction(s, 'liquid_cooperative_refund')">
-                                                                    <div class="flex flex-wrap items-center gap-2 mt-1.5">
-                                                                        <button type="button"
-                                                                                class="text-[11px] px-2 py-1 rounded bg-neon-cyan/15 border border-neon-cyan/30 text-neon-cyan hover:bg-neon-cyan/25 transition-all"
-                                                                                x-on:click="anonymizeInvokeAction(s.id, 'liquid_cooperative_refund')">
-                                                                            Refund Liquid funds
-                                                                        </button>
-                                                                        <button type="button"
-                                                                                class="text-[11px] px-2 py-1 rounded text-gray-400 hover:text-gray-100 hover:bg-navy-800"
-                                                                                x-on:click="anonymizeInvokeAction(s.id, 'liquid_unilateral_refund')">
-                                                                            Refund after timeout
-                                                                        </button>
-                                                                    </div>
-                                                                </template>
-                                                                <!-- Liquid leg-1 reverse-swap claim lever. Surfaced
-                                                                     when the wallet's cooperative claim is stuck after
-                                                                     revealing the preimage — the L-BTC must be landed. -->
-                                                                <template x-if="anonymizeRecoveryHasAction(s, 'liquid_reverse_unilateral_claim')">
-                                                                    <div class="flex flex-wrap items-center gap-2 mt-1.5">
-                                                                        <button type="button"
-                                                                                class="text-[11px] px-2 py-1 rounded bg-neon-cyan/15 border border-neon-cyan/30 text-neon-cyan hover:bg-neon-cyan/25 transition-all"
-                                                                                x-on:click="anonymizeInvokeAction(s.id, 'liquid_reverse_unilateral_claim')">
-                                                                            Claim Liquid funds
-                                                                        </button>
-                                                                    </div>
-                                                                </template>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -3477,45 +3335,6 @@
                                          directly (no Step 2); ext sources transition to Step 2
                                          (deposit primitive). -->
                                     <div x-show="anonymizeWizardStep === 1" class="space-y-4">
-                                        <!- — Liquid hop opt-in (above the source picker
-                                             per operator UX call). One-line toggle; the popover
-                                             explains the privacy / time tradeoff. Hidden
-                                             entirely when the operator has not enabled the
-                                             Liquid hop OR has flagged the integration
-                                             unverified — driven by /anonymize/policy's
-                                             ``liquid_available`` flag so we never surface a
-                                             control whose backend silently no-ops. -->
-                                        <label class="flex items-start gap-2 cursor-pointer"
-                                               x-show="anonymizePolicy && anonymizePolicy.liquid_available">
-                                            <input type="checkbox"
-                                                   x-model="anonymizeWizardPreferLiquid"
-                                                   x-on:change="_debounceAnonymizeQuote()"
-                                                   class="mt-0.5 h-4 w-4 rounded border-navy-600 bg-navy-900 text-emerald-500 focus:ring-emerald-500">
-                                            <span class="text-xs">
-                                                <span class="inline-flex items-center gap-1">
-                                                    <span class="text-gray-200">Route through Liquid (amount-blinding hop)</span>
-                                                    <span class="relative inline-flex items-center">
-                                                        <button type="button"
-                                                                class="text-gray-500 hover:text-emerald-400 focus:text-emerald-400 transition-colors focus:outline-none"
-                                                                x-on:click.stop="anonymizeToggleInfoTip('liquid-route')"
-                                                                aria-label="What is the Liquid hop?">
-                                                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
-                                                            </svg>
-                                                        </button>
-                                                        <div x-show="anonymizeInfoTipOpen === 'liquid-route'" x-cloak
-                                                             x-on:click.stop="anonymizeInfoTipOpen"
-                                                             class="absolute top-full left-0 mt-2 w-72 z-30 p-3 rounded-lg bg-navy-700 border border-navy-500 shadow-xl text-xs text-gray-200 leading-relaxed normal-case">
-                                                            <p class="font-semibold text-white mb-1.5">Route through Liquid</p>
-                                                            <p>Liquid is a Bitcoin-pegged sidechain run by a consortium of exchanges. When this is checked, your funds briefly move to Liquid between the two Lightning legs.</p>
-                                                            <p class="mt-1.5">On Liquid, the actual amount in every transaction is cryptographically hidden (only the sender and receiver see it) — so an observer can't match your incoming Lightning amount to your outgoing one.</p>
-                                                            <p class="mt-1.5 text-gray-400"><strong class="text-gray-200">Tradeoff:</strong> sessions take 3–24 hours longer because of the deliberate dwell time.</p>
-                                                        </div>
-                                                    </span>
-                                                </span>
-                                            </span>
-                                        </label>
-
                                         <!-- Source picker — Braiins-Deposit-style button-card grid.
                                              "Where should the sats come from?" header + Agent
                                              Wallet and External Source section labels + ⓘ
@@ -3856,7 +3675,7 @@
 
                                         <!-- Inline quote review — auto-fetched when amount +
                                              destination + source are valid. Shows the advisory
-                                             tier, min chunks, Liquid status, and residual leakage
+                                             tier, min chunks, and residual leakage
                                              notes BEFORE the user clicks Confirm so they can
                                              make an informed decision. -->
                                         <div x-show="anonymizeQuoteLoading"
@@ -3886,7 +3705,7 @@
                                                              class="absolute top-full left-0 mt-2 w-64 z-30 p-3 rounded-lg bg-navy-700 border border-navy-500 shadow-xl text-xs text-gray-200 leading-relaxed normal-case">
                                                             <p class="font-semibold text-white mb-1.5">Advisory tier</p>
                                                             <p>An honest assessment of the privacy this session can deliver: <span class="text-red-300">weak</span>, <span class="text-amber-300">moderate</span>, or <span class="text-emerald-300">strong</span>.</p>
-                                                            <p class="mt-1.5 text-gray-400">The wallet caps this based on real-world limits of your current setup (single operator, no Liquid hop, etc.), NOT marketing claims.</p>
+                                                            <p class="mt-1.5 text-gray-400">The wallet caps this based on real-world limits of your current setup (single operator, on-chain entry and exit, etc.), NOT marketing claims.</p>
                                                         </div>
                                                     </span>
                                                     <span class="px-2 py-0.5 rounded text-xs font-semibold"
@@ -3901,16 +3720,6 @@
                                                     <span class="text-gray-400">Min chunks for tier</span>
                                                     <span class="text-white font-mono"
                                                           x-text="anonymizeQuoteOrEmpty.min_executed_chunks_for_target_tier || ''"></span>
-                                                </div>
-                                                <div class="flex justify-between items-center"
-                                                     x-show="anonymizeWizardPreferLiquid || anonymizeQuoteOrEmpty.uses_liquid">
-                                                    <span class="text-gray-400">Liquid hop</span>
-                                                    <template x-if="anonymizeQuoteOrEmpty.uses_liquid">
-                                                        <span class="px-2 py-0.5 rounded text-xs font-semibold bg-cyan-600/30 text-cyan-200">enabled</span>
-                                                    </template>
-                                                    <template x-if="anonymizeWizardPreferLiquid && anonymizeQuote && !anonymizeQuoteOrEmpty.uses_liquid">
-                                                        <span class="px-2 py-0.5 rounded text-xs font-semibold bg-amber-500/30 text-amber-200">downgraded (operator disabled)</span>
-                                                    </template>
                                                 </div>
                                                 <!- — operator-attribution block.
                                                      LN-only quotes omit the submarine cell (no

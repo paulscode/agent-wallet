@@ -7,7 +7,7 @@ The package layout follows:
 * ``pipelines`` — pipeline / hop dataclasses + the normalization
   invariant validator.
 * ``hops/`` — per-hop logic (``ln_self_pay``, ``reverse``, plus the
-  on-chain submarine/private-channel and Liquid round-trip hops).
+  on-chain submarine/private-channel hops).
 * ``policy`` — :class:`AnonymityScorer`, fee estimator, jitter helpers.
 * ``coin_control`` — source-side UTXO selector and labelling rules.
 * ``http`` — pinned-JA4 / header-normalized httpx client factory.
@@ -19,7 +19,7 @@ The package layout follows:
   endpoint reads only from this cache.
 * ``chain`` — private chain-backend guard with separate clients for
   general-wallet vs anonymize chain queries.
-* ``dns`` — BIP-353 DoH resolver used by the Liquid round-trip path.
+* ``dns``: BIP-353 DoH resolver.
 * ``clock`` — NTP skew probe + dashboard health-card data.
 * ``gc`` — destination redaction + event GC + retention bitfield
   driver.
@@ -34,8 +34,8 @@ The package layout follows:
 The package covers the LN-source path; the on-chain self-source path
 adds the submarine hop, ``priv_channel`` hop, ``coin_control``
 over-pad consolidation, and the operator-registry signature
-verification surface; the external user-funded and Liquid round-trip
-paths add Liquid round-tripping.
+verification surface; the external user-funded path adds the
+external-payer source.
 """
 
 from __future__ import annotations

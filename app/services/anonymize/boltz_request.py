@@ -41,7 +41,7 @@ _REVERSE_CREATE_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
-_SUPPORTED_CHAINS: frozenset[str] = frozenset({"BTC", "L-BTC"})
+_SUPPORTED_CHAINS: frozenset[str] = frozenset({"BTC"})
 
 
 def make_reverse_create_request(
@@ -65,11 +65,8 @@ def make_reverse_create_request(
     flags the wallet's general-purpose swap path sometimes sets)
     can't slip in via the anonymize stack and fingerprint us.
 
-    The default ``from_chain`` / ``to_chain`` of ``BTC`` produces the
-    original BTC reverse-swap body. Liquid reverse swaps (LN→L-BTC)
-    pass ``to_chain="L-BTC"`` and omit ``destination_address``: Boltz
-    generates the Liquid lockup address itself (returned in the swap
-    response) so the wallet does not pre-supply a claim address.
+    ``from_chain`` / ``to_chain`` must be ``BTC``; any other chain is
+    refused.
 
     ``pad=True`` (default) adds the ``_pad`` field rounding
     the serialized body up to the next bucket from
