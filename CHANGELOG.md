@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mainnet, so a claim on testnet, signet or regtest failed.
 - The Tor NEWNYM throttle and the fail-open alert throttle no longer skip
   their first run after the host boots.
+- The BOLT 12 gateway logged every HTTP/2 frame of its gRPC server at TRACE
+  level, hundreds of lines a second, because a fixed maximum level replaced
+  its log filter. It now logs at info (debug for the gateway itself), and
+  `RUST_LOG` works again.
 
 ### Security
 

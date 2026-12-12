@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Status};
-use tracing::{info, warn, Level};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use bolt12_gateway::config::GatewayConfig;
@@ -241,9 +241,10 @@ async fn main() -> anyhow::Result<()> {
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,bolt12_gateway=debug"));
+    // The env filter is the only level control. A `with_max_level` after it
+    // replaces the filter, which logged every dependency (h2, tonic) at TRACE.
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_max_level(Level::TRACE)
         .json()
         .init();
 }
