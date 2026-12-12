@@ -129,7 +129,8 @@ jobs:
       # The data steps of 053 to 055 against a 0.4.21 database: seed it at
       # 052, upgrade to head, check every row (the script exits non-zero on
       # a mismatch), then step 055 down and up and check again. Once as a
-      # plain install, once with the LEGACY_BOLTZ_* URLs start.sh keeps.
+      # plain install, once with the LEGACY_BOLTZ_* URLs start.sh keeps, then
+      # with only the old onion, with and without Tor for Boltz.
       - name: Seeded upgrade of a 0.4.21 database
         env:
           PGPASSWORD: ci
@@ -150,6 +151,10 @@ jobs:
             LEGACY_BOLTZ_REVERSE_ONION_URL=http://reversepin.onion/v2 \
             LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 \
             seeded_upgrade
+          # Only the old onion: the wallet's rows get it when the install
+          # used Tor for Boltz, Boltz's clearnet API when it did not.
+          LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
+          BOLTZ_USE_TOR=false LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
 
   security:
     name: Dependency Audit

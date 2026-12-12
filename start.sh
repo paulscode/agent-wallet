@@ -155,7 +155,13 @@ load_env() {
             val="${line#*=}"
             # Remove leading/trailing whitespace from key
             key="$(echo "$key" | xargs)"
-            # Remove surrounding quotes from value
+            # Remove surrounding quotes from value. Remember a double-quoted
+            # one: its \" and \\ escapes are still in ``val`` (see
+            # get_env_unescaped).
+            local dq=""
+            if [[ ${#val} -ge 2 && "$val" == \"*\" ]]; then
+                dq=1
+            fi
             val="${val#\"}"
             val="${val%\"}"
             val="${val#\'}"
@@ -166,6 +172,11 @@ load_env() {
                 continue
             fi
             export "ENV_$key=$val"
+            if [[ -n "$dq" ]]; then
+                export "ENVDQ_$key=1"
+            else
+                unset "ENVDQ_$key"
+            fi
         done < "$ENV_FILE"
     fi
 }
@@ -176,6 +187,20 @@ get_env() {
     local default="${2:-}"
     local envvar="ENV_$key"
     echo "${!envvar:-$default}"
+}
+
+# ── Get an env value as the app reads it ─────────────────────────────
+# A double-quoted .env value keeps its \" and \\ escapes in ENV_*; the app
+# (python-dotenv) reads them as " and \. Use this for a value that is
+# written back in single quotes, where nothing is unescaped.
+get_env_unescaped() {
+    local val
+    val="$(get_env "$1" "${2:-}")"
+    local dqvar="ENVDQ_$1"
+    if [[ -n "${!dqvar:-}" ]]; then
+        val="$(printf '%s' "$val" | python3 -c 'import re, sys; sys.stdout.write(re.sub(r"\\([\\\"])", r"\1", sys.stdin.read()))')"
+    fi
+    printf '%s\n' "$val"
 }
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1087,7 +1112,7 @@ ${_legacy_key}=${_legacy_val}"
     # Swap provider settings an operator set by hand: kept as they are.
     swap_settings_block=""
     local _swap_override _swap_max_fee _swap_max_miner
-    _swap_override="$(get_env SWAP_PROVIDERS_OVERRIDE "")"
+    _swap_override="$(get_env_unescaped SWAP_PROVIDERS_OVERRIDE "")"
     _swap_max_fee="$(get_env SWAP_MAX_FEE_PERCENT "")"
     _swap_max_miner="$(get_env SWAP_MAX_MINER_FEE_SATS "")"
     if [[ -n "$_swap_override" ]]; then

@@ -32,7 +32,9 @@ Backfill:
   rows get that URL instead: ``LEGACY_BOLTZ_API_URL`` from the environment
   (``start.sh`` moves a non-default ``BOLTZ_API_URL`` there on upgrade), or
   ``BOLTZ_API_URL`` if it is still set, or ``LEGACY_BOLTZ_ONION_URL`` (a
-  non-default ``BOLTZ_ONION_URL``).
+  non-default ``BOLTZ_ONION_URL``) when the install used Tor for Boltz
+  (``BOLTZ_USE_TOR`` not false; without Tor it made its swaps over
+  clearnet).
 * Anonymize rows whose session recorded no operator for that leg were made
   at the leg's pinned onion: ``LEGACY_BOLTZ_REVERSE_ONION_URL`` /
   ``LEGACY_BOLTZ_SUBMARINE_ONION_URL`` (``start.sh`` moves non-default
@@ -80,11 +82,25 @@ def _env_url(*names: str) -> str | None:
     return None
 
 
+def boltz_used_tor() -> bool:
+    """Whether the 0.4.x install sent its Boltz traffic through Tor
+    (``BOLTZ_USE_TOR``, true unless set to a false value)."""
+    value = (os.environ.get("BOLTZ_USE_TOR") or "").strip().strip("'\"").strip().lower()
+    return value not in ("false", "0", "no", "off")
+
+
 def wallet_rows_url() -> str:
     """The URL the wallet's own swaps were made with: the install's old
-    ``BOLTZ_API_URL`` (or onion) when it set one, else Boltz's mainnet
-    API."""
-    return _env_url("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL", "LEGACY_BOLTZ_ONION_URL") or BOLTZ_CLEARNET_URL
+    ``BOLTZ_API_URL`` when it set one, else its old onion if it used Tor
+    for Boltz, else Boltz's mainnet API."""
+    url = _env_url("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL")
+    if url:
+        return url
+    if boltz_used_tor():
+        url = _env_url("LEGACY_BOLTZ_ONION_URL")
+        if url:
+            return url
+    return BOLTZ_CLEARNET_URL
 
 
 def anonymize_leg_url(leg: str) -> str | None:

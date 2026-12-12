@@ -30,7 +30,13 @@ def _env(name: str) -> str:
 
 def expected_swaps() -> dict[str, tuple[str, str, str | None]]:
     """boltz_swap_id -> (provider_id, provider_base_url, managed_by)."""
-    wallet = _env("LEGACY_BOLTZ_API_URL") or _env("BOLTZ_API_URL") or _env("LEGACY_BOLTZ_ONION_URL") or BOLTZ_API
+    used_tor = _env("BOLTZ_USE_TOR").lower() not in ("false", "0", "no", "off")
+    wallet = (
+        _env("LEGACY_BOLTZ_API_URL")
+        or _env("BOLTZ_API_URL")
+        or (_env("LEGACY_BOLTZ_ONION_URL") if used_tor else "")
+        or BOLTZ_API
+    )
     reverse_pin = _env("LEGACY_BOLTZ_REVERSE_ONION_URL") or _env("LEGACY_BOLTZ_ONION_URL") or BOLTZ_ONION
     submarine_pin = _env("LEGACY_BOLTZ_SUBMARINE_ONION_URL") or _env("LEGACY_BOLTZ_ONION_URL") or BOLTZ_ONION
     return {

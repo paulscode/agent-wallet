@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 _REPO = Path(__file__).resolve().parents[2]
 _ENV_EXAMPLE = _REPO / ".env.example"
 _START_SH = _REPO / "start.sh"
@@ -206,6 +208,22 @@ def test_migration_055_uses_legacy_boltz_url(monkeypatch) -> None:
     assert mod.wallet_rows_url() == "https://testnet.boltz.exchange/api/v2"
     monkeypatch.setenv("LEGACY_BOLTZ_API_URL", "http://boltz-regtest:9001/v2")
     assert mod.wallet_rows_url() == "http://boltz-regtest:9001/v2"
+    # The old onion only when the install used Tor for Boltz.
+    monkeypatch.delenv("LEGACY_BOLTZ_API_URL", raising=False)
+    monkeypatch.delenv("BOLTZ_API_URL", raising=False)
+    monkeypatch.setenv("LEGACY_BOLTZ_ONION_URL", "http://custompin.onion/api/v2")
+    monkeypatch.delenv("BOLTZ_USE_TOR", raising=False)
+    assert mod.wallet_rows_url() == "http://custompin.onion/api/v2"
+    monkeypatch.setenv("BOLTZ_USE_TOR", "true")
+    assert mod.wallet_rows_url() == "http://custompin.onion/api/v2"
+    for off in ("false", "False", "'false'", "0"):
+        monkeypatch.setenv("BOLTZ_USE_TOR", off)
+        assert mod.wallet_rows_url() == mod.BOLTZ_CLEARNET_URL
+    monkeypatch.setenv("BOLTZ_API_URL", "https://testnet.boltz.exchange/api/v2")
+    assert mod.wallet_rows_url() == "https://testnet.boltz.exchange/api/v2"
+    monkeypatch.delenv("BOLTZ_API_URL", raising=False)
+    monkeypatch.delenv("BOLTZ_USE_TOR", raising=False)
+    monkeypatch.delenv("LEGACY_BOLTZ_ONION_URL", raising=False)
     src = path.read_text(encoding="utf-8")
     assert '{"url": wallet_rows_url()}' in src
     # Nothing at runtime reads it, so Settings does not declare it.
@@ -575,6 +593,7 @@ def _reconfigure_blocks(env: dict[str, str]) -> str:
     script = (
         'warn() { echo "WARN $*" >&2; }\n'
         + text[get_env_start:get_env_end]
+        + text[text.index("get_env_unescaped() {") : text.index("\n}\n", text.index("get_env_unescaped() {")) + 3]
         + "f() {\n"
         + text[start:end]
         + '\nprintf "%s\\n%s\\n" "${swap_settings_block}" "${legacy_boltz_block}"\n}\nf\n'
@@ -613,3 +632,60 @@ def test_start_sh_reconfigure_keeps_swap_settings(tmp_path) -> None:
     assert _reconfigure_blocks({}).strip() == ""
     text = _START_SH.read_text(encoding="utf-8")
     assert "${swap_settings_block}\n${legacy_boltz_block}" in text
+
+
+def _reconfigure_from_env_file(env_file) -> str:
+    """Like :func:`_reconfigure_blocks`, but with ``ENV_*`` set by start.sh's
+    own ``load_env`` from a real .env file."""
+    import subprocess
+
+    text = _START_SH.read_text(encoding="utf-8")
+
+    def _func(name: str) -> str:
+        start = text.index(f"{name}() {{")
+        return text[start : text.index("\n}\n", start) + 3]
+
+    start = text.index('    legacy_boltz_api_url="$(get_env LEGACY_BOLTZ_API_URL "")"')
+    end = text.index("    cors_origins=", start)
+    script = (
+        'warn() { echo "WARN $*" >&2; }\n'
+        + f"ENV_FILE={env_file}\n"
+        + _func("load_env")
+        + _func("get_env")
+        + _func("get_env_unescaped")
+        + "f() {\n"
+        + text[start:end]
+        + '\nprintf "%s\\n%s\\n" "${swap_settings_block}" "${legacy_boltz_block}"\n}\nload_env\nf\n'
+    )
+    return subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, env={"PATH": "/usr/bin:/bin"}
+    ).stdout
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Double-quoted with \" escapes (and an escaped quote inside a JSON string).
+        'SWAP_PROVIDERS_OVERRIDE="[{\\"operator_id\\":\\"local\\",\\"display_name\\":\\"Local \\\\\\"B\\\\\\"\\",'
+        '\\"clearnet_fallback\\":\\"http://boltz:9001/v2\\"}]"',
+        # Single-quoted: nothing to unescape.
+        'SWAP_PROVIDERS_OVERRIDE=\'[{"operator_id":"local","display_name":"Local \\"B\\"",'
+        '"clearnet_fallback":"http://boltz:9001/v2"}]\'',
+        # Unquoted.
+        'SWAP_PROVIDERS_OVERRIDE=[{"operator_id":"local","display_name":"Local","clearnet_fallback":"http://boltz:9001/v2"}]',
+    ],
+)
+def test_start_sh_reconfigure_keeps_a_double_quoted_override_valid(tmp_path, line) -> None:
+    """A double-quoted override has its \\" escapes undone before it is
+    written back in single quotes, so the app still reads the same JSON."""
+    import json
+
+    from dotenv import dotenv_values
+
+    before = tmp_path / "before.env"
+    before.write_text(line + "\n")
+    expected = json.loads(dotenv_values(before)["SWAP_PROVIDERS_OVERRIDE"])
+    after = tmp_path / "after.env"
+    after.write_text(_reconfigure_from_env_file(before))
+    assert json.loads(dotenv_values(after)["SWAP_PROVIDERS_OVERRIDE"]) == expected
+    assert expected[0]["operator_id"] == "local"
