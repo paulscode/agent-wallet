@@ -730,7 +730,7 @@ class Settings(BaseSettings):
 
     # ── Alerting ──
     alert_webhook_url: str = ""  # Optional webhook URL for security alerts (Slack, Discord, etc.)
-    alert_webhook_events: str = "login_failed,tor_fallback,lnd_disconnect,rate_limit_bypass,rate_limit_degraded,auth_brute_force,csrf_violation,audit_chain_broken,audit_anchor,swap_provider_kept_payment"  # comma-separated event types
+    alert_webhook_events: str = "login_failed,tor_fallback,lnd_disconnect,rate_limit_bypass,rate_limit_degraded,auth_brute_force,csrf_violation,audit_chain_broken,audit_anchor,swap_provider_kept_payment,swap_needs_review"  # comma-separated event types
     # Optional shared secret for webhook payload authentication. When set,
     # every alert carries an ``X-Agent-Wallet-Signature: sha256=<hex>``
     # header computed over the canonicalised JSON body. Receivers should

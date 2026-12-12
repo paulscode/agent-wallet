@@ -123,7 +123,13 @@ async def test_reverse_swap_claims_then_completes(service, db_session, monkeypat
     label = (await db_session.execute(select(UtxoLabel).where(UtxoLabel.txid == _CLAIM_TXID))).scalar_one_or_none()
     assert label is not None and label.vout == 0
 
-    # Phase 2: Boltz settles the hold invoice → swap completes.
+    # Phase 2: Boltz settles the hold invoice; the swap completes once our
+    # claim has 3 confirmations.
+    from unittest.mock import AsyncMock
+
+    from app.services.mempool_fee_service import mempool_fee_service
+
+    monkeypatch.setattr(mempool_fee_service, "optional_confirmations", AsyncMock(return_value={"confirmations": 3}))
     service._fake.swap_status = "invoice.settled"
     swap, err = await service.advance_swap(db_session, swap)
     assert err is None

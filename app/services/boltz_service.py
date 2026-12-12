@@ -2576,6 +2576,11 @@ class BoltzSwapService:
         if err is not None or utxos is None:
             return "unknown", None, f"{_LOCKUP_UNCHECKED}: {err}"
         want = (swap.lockup_txid or "").strip().lower()
+        expected = max(1, int(swap.onchain_amount_sats or 0))
+        if not want:
+            # With no lockup recorded, only an output of the full amount is
+            # taken for it (not dust someone sent to the address).
+            utxos = [u for u in utxos if int(u.get("value_sats") or 0) >= expected]
         if not want and not utxos:
             # Nothing at the address and no lockup recorded: ask the
             # provider which transaction it was, so the spender can be found.
@@ -2605,7 +2610,6 @@ class BoltzSwapService:
         spend_state, _spender, _serr = await self._lockup_spender(swap)
         if spend_state == "spent":
             return "spent", None, None
-        expected = max(1, int(swap.onchain_amount_sats or 0))
         full = [u for u in utxos if int(u.get("value_sats") or 0) >= expected]
         if not full:
             return "spent", None, None
@@ -2782,7 +2786,7 @@ class BoltzSwapService:
             from app.services.alert_service import send_alert
 
             await send_alert(
-                "swap_provider_kept_payment",
+                "swap_needs_review",
                 f"Swap {swap.boltz_swap_id}: {swap.error_message}",
                 details={"swap_id": swap.boltz_swap_id, "provider_id": swap.provider_id},
             )
@@ -2805,6 +2809,14 @@ class BoltzSwapService:
 
         state, _spender, err = await self._lockup_spender(swap)
         if state == "unknown":
+            # The recorded lockup may be gone (a reorg, or the provider's
+            # lockup re-broadcast under another txid): a lockup of the full
+            # amount at the address takes its place, and our claim (which
+            # spent the old one) is made again.
+            old_lockup = swap.lockup_txid
+            lstate, lhex, _lerr = await self._lockup_output_state(swap)
+            if lstate == "unspent" and swap.lockup_txid != old_lockup:
+                return await self._reclaim_vanished(db, swap, lhex)
             # The spender cannot be determined: the recorded claim completes
             # the swap only once buried.
             if swap.claim_txid:
@@ -2822,6 +2834,40 @@ class BoltzSwapService:
             if ferr:
                 return ferr
             return await self._resolve_spent_lockup(swap, ended=ended)
+        return await self._reclaim_vanished(db, swap, None)
+
+    async def _claimed_tick(self, db: AsyncSession, swap: BoltzSwap) -> Optional[str]:
+        """A CLAIMED swap: COMPLETED once our claim has
+        ``_CLAIM_COMPLETE_CONFS`` confirmations (a buried claim cannot be
+        replaced); before that, :meth:`_recheck_claimed` checks that it is
+        still what spends the lockup. Whatever the provider reports."""
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        assert swap.claim_txid
+        confs = 0
+        try:
+            info = await mempool_fee_service.optional_confirmations(swap.claim_txid)
+            if not info:
+                info, _err = await mempool_fee_service.get_transaction_confirmations(swap.claim_txid)
+            confs = int((info or {}).get("confirmations") or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swap %s on-chain confirmation check failed: %s", swap.boltz_swap_id, exc)
+        if confs >= _CLAIM_COMPLETE_CONFS:
+            swap.status = SwapStatus.COMPLETED
+            swap.completed_at = _utc_now()
+            logger.info("Swap %s complete: claim %s has %d confirmations", swap.boltz_swap_id, swap.claim_txid, confs)
+            return None
+        if swap.lockup_txid:
+            return await self._recheck_claimed(db, swap)
+        return None
+
+    async def _reclaim_vanished(self, db: AsyncSession, swap: BoltzSwap, lockup_hex: Optional[str]) -> Optional[str]:
+        """Our recorded claim spends no current lockup (it left the mempool,
+        or the lockup it spent was reorged away): once past the grace
+        period from its broadcast, and with the lockup confirmed and
+        unspent, clear it and claim again by the script path."""
+        from app.services.mempool_fee_service import mempool_fee_service
+
         broadcast_at = swap.claim_broadcast_at
         if broadcast_at is not None:
             if broadcast_at.tzinfo is None:
@@ -2847,7 +2893,7 @@ class BoltzSwapService:
             "The wallet claims again without the swap service."
         )
         logger.error("Swap %s: claim %s vanished; claiming again by the script path", swap.boltz_swap_id, old)
-        _swap, cerr = await self._claim_step(db, swap, force_unilateral=True)
+        _swap, cerr = await self._claim_step(db, swap, force_unilateral=True, lockup_hex=lockup_hex)
         return cerr
 
     def _payment_came_back(self, swap: BoltzSwap, status: str, ended: Optional[str]) -> None:
@@ -3013,7 +3059,12 @@ class BoltzSwapService:
         return await self._resolve_spent_lockup(swap, ended=ended, payment=status)
 
     async def _claim_step(
-        self, db: AsyncSession, swap: BoltzSwap, *, force_unilateral: bool = False
+        self,
+        db: AsyncSession,
+        swap: BoltzSwap,
+        *,
+        force_unilateral: bool = False,
+        lockup_hex: Optional[str] = None,
     ) -> tuple[BoltzSwap, Optional[str]]:
         """Claim a CLAIMING swap's lockup (see :meth:`_claim_mode`) and
         commit. A cooperative claim is recorded as sent before it goes
@@ -3040,19 +3091,24 @@ class BoltzSwapService:
             lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
         else:
             logger.warning("Swap %s: claiming without the swap service: %s", swap.boltz_swap_id, why)
-            if swap.lockup_txid:
-                state, _hex, _state_err = await self._lockup_output_state(swap)
-                if state == "spent":
+            if lockup_hex is None and swap.boltz_lockup_address:
+                state, state_hex, _state_err = await self._lockup_output_state(swap)
+                if state == "spent" and swap.lockup_txid:
                     # Nothing left to claim. Our claim may have spent it (its
                     # txid lost when the script failed after broadcasting):
                     # complete; else our LND says what happened.
                     resolve_err = await self._resolve_spent_lockup(swap)
                     await db.commit()
                     return swap, resolve_err
-            lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
-            if lockup_err or not lockup_hex:
-                await db.commit()
-                return swap, lockup_err or "Lockup transaction unavailable"
+                if state == "unspent":
+                    # The lockup as our chain backend shows it (refreshed if
+                    # the recorded one is gone), not the provider's word.
+                    lockup_hex = state_hex
+            if lockup_hex is None:
+                lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
+                if lockup_err or not lockup_hex:
+                    await db.commit()
+                    return swap, lockup_err or "Lockup transaction unavailable"
             lockup_problem = await self._unilateral_lockup_problem(swap, lockup_hex)
         if lockup_problem and lockup_problem.startswith(_LOCKUP_UNCONFIRMED):
             # Not an error: the claim runs on a later tick, once the lockup
@@ -3262,12 +3318,16 @@ class BoltzSwapService:
             return swap, settled_err
 
         elif boltz_status == "invoice.settled":
-            swap.status = SwapStatus.COMPLETED
-            # Clear stale transient pay-invoice copy if any.
+            # Settled with our claim on record. The provider settles when it
+            # sees our claim, possibly only in the mempool, and could still
+            # replace it with its refund near the timeout: the chain decides
+            # (complete at ``_CLAIM_COMPLETE_CONFS`` confirmations).
             if swap.error_message and swap.error_message.startswith("Payment attempt encountered a transient"):
                 swap.error_message = None
-            swap.completed_at = _utc_now()
-            logger.info("Swap %s completed successfully", swap.boltz_swap_id)
+            swap.status = SwapStatus.CLAIMED
+            settled_err = await self._claimed_tick(db, swap)
+            await db.commit()
+            return swap, settled_err
 
         # Defensive completion via on-chain confirmation. Boltz
         # reports ``invoice.settled`` once the LN HTLC is settled
@@ -3286,34 +3346,9 @@ class BoltzSwapService:
         # rest of the wallet treats as "settled enough" to count
         # as confirmed.
         elif swap.status == SwapStatus.CLAIMED and swap.claim_txid and boltz_status != "invoice.settled":
-            try:
-                from app.services.mempool_fee_service import (
-                    mempool_fee_service,
-                )
-
-                confs = await mempool_fee_service.optional_confirmations(swap.claim_txid)
-                if confs and (confs.get("confirmations") or 0) >= 3:
-                    swap.status = SwapStatus.COMPLETED
-                    swap.completed_at = _utc_now()
-                    logger.info(
-                        "Swap %s marked complete via on-chain "
-                        "confirmation (Boltz settlement not yet "
-                        "reported, claim_txid=%s)",
-                        swap.boltz_swap_id,
-                        swap.claim_txid,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(
-                    "swap %s on-chain confirmation check failed: %s",
-                    swap.boltz_swap_id,
-                    exc,
-                )
-            if swap.status == SwapStatus.CLAIMED and swap.lockup_txid:
-                # Not buried yet: check that our claim is still what spends
-                # the lockup (a claim that left the mempool is made again).
-                recheck_err = await self._recheck_claimed(db, swap)
-                await db.commit()
-                return swap, recheck_err
+            claimed_err = await self._claimed_tick(db, swap)
+            await db.commit()
+            return swap, claimed_err
 
         # Lockup transaction appeared — attempt claim
         elif boltz_status in ("transaction.mempool", "transaction.confirmed"):

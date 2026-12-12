@@ -644,6 +644,14 @@ class TestCreateReverseSwap:
 # ─── advance_swap ─────────────────────────────────────────────────────
 
 
+def _buried_claim():
+    """Our claim has 3 confirmations (settled swaps complete only then)."""
+    return patch(
+        "app.services.mempool_fee_service.mempool_fee_service.optional_confirmations",
+        AsyncMock(return_value={"confirmations": 3}),
+    )
+
+
 class TestAdvanceSwap:
     """Tests for advance_swap state machine transitions."""
 
@@ -741,8 +749,11 @@ class TestAdvanceSwap:
         db_session.add(swap)
         await db_session.commit()
 
-        with patch.object(
-            svc, "get_swap_status_from_boltz", new_callable=AsyncMock, return_value=("invoice.settled", {}, None)
+        with (
+            patch.object(
+                svc, "get_swap_status_from_boltz", new_callable=AsyncMock, return_value=("invoice.settled", {}, None)
+            ),
+            _buried_claim(),
         ):
             result_swap, err = await svc.advance_swap(db_session, swap)
 
@@ -953,8 +964,11 @@ class TestAdvanceSwap:
         db_session.add(swap)
         await db_session.commit()
 
-        with patch.object(
-            svc, "get_swap_status_from_boltz", new_callable=AsyncMock, return_value=("invoice.settled", {}, None)
+        with (
+            patch.object(
+                svc, "get_swap_status_from_boltz", new_callable=AsyncMock, return_value=("invoice.settled", {}, None)
+            ),
+            _buried_claim(),
         ):
             result_swap, err = await svc.advance_swap(db_session, swap)
 
@@ -2091,11 +2105,10 @@ class TestAdvanceSwapOnChainCompletionFallback:
         assert updated.status == SwapStatus.CLAIMED
 
     @pytest.mark.asyncio
-    async def test_invoice_settled_still_wins_over_confirmation_check(self, db_session):
-        """The Boltz ``invoice.settled`` branch is the primary path;
-        the on-chain confirmation fallback only triggers when Boltz
-        is silent. Pin that ``invoice.settled`` short-circuits the
-        defensive branch."""
+    async def test_invoice_settled_alone_does_not_complete(self, db_session):
+        """``invoice.settled`` does not complete a swap whose claim is not
+        buried: the provider settles on seeing our claim, possibly only in
+        the mempool. With 3 confirmations it completes."""
         swap = BoltzSwap(
             id=uuid4(),
             api_key_id=uuid4(),
@@ -2111,29 +2124,18 @@ class TestAdvanceSwapOnChainCompletionFallback:
         await db_session.commit()
 
         svc = BoltzSwapService()
-        # If Boltz reports invoice.settled, we should complete via
-        # the primary path WITHOUT hitting the optional_confirmations
-        # call (no Electrum round-trip needed).
-        confs_mock = AsyncMock(return_value=None)
-        with (
-            patch.object(
-                svc,
-                "get_swap_status_from_boltz",
-                new_callable=AsyncMock,
-                return_value=("invoice.settled", {}, None),
-            ),
-            patch(
-                "app.services.mempool_fee_service.mempool_fee_service.optional_confirmations",
-                confs_mock,
-            ),
-        ):
+        confs_mock = AsyncMock(return_value={"confirmations": 1})
+        status = patch.object(
+            svc, "get_swap_status_from_boltz", new_callable=AsyncMock, return_value=("invoice.settled", {}, None)
+        )
+        confs = patch("app.services.mempool_fee_service.mempool_fee_service.optional_confirmations", confs_mock)
+        with status, confs:
             updated, err = await svc.advance_swap(db_session, swap)
-
+            assert updated.status == SwapStatus.CLAIMED
+            confs_mock.return_value = {"confirmations": 3}
+            updated, err = await svc.advance_swap(db_session, swap)
         assert err is None
         assert updated.status == SwapStatus.COMPLETED
-        # The defensive on-chain confirmation branch must NOT have
-        # been invoked — the primary settlement path took precedence.
-        confs_mock.assert_not_called()
 
 
 class TestAdvanceSwapConcurrentClaimRace:

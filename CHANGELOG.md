@@ -300,11 +300,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     default `ALERT_WEBHOOK_EVENTS`; add it to yours). When the spender
     cannot be found, the wallet waits and checks again; with no record
     of the lockup at all and the payment succeeded, the swap fails with
-    "This swap needs review: ..." and the same alert.
+    "This swap needs review: ..." and a new `swap_needs_review` alert
+    (also in the default `ALERT_WEBHOOK_EVENTS`). An output at the lockup
+    address smaller than the swap's amount is never taken for its lockup.
   - A claim of the wallet's (swap at "claimed") is checked against the
-    chain whatever the service reports: the swap completes once the claim
-    has 3 confirmations, and a claim that left the mempool while the
-    lockup is confirmed and unspent is made again by the script path.
+    chain whatever the service reports, "settled" included: the swap
+    completes once the claim has 3 confirmations. A claim that left the
+    mempool while the lockup is confirmed and unspent, or whose lockup a
+    reorg replaced with another lockup at the same address, is made again
+    by the script path, on the lockup the chain backend shows. With an
+    Electrum backend, the check of what spent a lockup never falls back
+    to the public mempool API (which would show it the lockup).
   - "Refunded" from the service, and "failed" or "expired" for a swap
     whose lockup the wallet saw, are checked against your LND (the
     payment by its hash): failed means your payment came back, and the

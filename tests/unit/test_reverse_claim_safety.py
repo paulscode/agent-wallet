@@ -746,3 +746,115 @@ async def test_esplora_outspend_and_electrum_history_scan():
     el._request_or_error = _rpc  # type: ignore[method-assign]
     assert await el.get_outspend(LOCKUP_TXID, 0, LOCKUP_ADDR) == ({"spent": True, "txid": OUR_CLAIM_TXID}, None)
     assert await el.get_outspend(LOCKUP_TXID, 2, LOCKUP_ADDR) == ({"spent": False, "txid": None}, None)
+
+
+# ── settled CLAIMED swaps, reorged lockups, dust, Electrum privacy ───
+
+LOCKUP2_HEX = _tx("33" * 32, 99_000, LOCKUP_SPK)
+LOCKUP2_TXID = compute_txid_from_hex(LOCKUP2_HEX)
+
+
+@pytest.mark.parametrize(("confs", "status"), [(0, SwapStatus.CLAIMED), (3, SwapStatus.COMPLETED)])
+async def test_settled_with_our_claim_completes_only_once_buried(db_session, chain, monkeypatch, confs, status):
+    chain.lockup_spent_by(OUR_CLAIM_TXID)
+    chain.confs[OUR_CLAIM_TXID] = confs
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _claimed(claim_txid=OUR_CLAIM_TXID))
+    svc = _service(tip=TIMEOUT - 1, provider_status="invoice.settled")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == status and swap.claim_txid == OUR_CLAIM_TXID
+
+
+async def test_settled_after_our_claim_was_replaced_by_the_refund_is_not_complete(db_session, chain, monkeypatch):
+    chain.lockup_spent_by(REFUND_TXID)
+    _lnd(monkeypatch, "SUCCEEDED")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _claimed(claim_txid=OUR_CLAIM_TXID))
+    svc = _service(tip=TIMEOUT + 1, provider_status="invoice.settled")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.FAILED
+    assert swap.error_message.startswith(PROVIDER_KEPT_PAYMENT_MARK)
+
+
+class _HexNode(_Node):
+    def __init__(self, *results):
+        super().__init__(*results)
+        self.lockup_hexes: list[str] = []
+
+    async def __call__(self, path, payload, *, label, proxied):
+        self.lockup_hexes.append(payload["lockupTxHex"])
+        return await super().__call__(path, payload, label=label, proxied=proxied)
+
+
+async def test_a_reorged_lockup_under_a_claimed_swap_is_claimed_again(db_session, chain, monkeypatch):
+    """A reorg removed the recorded lockup (and our claim with it); the
+    provider's lockup is now another transaction at the same address. The
+    claim is made again, on that lockup."""
+    del chain.txs[LOCKUP_TXID]
+    del chain.txs[OUR_CLAIM_TXID]
+    chain.txs[LOCKUP2_TXID] = LOCKUP2_HEX
+    chain.utxos[LOCKUP_ADDR] = [{"txid": LOCKUP2_TXID, "vout": 0, "value_sats": 99_000, "confirmed": True}]
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _claimed(claim_txid=OUR_CLAIM_TXID))
+    svc = _service(tip=TIMEOUT - 20, provider_status="transaction.confirmed")
+    svc.get_lockup_transaction = AsyncMock(return_value=(LOCKUP_HEX, None))  # type: ignore[method-assign]
+    node = _HexNode((0, OTHER_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.lockup_txid == LOCKUP2_TXID
+    assert node.modes == ["unilateral"] and node.lockup_hexes == [LOCKUP2_HEX]
+    assert any(e.get("event") == "claim_vanished" for e in swap.status_history)
+    assert swap.claim_txid == OTHER_TXID
+
+
+async def test_the_refreshed_lockup_is_what_gets_claimed(db_session, chain, monkeypatch):
+    """The claim spends the lockup our chain backend shows, not the stale one
+    the provider still names."""
+    chain.lockup_unspent()
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _swap(lockup_txid="cd" * 32))
+    svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
+    svc.get_lockup_transaction = AsyncMock(return_value=(LOCKUP2_HEX, None))  # type: ignore[method-assign]
+    node = _HexNode((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert node.lockup_hexes == [LOCKUP_HEX]
+
+
+async def test_dust_at_the_address_is_not_taken_for_the_lockup(db_session, chain, monkeypatch):
+    chain.txs[OTHER_TXID] = OTHER_HEX
+    chain.utxos[LOCKUP_ADDR] = [{"txid": OTHER_TXID, "vout": 0, "value_sats": 546, "confirmed": True}]
+    _lnd(monkeypatch, "SUCCEEDED")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _swap(status=SwapStatus.INVOICE_PAID))
+    svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
+    svc.get_lockup_transaction = AsyncMock(return_value=(None, "gone"))  # type: ignore[method-assign]
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.lockup_txid is None and node.modes == []
+    assert swap.error_message.startswith("This swap needs review:")
+    assert alert.await_args.args[0] == "swap_needs_review"
+
+
+async def test_needs_review_alert_is_on_by_default():
+    from app.core.config import Settings
+
+    assert "swap_needs_review" in Settings.model_fields["alert_webhook_events"].default.split(",")
+
+
+async def test_the_electrum_outspend_never_falls_back_to_public_http(monkeypatch):
+    from app.services.mempool_fee_service import MempoolFeeService
+
+    svc = MempoolFeeService.__new__(MempoolFeeService)
+    electrum = MagicMock()
+    electrum.get_outspend = AsyncMock(return_value=(None, "electrum: history fetch failed"))
+    svc._electrum = electrum
+    svc._mode = "auto"
+    http = AsyncMock(return_value=({"spent": False, "txid": None}, None))
+    monkeypatch.setattr("app.services.chain.mempool_http.MempoolHttpBackend.get_outspend", http)
+    out, err = await svc.get_outspend(LOCKUP_TXID, 0, LOCKUP_ADDR)
+    assert out is None and "history fetch failed" in err
+    http.assert_not_called()

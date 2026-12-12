@@ -282,7 +282,12 @@ class MempoolFeeService(MempoolHttpBackend):
     ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         if self._electrum is None:
             return await super().get_outspend(txid, vout, address)
-        return await self._dispatch("get_outspend", txid, vout, address)
+        # No fall back to the public HTTP backend for this lookup: it would
+        # hand a swap's lockup txid to a third party. A failed (or partly
+        # failed) Electrum scan is "not known", and is asked again later.
+        return cast(
+            "tuple[Optional[dict[str, Any]], Optional[str]]", await self._electrum.get_outspend(txid, vout, address)
+        )
 
     async def get_mempool_stats(
         self,

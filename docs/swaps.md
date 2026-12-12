@@ -255,7 +255,7 @@ transitions through these states. Every transition is appended to
 | `invoice_paid`   | Lightning HTLC settled into the swap service, which now owes us the lockup TX. |
 | `claiming`       | Lockup TX seen on-chain; the cooperative Musig2 claim runs once it has a confirmation. |
 | `claimed`        | Claim TX broadcast. |
-| `completed`      | Claim TX has at least 1 confirmation. Funds are in your destination address. |
+| `completed`      | Claim TX has at least 3 confirmations. Funds are in your destination address. |
 | `failed`         | Unrecoverable error; see `error_message` and the audit chain. |
 | `cancelled`      | Operator cancelled before invoice payment, or the swap service timed out before lockup. |
 | `refunded`       | The swap service took its lockup back and your LND shows the Lightning payment failed back (or was never made). |
@@ -268,10 +268,8 @@ re-broadcast under a new txid is found at the lockup address); spent, it
 asks its chain backend which transaction spent the lockup output. If
 that pays the destination it is the wallet's own claim, which it records
 (also after the claim's output was spent onward), and the swap completes
-once that claim has 3 confirmations. A recorded claim is checked the
-same way whatever the service reports: one that left the mempool while
-the lockup is confirmed and unspent is made again by the script path. If it pays
-elsewhere and LND shows the payment succeeded, the swap fails with "The
+once that claim has 3 confirmations. If the spender pays elsewhere and
+LND shows the payment succeeded, the swap fails with "The
 swap service took your Lightning payment ..." and a
 `swap_provider_kept_payment` alert. If it cannot be found, the wallet
 waits. When the service reports a refund, or fails or expires a swap
@@ -279,6 +277,19 @@ whose lockup the wallet saw, the wallet asks LND about its payment (by
 hash): failed means the payment came back; succeeded means the service
 had the preimage, and the swap fails with the same message and alert
 unless the lockup can still be claimed.
+
+A recorded claim is checked against the chain the same way whatever the
+service reports, "settled" included: the swap completes only once the
+claim has 3 confirmations, since a service can settle on seeing the claim
+in the mempool and then replace it with its refund near the timeout. A
+claim that left the mempool while the lockup is confirmed and unspent, or
+whose lockup a reorg replaced with another lockup at the same address, is
+made again by the script path. With no record of the lockup, only an
+output of at least the swap's amount counts as the lockup; with nothing
+to go on and the payment succeeded, the swap fails with "This swap needs
+review: ..." and a `swap_needs_review` alert. With an Electrum backend,
+the lookup of what spent a lockup never falls back to the public mempool
+API.
 
 Funds are never lost in any of these terminal states: a Lightning
 HTLC that doesn't settle is automatically refunded by LND, and a
