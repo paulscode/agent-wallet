@@ -962,6 +962,11 @@ class Settings(BaseSettings):
     anonymize_onchain_min_interleg_delay_s: int = 6 * 3600
     anonymize_onchain_max_interleg_delay_s: int = 48 * 3600
     anonymize_claim_broadcast_jitter_s: int = 3600
+    # The reverse claim hands the operator our preimage. It is not signed
+    # with fewer blocks than this left before the swap's timeout (our
+    # payment then fails back instead), and the broadcast jitter is cut so
+    # the claim goes out with at least this many blocks to spare.
+    anonymize_claim_min_blocks_left: int = 12
     anonymize_utc_quiet_window: str = ""  # "" or "HH:HH" pair
     anonymize_ext_deposit_min_dwell_s: int = 2 * 3600
     anonymize_ext_deposit_max_dwell_s: int = 24 * 3600

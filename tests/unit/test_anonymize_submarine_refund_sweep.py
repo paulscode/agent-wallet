@@ -46,7 +46,7 @@ def _row(status: str, *, swap_status: str = "transaction.mempool") -> AnonymizeS
 def harness(db_engine, monkeypatch):
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
-    state = {"tip": TIMEOUT, "invoice_state": "OPEN"}
+    state = {"tip": TIMEOUT, "invoice_state": "OPEN", "refund_seen": True, "refund_confs": 0, "resent": []}
     refund = AsyncMock(return_value=("0200refund", None))
     broadcast = AsyncMock(return_value=("ab" * 32, None))
     deps = SubmarineHopDeps(
@@ -63,6 +63,22 @@ def harness(db_engine, monkeypatch):
         return state["tip"], None
 
     monkeypatch.setattr(chain_egress, "get_anonymize_tip_height", _tip)
+
+    async def _confs(txid, **_):
+        return {
+            "txid": txid,
+            "seen": state["refund_seen"],
+            "confirmed": state["refund_confs"] > 0,
+            "confirmations": state["refund_confs"],
+            "block_height": None,
+        }, None
+
+    async def _resend(tx_hex, **_):
+        state["resent"].append(tx_hex)
+        return "cd" * 32, None
+
+    monkeypatch.setattr(chain_egress, "get_anonymize_tx_confirmations", _confs)
+    monkeypatch.setattr(chain_egress, "anonymize_broadcast_tx", _resend)
     monkeypatch.setattr("app.core.bolt11.payment_hash_from_bolt11", lambda inv: "cd" * 32)
     lnd = MagicMock()
 
@@ -145,3 +161,39 @@ async def test_leaves_sessions_the_hop_still_drives(harness) -> None:
     await anon_service._submarine_refund_sweep_run()
 
     refund.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refund_the_chain_lost_is_resent_not_resigned(harness, db_engine) -> None:
+    """A broadcast that never got out (or a backend that dropped it): the
+    same signed refund is sent again; a second, different refund would
+    double-spend the first."""
+    state, refund, _broadcast, add = harness
+    row = _row(AnonymizeStatus.FAILED.value)
+    await add(row)
+    await anon_service._submarine_refund_sweep_run()
+    refund.assert_awaited_once()
+
+    state["refund_seen"] = False
+    await anon_service._submarine_refund_sweep_run()
+
+    refund.assert_awaited_once()  # not signed again
+    assert state["resent"] == ["0200refund"]
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_refund_is_marked_and_left_alone(harness, db_engine) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    state, _refund, _broadcast, add = harness
+    row = _row(AnonymizeStatus.FAILED.value)
+    await add(row)
+    await anon_service._submarine_refund_sweep_run()
+    state["refund_confs"] = 2
+    await anon_service._submarine_refund_sweep_run()
+
+    async with async_sessionmaker(db_engine)() as db:
+        got = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == row.id))).scalar_one()
+    assert got.pipeline_json["submarine_refund_confirmed"] is True
+    assert got.pipeline_json["submarine_refund_tx_hex"] == "0200refund"

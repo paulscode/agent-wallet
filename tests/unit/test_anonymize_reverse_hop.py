@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -888,9 +889,11 @@ async def test_claim_is_committed_before_the_jitter_wait(db_session, monkeypatch
     monkeypatch.setattr(reverse_mod._secrets.SystemRandom, "uniform", lambda self, a, b: 90.0)
 
     s = _claim_ready_session()
+    s.pipeline_json = {**s.pipeline_json, "reverse_timeout_block_height": 2_000}
     db_session.add(s)
     await db_session.flush()
-    out = await execute_reverse_hop_step(db_session, s, _mock_deps())
+    deps = dataclasses.replace(_mock_deps(), get_chain_tip=AsyncMock(return_value=(1_000, None)))
+    out = await execute_reverse_hop_step(db_session, s, deps)
 
     assert out.kind == "claim_broadcast"
     assert events[:2] == ["commit", "sleep:90"]
@@ -919,3 +922,29 @@ async def test_a_stored_claim_is_not_signed_again(db_session) -> None:
     assert out.kind == "noop"
     assert out.detail == "claim_signed_awaiting_broadcast"
     deps.run_claim_subprocess.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout", "tip", "expected_cap"),
+    [
+        (2_000, 1_000, 3_600.0),  # plenty of blocks: the configured cap
+        (1_020, 1_000, 8 * 300.0),  # 8 spare blocks: half their expected time
+        (1_012, 1_000, 0.0),  # nothing to spare: broadcast at once
+        (0, 1_000, 0.0),  # timeout unknown (older session)
+        (2_000, None, 0.0),  # tip unknown
+    ],
+)
+async def test_claim_jitter_stays_inside_the_swap_timeout(monkeypatch, timeout, tip, expected_cap) -> None:
+    """The operator has our preimage once the claim is signed and can refund
+    at the timeout, so the jitter must leave the claim time to confirm."""
+    from app.services.anonymize.hops.reverse import _claim_jitter_cap_s
+
+    monkeypatch.setattr(settings, "anonymize_claim_broadcast_jitter_s", 3600)
+    monkeypatch.setattr(settings, "anonymize_claim_min_blocks_left", 12)
+    s = _claim_ready_session()
+    s.pipeline_json = {**s.pipeline_json, "reverse_timeout_block_height": timeout}
+    deps = dataclasses.replace(
+        _mock_deps(), get_chain_tip=AsyncMock(return_value=(tip, None if tip is not None else "down"))
+    )
+    assert await _claim_jitter_cap_s(s, deps) == expected_cap

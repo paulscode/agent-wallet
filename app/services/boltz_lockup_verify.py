@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "check_lockup_pays",
+    "tx_outputs",
     "verify_submarine_lockup_address",
     "verify_reverse_lockup_address",
     "verify_liquid_lockup_address",
@@ -298,3 +300,71 @@ def verify_submarine_lockup_address(
     except (ValueError, TypeError):
         return False, "verifier_bad_output"
     return bool(parsed.get("ok")), str(parsed.get("reason") or ("ok" if parsed.get("ok") else "unknown"))
+
+
+def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
+    first = data[offset]
+    if first < 0xFD:
+        return first, offset + 1
+    width = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+    return int.from_bytes(data[offset + 1 : offset + 1 + width], "little"), offset + 1 + width
+
+
+def tx_outputs(tx_hex: str) -> list[tuple[int, str]]:
+    """``(value_sats, script_pubkey_hex)`` for each output of a raw tx.
+
+    Raises ``ValueError`` on anything that does not parse as a transaction.
+    """
+    try:
+        data = bytes.fromhex(tx_hex.strip())
+        pos = 4  # version
+        if data[pos] == 0x00 and data[pos + 1] != 0x00:  # segwit marker + flag
+            pos += 2
+        n_in, pos = _read_varint(data, pos)
+        for _ in range(n_in):
+            pos += 36  # outpoint
+            script_len, pos = _read_varint(data, pos)
+            pos += script_len + 4  # script + sequence
+        n_out, pos = _read_varint(data, pos)
+        outputs: list[tuple[int, str]] = []
+        for _ in range(n_out):
+            value = int.from_bytes(data[pos : pos + 8], "little")
+            pos += 8
+            script_len, pos = _read_varint(data, pos)
+            script = data[pos : pos + script_len]
+            if len(script) != script_len:
+                raise ValueError("truncated output script")
+            pos += script_len
+            outputs.append((value, script.hex()))
+        if not outputs or pos > len(data):
+            raise ValueError("no outputs")
+        return outputs
+    except (IndexError, KeyError) as exc:
+        raise ValueError(f"not a transaction: {exc}") from exc
+
+
+def check_lockup_pays(tx_hex: str, *, lockup_address: str, min_amount_sats: int, network: str) -> str | None:
+    """``None`` when ``tx_hex`` pays ``lockup_address`` at least
+    ``min_amount_sats`` in one output; otherwise why not.
+
+    Run before a cooperative claim: that claim hands the swap operator our
+    preimage, which lets it settle our Lightning payment, so the coins it
+    promised must be in the lockup first. An operator that locks less (or
+    nothing) then simply sees our payment fail back at its timeout.
+    """
+    from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+    try:
+        expected = address_to_script_pubkey(lockup_address, network).hex()
+    except Exception as exc:  # noqa: BLE001
+        return f"cannot derive the lockup script: {exc}"
+    try:
+        outputs = tx_outputs(tx_hex)
+    except ValueError as exc:
+        return f"lockup transaction does not parse: {exc}"
+    paid = [value for value, spk in outputs if spk == expected]
+    if not paid:
+        return "lockup transaction does not pay the swap's lockup address"
+    if max(paid) < int(min_amount_sats):
+        return f"lockup pays {max(paid)} sats, less than the {int(min_amount_sats)} sats agreed"
+    return None

@@ -579,6 +579,14 @@ def _no_live_fee_estimate_for_boltz_scripts(monkeypatch, request):
 
     monkeypatch.setattr(BoltzSwapService, "_tip_height_for_check", _tip)
 
+    # The lockup-on-chain check before a claim asks the chain backend too;
+    # claim-flow tests run with it passing. Its own tests are marked
+    # ``real_chain_lookups``.
+    async def _lockup_ok(self, swap, lockup_hex):
+        return None
+
+    monkeypatch.setattr(BoltzSwapService, "_reverse_lockup_problem", _lockup_ok)
+
     # Plan builders ask Boltz live whether it is answering; in tests that
     # is "no" unless a test patches it (or is marked real_chain_lookups).
     try:

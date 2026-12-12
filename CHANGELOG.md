@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stops answering altogether, the hop moves to the refund once the timeout
   passes, and a session that was given up on while its funds sat in the
   lockup is refunded once the timeout passes too, unless the operator had
-  already paid you.
+  already paid you. A refund is signed once and that same transaction is
+  sent again until it confirms.
 - **Anonymize's claims stay on Anonymize's own connections.** The claim used the
   wallet's Boltz address and Tor circuit instead of the session's operator,
   and the claim script broadcast it at once, before the hop's checks and
@@ -47,16 +48,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whether it knows the claim and sends it if not, retrying every ten
   minutes, whatever state the session is in. The signed claim is also saved
   before the randomized broadcast delay instead of after it, so a restart
-  during that delay no longer loses it.
+  during that delay no longer loses it, and the delay is shortened (or
+  skipped) so the claim goes out at least
+  `ANONYMIZE_CLAIM_MIN_BLOCKS_LEFT` (12) blocks before the swap's timeout.
 - **Claims and refunds pay a current fee rate** instead of a fixed 2 sat/vB.
   Wallet claims and refunds use the wallet's fee estimate, capped so their
   fee stays under 20,000 sats; Anonymize uses the operator's checked claim
   rate and its own estimate for refunds, and its check of the claim allows
   for that fee.
 - **Braiins deposits paid from another Lightning wallet are no longer paid
-  from yours.** A restart handed the deposit's swap, waiting for your other
-  wallet to pay it, to the wallet's swap processor, which paid it from your
-  node.
+  from yours.** A restart handed the deposit's swap (also one made by
+  "regenerate invoice"), waiting for your other wallet to pay it, to the
+  wallet's swap processor, which paid it from your node. These swaps are
+  still claimed and completed as before.
 - Bootstrap, "efficient inbound" and the dashboard's channel plans no longer
   offer a Boltz step while Boltz is not answering; the check only looked at
   whether a URL was configured.
@@ -65,6 +69,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Your preimage waits for a real lockup.** A cooperative claim hands the
+  swap service the preimage that settles your Lightning payment. Before
+  this, the wallet took the lockup transaction from the swap service on
+  its word: a service could report a lockup that pays less than agreed, or
+  one that never reached the chain, and be paid for it. Now the wallet's
+  own chain backend must show the lockup unspent, at the swap's address,
+  for at least the agreed amount, before any cooperative claim (Anonymize
+  checks the same through its own chain connection, by transaction id, and
+  also requires enough blocks left before the timeout). If the lockup never
+  checks out, nothing is revealed and your payment fails back at the
+  timeout. The fallback claim also no longer runs once the chain shows the
+  lockup already spent.
 - **A swap's timeout is checked when it is created, before the wallet pays
   or funds it.** A reverse swap must leave at least
   `BOLTZ_REVERSE_MIN_TIMEOUT_BLOCKS` (24) blocks to claim in; a submarine

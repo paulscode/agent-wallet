@@ -489,7 +489,10 @@ def process_boltz_swap(self: Any, swap_id: str, routing_fee_limit_percent: float
         result: dict[str, Any] = _run_async(_run_process_swap(swap_id, routing_fee_limit_percent))
 
         status = result.get("status", "")
-        if status in ("completed", "failed", "cancelled", "refunded", "error"):
+        # "skipped": a swap another feature drives (managed_by). Nothing for
+        # this task to do, now or later; retrying would only end in marking
+        # that feature's swap failed.
+        if status in ("completed", "failed", "cancelled", "refunded", "error", "skipped"):
             return result
 
         # Not yet terminal — retry with backoff
@@ -531,6 +534,11 @@ async def _mark_swap_failed(swap_id: str, error_message: str, *, keep_if_paid: b
     async with get_db_context() as db:
         result = await db.execute(select(BoltzSwap).where(BoltzSwap.id == swap_id))
         swap = result.scalar_one_or_none()
+        if swap is not None and swap.managed_by:
+            # Not this task's swap to fail: the feature that drives it (or,
+            # for an external payer, its claim path) decides.
+            logger.info("Not marking swap %s failed: managed by %s", swap_id, swap.managed_by)
+            return
         if (
             keep_if_paid
             and swap

@@ -1444,6 +1444,12 @@ async def test_reverse_run_claim_subprocess_returns_tx_hex_on_success(
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
 
+    # The lockup checks before signing have their own tests below.
+    async def _lockup_ok(_swap, _hex):
+        return None
+
+    monkeypatch.setattr("app.services.anonymize.hop_dispatcher._lockup_ready_for_claim", _lockup_ok)
+
     swap = BoltzSwap(
         id=_uuid4(),
         api_key_id=_uuid4(),
@@ -1504,6 +1510,12 @@ async def test_reverse_run_claim_subprocess_errors_without_tx_hex(
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
 
+    # The lockup checks before signing have their own tests below.
+    async def _lockup_ok(_swap, _hex):
+        return None
+
+    monkeypatch.setattr("app.services.anonymize.hop_dispatcher._lockup_ready_for_claim", _lockup_ok)
+
     swap = BoltzSwap(
         id=_uuid4(),
         api_key_id=_uuid4(),
@@ -1546,6 +1558,12 @@ async def test_reverse_run_claim_subprocess_forwards_claim_error(
 
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+
+    # The lockup checks before signing have their own tests below.
+    async def _lockup_ok(_swap, _hex):
+        return None
+
+    monkeypatch.setattr("app.services.anonymize.hop_dispatcher._lockup_ready_for_claim", _lockup_ok)
 
     swap = BoltzSwap(
         id=_uuid4(),
@@ -2550,3 +2568,128 @@ async def test_dispatcher_routes_ext_onchain_sourcing_to_submarine(
     await db_session.flush()
     out = await default_hop_step_fn()(db_session, sess)
     assert getattr(out, "detail", "") == sentinel
+
+
+# ── reverse claim: the lockup is checked before the preimage goes out ──
+
+_LOCKUP_ADDR = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+
+
+def _lockup_tx(value_sats: int, address: str = _LOCKUP_ADDR) -> str:
+    from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+    spk = address_to_script_pubkey(address, "bitcoin")
+    return (
+        "02000000"
+        + "01"
+        + "11" * 32
+        + "00000000"
+        + "00"
+        + "fdffffff"
+        + "01"
+        + value_sats.to_bytes(8, "little").hex()
+        + bytes([len(spk)]).hex()
+        + spk.hex()
+        + "00000000"
+    )
+
+
+def _lockup_swap(**overrides):
+    from types import SimpleNamespace
+
+    base = {"boltz_lockup_address": _LOCKUP_ADDR, "onchain_amount_sats": 245_000, "timeout_block_height": 1_000}
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+@pytest.fixture
+def lockup_chain(monkeypatch):
+    from app.core.config import settings as _settings
+    from app.services.anonymize import chain_egress as _ce
+
+    monkeypatch.setattr(_settings, "bitcoin_network", "bitcoin")
+    state = {"seen": True, "err": None, "tip": 900}
+
+    async def _confs(txid, **_):
+        if state["err"]:
+            return None, state["err"]
+        return {"txid": txid, "seen": state["seen"], "confirmed": False, "confirmations": 0, "block_height": None}, None
+
+    async def _tip(**_):
+        return state["tip"], None
+
+    monkeypatch.setattr(_ce, "get_anonymize_tx_confirmations", _confs)
+    monkeypatch.setattr(_ce, "get_anonymize_tip_height", _tip)
+    return state
+
+
+@pytest.mark.asyncio
+async def test_lockup_that_pays_in_full_with_time_left_is_claimable(lockup_chain) -> None:
+    from app.services.anonymize.hop_dispatcher import _lockup_ready_for_claim
+
+    assert await _lockup_ready_for_claim(_lockup_swap(), _lockup_tx(245_000)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tx_value", "tx_addr", "state", "swap_overrides", "expect"),
+    [
+        (171_500, _LOCKUP_ADDR, {}, {}, "less than"),  # short-funded lockup
+        (245_000, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", {}, {}, "does not pay"),
+        (245_000, _LOCKUP_ADDR, {"seen": False}, {}, "does not know"),  # made-up lockup
+        (245_000, _LOCKUP_ADDR, {"err": "tor down"}, {}, "cannot confirm"),
+        (245_000, _LOCKUP_ADDR, {"tip": 995}, {}, "blocks left"),  # too close to the timeout
+        (245_000, _LOCKUP_ADDR, {}, {"timeout_block_height": None}, "no timeout"),
+    ],
+)
+async def test_lockup_problems_stop_the_claim_before_signing(
+    lockup_chain, tx_value, tx_addr, state, swap_overrides, expect
+) -> None:
+    from app.services.anonymize.hop_dispatcher import _lockup_ready_for_claim
+
+    lockup_chain.update(state)
+    problem = await _lockup_ready_for_claim(_lockup_swap(**swap_overrides), _lockup_tx(tx_value, tx_addr))
+    assert problem is not None and expect in problem
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lockup_check_never_reaches_the_signing_call(monkeypatch, db_session, db_engine) -> None:
+    """Signing is what reveals the preimage; a lockup problem must stop
+    before it."""
+    from unittest.mock import AsyncMock
+    from uuid import uuid4 as _uuid4
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.models.boltz_swap import BoltzSwap, SwapStatus
+    from app.services.anonymize.hop_dispatcher import build_default_reverse_hop_deps
+    from app.services.boltz_service import boltz_service
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+
+    async def _short(_swap, _hex):
+        return "lockup pays 1 sats, less than the 245000 sats agreed"
+
+    monkeypatch.setattr("app.services.anonymize.hop_dispatcher._lockup_ready_for_claim", _short)
+    sign = AsyncMock(return_value=("ab" * 32, "02", None))
+    monkeypatch.setattr(boltz_service, "cooperative_claim_with_hex", sign)
+    db_session.add(
+        BoltzSwap(
+            id=_uuid4(),
+            api_key_id=_uuid4(),
+            boltz_swap_id="rev-short",
+            status=SwapStatus.INVOICE_PAID,
+            invoice_amount_sats=250_000,
+            destination_address="bcrt1qdest",
+            status_history=[],
+        )
+    )
+    await db_session.commit()
+
+    tx_hex, err = await build_default_reverse_hop_deps().run_claim_subprocess(
+        swap_id="rev-short", lockup_tx={"hex": "02"}
+    )
+
+    assert tx_hex is None and err.startswith("lockup_check:")
+    sign.assert_not_awaited()

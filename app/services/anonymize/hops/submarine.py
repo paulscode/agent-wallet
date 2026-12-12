@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.anonymize_session import (
@@ -534,14 +535,39 @@ async def _step_refund(
     )
     await db.flush()
 
-    refund_tx_hex, err = await deps.run_refund_subprocess(
-        swap_id=swap_id,
-        session=session,
-    )
-    if err is not None or not refund_tx_hex:
-        return SubmarineHopOutcome(
-            kind="error",
-            detail=f"refund_subprocess:{err or 'no_hex'}",
+    # Sign once, then only ever re-send that transaction. A second,
+    # different refund (each signing takes a fresh address) would
+    # double-spend the first if the first got out.
+    refund_tx_hex = (session.pipeline_json or {}).get("submarine_refund_tx_hex")
+    if not refund_tx_hex:
+        refund_tx_hex, err = await deps.run_refund_subprocess(
+            swap_id=swap_id,
+            session=session,
+        )
+        if err is not None or not refund_tx_hex:
+            return SubmarineHopOutcome(
+                kind="error",
+                detail=f"refund_subprocess:{err or 'no_hex'}",
+            )
+        pj_store = dict(session.pipeline_json or {})
+        pj_store["submarine_refund_tx_hex"] = refund_tx_hex
+        try:
+            from ..txpolicy import compute_txid_from_hex
+
+            pj_store["submarine_refund_txid"] = compute_txid_from_hex(refund_tx_hex)
+        except Exception:  # noqa: BLE001 — the broadcast reports the txid too
+            pass
+        session.pipeline_json = pj_store
+        await db.flush()
+        # Commit before broadcasting, so a crash after the broadcast cannot
+        # lose the transaction and lead to a different one being signed.
+        # Then take the row lock again for the rest of the tick.
+        await db.commit()
+        await db.execute(
+            select(AnonymizeSession)
+            .where(AnonymizeSession.id == session.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
     broadcast_result, broadcast_err = await deps.chain_broadcast_tx(
@@ -563,6 +589,10 @@ async def _step_refund(
         refund_txid = broadcast_result
     elif isinstance(broadcast_result, dict):
         refund_txid = broadcast_result.get("txid")
+    refund_txid = refund_txid or (session.pipeline_json or {}).get("submarine_refund_txid")
+    if refund_txid and not (session.pipeline_json or {}).get("submarine_refund_txid"):
+        # So the refund sweep can follow it to confirmation.
+        session.pipeline_json = {**(session.pipeline_json or {}), "submarine_refund_txid": refund_txid}
 
     from ..coin_control import (
         apply_refund_lockdown_label,

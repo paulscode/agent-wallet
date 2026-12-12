@@ -101,6 +101,9 @@ class ReverseHopDeps:
     # the jitter. Default None → no operator broadcast; the grace-window
     # self-broadcast still covers the claim.
     boltz_broadcast_tx: Optional[Callable[..., Awaitable[tuple[Any, Any]]]] = None
+    # Chain tip through the anonymize chain client, to keep the broadcast
+    # jitter inside the swap's timeout. Unset or failing: no jitter.
+    get_chain_tip: Optional[Callable[[], Awaitable[tuple[Any, Any]]]] = None
 
 
 @dataclass(frozen=True)
@@ -361,6 +364,8 @@ async def _issue_reverse_swap(
     # session's life, wedging it in ``EXITING`` until the bounded-
     # retry counter eventually routes it to AWAITING_RECONCILIATION.
     pj["reverse_swap_invoice"] = str(getattr(swap, "boltz_invoice", "") or "")
+    # Bounds the claim's broadcast jitter (see the claim step).
+    pj["reverse_timeout_block_height"] = int(getattr(swap, "timeout_block_height", 0) or 0)
     session.pipeline_json = pj
 
     await record_hop_attempt_completed(
@@ -790,32 +795,33 @@ async def _poll_and_claim(
         # Defensive: a non-policy-conformant hex would have been
         # caught above; this fallback simply leaves claim_txid unset.
         pass
-    # Randomized broadcast jitter: a uniform-random wait in
-    # ``[0, ANONYMIZE_CLAIM_BROADCAST_JITTER_S)`` before the broadcast,
-    # so a passive observer can't pin the broadcast moment to a known
-    # protocol step. Drawn now so the fallback deadline lies after it:
-    # the self-broadcast sweep must not send the claim during the wait.
-    jitter_cap = int(settings.anonymize_claim_broadcast_jitter_s)
+    # Randomized broadcast jitter: a uniform-random wait before the
+    # broadcast, so a passive observer can't pin the broadcast moment to a
+    # known protocol step. Capped so the claim still goes out with
+    # ``ANONYMIZE_CLAIM_MIN_BLOCKS_LEFT`` blocks to spare (the operator
+    # already has our preimage and can refund at the timeout). Drawn now so
+    # the fallback deadline lies after it: the self-broadcast sweep must not
+    # send the claim during the wait.
+    jitter_cap = await _claim_jitter_cap_s(session, deps)
     jitter_s = _secrets.SystemRandom().uniform(0.0, float(jitter_cap)) if jitter_cap > 0 else 0.0
     grace_s = int(settings.anonymize_boltz_broadcast_grace_s)
     session.broadcast_deadline_unix_s = int(session.claim_broadcast_at_ts.timestamp() + jitter_s + grace_s)
     await db.flush()
-    # Commit the signed claim before waiting. The cooperative claim has
-    # already given the operator our preimage, so from here the claim tx
-    # is the only thing that gets the coins; a restart during the wait
-    # must not roll it back. Then take the row lock again for the rest of
-    # the tick, reloading the row so the tick goes on from what is stored
-    # (another driver may have written it between the commit and the lock).
+    # Commit the signed claim before waiting: the cooperative claim has
+    # already given the operator our preimage, so from here the claim tx is
+    # the only thing that gets the coins, and a restart during the wait must
+    # not roll it back. Wait with no transaction open (Postgres ends a
+    # transaction left idle for minutes), then take the row lock again,
+    # reloading the row so the tick goes on from what is stored.
     await db.commit()
+    if jitter_s > 0:
+        await asyncio.sleep(jitter_s)
     await db.execute(
         select(AnonymizeSession)
         .where(AnonymizeSession.id == session.id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-
-    if jitter_s > 0:
-        await asyncio.sleep(jitter_s)
 
     broadcast_via_boltz = str(settings.anonymize_broadcast_via).lower() == "boltz"
     operator_broadcast_err: str | None = None
@@ -854,6 +860,31 @@ async def _poll_and_claim(
         },
     )
     return HopStepOutcome(kind="claim_broadcast", detail=str(swap_id))
+
+
+async def _claim_jitter_cap_s(session: AnonymizeSession, deps: ReverseHopDeps) -> float:
+    """Upper bound for the claim's broadcast jitter, in seconds.
+
+    The configured cap, cut to half the expected time of the blocks left
+    beyond ``ANONYMIZE_CLAIM_MIN_BLOCKS_LEFT``. No jitter when the swap's
+    timeout or the chain tip is unknown: then the claim goes out at once.
+    """
+    cap = float(int(settings.anonymize_claim_broadcast_jitter_s))
+    if cap <= 0:
+        return 0.0
+    timeout = int((session.pipeline_json or {}).get("reverse_timeout_block_height") or 0)
+    if timeout <= 0 or deps.get_chain_tip is None:
+        return 0.0
+    try:
+        tip, err = await deps.get_chain_tip()
+    except Exception:  # noqa: BLE001
+        return 0.0
+    if err is not None or tip is None:
+        return 0.0
+    spare_blocks = timeout - int(tip) - int(settings.anonymize_claim_min_blocks_left)
+    if spare_blocks <= 0:
+        return 0.0
+    return min(cap, spare_blocks * 600 / 2)
 
 
 __all__ = [

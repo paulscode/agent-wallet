@@ -1428,11 +1428,16 @@ class BraiinsDepositService:
                 exc,
             )
 
+        from app.services.boltz_service import MANAGED_BY_EXTERNAL_PAYER
+
         new_swap, swap_err = await self._boltz.create_reverse_swap(
             db=db,
             api_key_id=session.api_key_id,
             invoice_amount_sats=quote.invoice_amount_sats,
             destination_address=fresh_address,
+            # The user pays this invoice from another wallet; startup
+            # recovery must not pay it from our LND.
+            managed_by=MANAGED_BY_EXTERNAL_PAYER,
         )
         if swap_err or new_swap is None:
             return False, f"Swap creation failed: {swap_err}"

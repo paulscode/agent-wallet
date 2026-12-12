@@ -428,3 +428,140 @@ async def test_tip_for_timeout_check_prefers_the_cached_tip():
     fee_svc.get_block_tip_height = AsyncMock(return_value=(None, "down"))
     with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
         assert await svc._tip_height_for_check() is None
+
+
+# ── the preimage waits for a real lockup ─────────────────────────────
+
+_LOCKUP_HEX = (
+    "02000000"
+    + "01"
+    + "11" * 32
+    + "00000000"
+    + "00"
+    + "fdffffff"
+    + "01"
+    + (99_000).to_bytes(8, "little").hex()
+    + "0151"
+    + "00000000"
+)
+
+
+def _lockup_txid() -> str:
+    from app.services.anonymize.txpolicy import compute_txid_from_hex
+
+    return compute_txid_from_hex(_LOCKUP_HEX)
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_chain_lookups
+@pytest.mark.parametrize(
+    ("utxos", "err", "expect"),
+    [
+        ([{"txid": "LOCKUP", "value_sats": 99_000}], None, None),
+        ([{"txid": "LOCKUP", "value_sats": 70_000}], None, "no unspent lockup"),  # short-funded
+        ([{"txid": "ff" * 32, "value_sats": 99_000}], None, "no unspent lockup"),  # not the tx we'd spend
+        ([], None, "no unspent lockup"),  # made up, or already refunded
+        (None, "electrum down", "cannot check the lockup"),
+    ],
+)
+async def test_reverse_lockup_must_be_on_chain_in_full(utxos, err, expect):
+    svc = BoltzSwapService()
+    swap = _row(boltz_lockup_address="bcrt1plockup", onchain_amount_sats=99_000)
+    if utxos:
+        utxos = [{**u, "txid": _lockup_txid() if u["txid"] == "LOCKUP" else u["txid"]} for u in utxos]
+    fee_svc = MagicMock()
+    fee_svc.get_address_utxos = AsyncMock(return_value=(utxos, err))
+    with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
+        problem = await svc._reverse_lockup_problem(swap, _LOCKUP_HEX)
+    assert problem is None if expect is None else expect in problem
+
+
+@pytest.mark.asyncio
+async def test_no_cooperative_claim_until_the_lockup_checks_out(db_session):
+    """Revealing the preimage for a lockup the chain does not show would let
+    Boltz settle our payment for nothing."""
+    svc = BoltzSwapService()
+    swap = _row(status=SwapStatus.CLAIMING, boltz_lockup_address="bcrt1plockup", onchain_amount_sats=99_000)
+    db_session.add(swap)
+    await db_session.commit()
+    with (
+        patch.object(
+            svc,
+            "get_swap_status_from_boltz",
+            new_callable=AsyncMock,
+            return_value=("transaction.mempool", {"status": "transaction.mempool"}, None),
+        ),
+        patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=(_LOCKUP_HEX, None)),
+        patch.object(
+            svc,
+            "_reverse_lockup_problem",
+            new_callable=AsyncMock,
+            return_value="the chain shows no unspent lockup of at least 99000 sats",
+        ),
+        patch.object(svc, "cooperative_claim", new_callable=AsyncMock) as claim,
+    ):
+        _swap, err = await svc.advance_swap(db_session, swap)
+        txid, retry_err = await svc.retry_cooperative_claim(db_session, swap)
+    claim.assert_not_called()
+    assert "no unspent lockup" in err and txid is None and "no unspent lockup" in retry_err
+
+
+@pytest.mark.asyncio
+async def test_recovery_drives_externally_paid_swaps_without_paying_them(db_session):
+    """Braiins' external-Lightning deposit: nothing pays it from our node,
+    but recovery keeps driving it (to the claim, and to completed)."""
+    from app.services.boltz_service import MANAGED_BY_EXTERNAL_PAYER
+
+    svc = BoltzSwapService()
+    waiting = _row(boltz_swap_id="ext-created", managed_by=MANAGED_BY_EXTERNAL_PAYER)
+    claimed = _row(boltz_swap_id="ext-claimed", managed_by=MANAGED_BY_EXTERNAL_PAYER, status=SwapStatus.CLAIMED)
+    db_session.add_all([waiting, claimed])
+    await db_session.commit()
+
+    delay = MagicMock()
+    with (
+        patch("app.tasks.boltz_tasks.process_boltz_swap.delay", delay),
+        patch.object(svc, "advance_swap", new_callable=AsyncMock, return_value=(None, None)) as advance,
+    ):
+        results = await svc.recover_pending_swaps(db_session)
+
+    delay.assert_not_called()
+    assert sorted(r["boltz_swap_id"] for r in results) == ["ext-claimed", "ext-created"]
+    assert advance.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_by", ["anonymize", "external_payer"])
+async def test_running_out_of_retries_never_fails_a_managed_swap(db_session, db_engine, monkeypatch, managed_by):
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.tasks import boltz_tasks
+
+    row = _row(managed_by=managed_by)
+    db_session.add(row)
+    await db_session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def _ctx():
+        async with factory() as s:
+            yield s
+
+    monkeypatch.setattr("app.core.database.get_db_context", _ctx)
+    await boltz_tasks._mark_swap_failed(str(row.id), "Max retries exceeded", keep_if_paid=True)
+    async with factory() as s:
+        got = (await s.execute(select(BoltzSwap).where(BoltzSwap.id == row.id))).scalar_one()
+    assert got.status == SwapStatus.CREATED
+
+
+def test_a_skipped_swap_is_not_retried(monkeypatch):
+    from app.tasks import boltz_tasks
+
+    monkeypatch.setattr(boltz_tasks, "_run_async", lambda coro: (coro.close(), {"status": "skipped"})[1])
+    task = boltz_tasks.process_boltz_swap
+    retry = MagicMock(side_effect=AssertionError("a skipped swap must not be retried"))
+    monkeypatch.setattr(task, "retry", retry)
+    assert task.run("00000000-0000-0000-0000-000000000001") == {"status": "skipped"}

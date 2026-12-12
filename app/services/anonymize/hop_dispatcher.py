@@ -184,6 +184,13 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
             if swap is None:
                 return None, f"swap row missing for id={swap_id}"
             lockup_hex = lockup_tx if isinstance(lockup_tx, str) else (lockup_tx or {}).get("hex", "")
+            # Signing reveals our preimage to the operator, which lets it
+            # settle our payment. Before that, the coins must really be in
+            # the lockup and there must be time to claim them; otherwise do
+            # not sign, and the payment fails back at the swap's timeout.
+            lockup_problem = await _lockup_ready_for_claim(swap, lockup_hex)
+            if lockup_problem is not None:
+                return None, f"lockup_check:{lockup_problem}"
             if session is not None:
                 boltz_url = _reverse_base_url_for(session)
             else:
@@ -226,6 +233,11 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
             return None, error
         return txid, None
 
+    async def _get_chain_tip() -> tuple[Any, Any]:
+        from .chain_egress import get_anonymize_tip_height
+
+        return await get_anonymize_tip_height()
+
     return ReverseHopDeps(
         boltz_create_reverse_swap=_create_reverse_swap,
         boltz_get_swap_status=_get_swap_status,
@@ -233,7 +245,56 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
         run_claim_subprocess=_run_claim_subprocess,
         chain_broadcast_tx=_chain_broadcast,
         boltz_broadcast_tx=_boltz_broadcast,
+        get_chain_tip=_get_chain_tip,
     )
+
+
+async def _lockup_ready_for_claim(swap: Any, lockup_hex: str) -> str | None:
+    """Why the reverse lockup is not safe to claim yet, or ``None``.
+
+    Checked through Anonymize's own chain client, by txid only (never by
+    address): the lockup pays the swap's lockup address at least the
+    on-chain amount agreed at creation; the chain backend knows the tx
+    (an operator's made-up lockup is not); and at least
+    ``ANONYMIZE_CLAIM_MIN_BLOCKS_LEFT`` blocks remain before the timeout.
+    Every failure means "do not sign now".
+    """
+    from app.core.config import settings as _settings
+    from app.services.boltz_lockup_verify import check_lockup_pays
+
+    from .chain_egress import get_anonymize_tip_height, get_anonymize_tx_confirmations
+    from .txpolicy import compute_txid_from_hex
+
+    if not lockup_hex:
+        return "no lockup transaction"
+    if not swap.boltz_lockup_address:
+        return "swap has no lockup address"
+    problem = check_lockup_pays(
+        lockup_hex,
+        lockup_address=swap.boltz_lockup_address,
+        min_amount_sats=max(1, int(swap.onchain_amount_sats or 0)),
+        network=_settings.bitcoin_network,
+    )
+    if problem is not None:
+        return problem
+    try:
+        txid = compute_txid_from_hex(lockup_hex)
+    except Exception as exc:  # noqa: BLE001
+        return f"lockup txid: {exc}"
+    data, err = await get_anonymize_tx_confirmations(txid)
+    if err is not None or data is None:
+        return f"chain backend cannot confirm the lockup: {err}"
+    if data.get("seen") is not True:
+        return "chain backend does not know the lockup transaction"
+    if swap.timeout_block_height is None:
+        return "swap has no timeout height"
+    tip, tip_err = await get_anonymize_tip_height()
+    if tip_err is not None or tip is None:
+        return f"chain tip unknown: {tip_err}"
+    left = int(swap.timeout_block_height) - int(tip)
+    if left < int(_settings.anonymize_claim_min_blocks_left):
+        return f"only {left} blocks left before the timeout"
+    return None
 
 
 def build_default_submarine_hop_deps() -> SubmarineHopDeps:

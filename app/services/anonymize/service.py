@@ -1215,8 +1215,11 @@ async def _submarine_refund_sweep_run() -> None:
                 await db.execute(
                     select(AnonymizeSession)
                     .where(
-                        AnonymizeSession.status.in_(
-                            [AnonymizeStatus.AWAITING_RECONCILIATION.value, AnonymizeStatus.FAILED.value]
+                        AnonymizeSession.status.not_in(
+                            [
+                                AnonymizeStatus.COMPLETED.value,
+                                AnonymizeStatus.COMPLETED_WITH_REORG_UNCERTAINTY.value,
+                            ]
                         )
                     )
                     .where(AnonymizeSession.deleted_at.is_(None))
@@ -1226,8 +1229,19 @@ async def _submarine_refund_sweep_run() -> None:
             .all()
         )
         candidates = []
+        stored_refunds = []
         for sess in rows:
             pj = sess.pipeline_json or {}
+            if pj.get("submarine_refund_tx_hex"):
+                # Signed already (by the hop or an earlier sweep): follow
+                # that transaction to confirmation, never sign another.
+                if not pj.get("submarine_refund_confirmed") and pj.get("submarine_refund_txid"):
+                    stored_refunds.append(
+                        (sess.id, str(pj["submarine_refund_txid"]), str(pj["submarine_refund_tx_hex"]))
+                    )
+                continue
+            if sess.status not in (AnonymizeStatus.AWAITING_RECONCILIATION.value, AnonymizeStatus.FAILED.value):
+                continue
             timeout = int(pj.get("submarine_timeout_block_height") or 0)
             if (
                 timeout > 0
@@ -1238,6 +1252,9 @@ async def _submarine_refund_sweep_run() -> None:
             ):
                 candidates.append((sess.id, timeout, str(pj["submarine_invoice"])))
         await db.rollback()
+
+    for sid, refund_txid, refund_hex in stored_refunds:
+        await _follow_stored_refund(sid, refund_txid, refund_hex, logger)
     if not candidates:
         return
 
@@ -1285,6 +1302,42 @@ async def _submarine_refund_sweep_run() -> None:
             outcome.kind,
             outcome.detail,
         )
+
+
+async def _follow_stored_refund(sid: Any, refund_txid: str, refund_hex: str, logger: Any) -> None:
+    """Confirmed: mark it so the sweep stops looking. In the mempool: wait.
+    Unknown to the chain (a broadcast that never got out, or a backend that
+    accepted it and dropped it): send the same signed refund again."""
+    from sqlalchemy import select
+
+    from app.core.database import get_session_maker
+    from app.models.anonymize_session import AnonymizeSession
+
+    from .chain_egress import anonymize_broadcast_tx, get_anonymize_tx_confirmations
+
+    data, err = await get_anonymize_tx_confirmations(refund_txid)
+    if err is not None or data is None:
+        return
+    if int(data.get("confirmations", 0) or 0) > 0:
+        async with get_session_maker()() as db:
+            locked = (
+                await db.execute(
+                    select(AnonymizeSession).where(AnonymizeSession.id == sid).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if locked is not None:
+                pj = dict(locked.pipeline_json or {})
+                pj["submarine_refund_confirmed"] = True
+                locked.pipeline_json = pj
+                await db.commit()
+        return
+    if data.get("seen") is True:
+        return
+    _txid, b_err = await anonymize_broadcast_tx(refund_hex)
+    if b_err is not None:
+        logger.warning("anonymize submarine refund sweep: session=%s re-send of %s failed: %s", sid, refund_txid, b_err)
+    else:
+        logger.info("anonymize submarine refund sweep: session=%s re-sent refund %s", sid, refund_txid)
 
 
 # How often the submarine refund sweep looks for timed-out lockups.

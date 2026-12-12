@@ -67,6 +67,11 @@ WALLET_SWAP_TX_MAX_FEE_SATS = 20_000
 MANAGED_BY_EXTERNAL_PAYER = "external_payer"
 
 
+# Prefix of a ``_reverse_lockup_problem`` result meaning the chain could not
+# be asked (as opposed to answering that the lockup is wrong or missing).
+_LOCKUP_UNCHECKED = "cannot check the lockup on chain yet"
+
+
 def _driven_elsewhere(swap: "BoltzSwap") -> bool:
     return bool(swap.managed_by) and swap.managed_by != MANAGED_BY_EXTERNAL_PAYER
 
@@ -1513,6 +1518,9 @@ class BoltzSwapService:
         lockup_hex, lockup_err = await self.get_lockup_transaction(swap.boltz_swap_id)
         if lockup_err or not lockup_hex:
             return None, lockup_err or "Lockup transaction unavailable"
+        lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+        if lockup_problem:
+            return None, lockup_problem
 
         # Concurrent-claim guard — same as ``advance_swap``. The row lock
         # serializes a concurrent recovery/retry so only one claim broadcasts.
@@ -1590,6 +1598,14 @@ class BoltzSwapService:
         lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
         if lockup_err or not lockup_hex:
             return None, lockup_err or "Lockup transaction unavailable"
+        # The claim script hands the signed claim (which carries the
+        # preimage) to Boltz as well as LND. If the chain says the lockup
+        # is gone (Boltz refunded it), that would show Boltz our preimage
+        # for nothing while our payment may still be in flight. If the chain
+        # cannot be asked, go ahead: this is the last-resort path.
+        lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+        if lockup_problem and not lockup_problem.startswith(_LOCKUP_UNCHECKED):
+            return None, lockup_problem
 
         # Concurrent-claim guard — row lock serializes concurrent attempts.
         existing = (
@@ -1678,6 +1694,47 @@ class BoltzSwapService:
             )
             return chain_hex, None
         return None, f"lockup tx unavailable from Boltz ({err}) and from the chain ({chain_err})"
+
+    async def _reverse_lockup_problem(self, swap: BoltzSwap, lockup_hex: Optional[str]) -> Optional[str]:
+        """Why the wallet must not reveal this swap's preimage yet, or ``None``.
+
+        A cooperative claim hands Boltz our preimage, which lets it settle
+        our Lightning payment. So first the wallet's own chain backend must
+        show an unspent output at the lockup address, from the lockup
+        transaction we are about to spend (``lockup_hex``), worth at least
+        the on-chain amount agreed at creation. A made-up, short or
+        already-spent lockup fails here, and the swap waits; if Boltz never
+        locks up properly, our payment fails back at the timeout. A result
+        starting with ``_LOCKUP_UNCHECKED`` means the chain could not be
+        asked.
+        """
+        address = swap.boltz_lockup_address
+        if not address:
+            return "swap has no lockup address"
+        from app.services.mempool_fee_service import mempool_fee_service
+
+        utxos, err = await mempool_fee_service.get_address_utxos(address)
+        if err is not None or utxos is None:
+            return f"{_LOCKUP_UNCHECKED}: {err}"
+        txid: Optional[str] = None
+        if lockup_hex:
+            from app.services.anonymize.txpolicy import compute_txid_from_hex
+
+            try:
+                txid = compute_txid_from_hex(lockup_hex)
+            except Exception as exc:  # noqa: BLE001
+                return f"lockup transaction does not parse: {exc}"
+        expected = max(1, int(swap.onchain_amount_sats or 0))
+        for utxo in utxos:
+            if txid is not None and str(utxo.get("txid") or "") != txid:
+                continue
+            if int(utxo.get("value_sats") or 0) >= expected:
+                return None
+        return (
+            f"the chain shows no unspent lockup of at least {expected} sats"
+            + (f" from {txid}" if txid else "")
+            + " at the lockup address"
+        )
 
     async def _lockup_tx_hex_from_chain(self, swap: BoltzSwap) -> tuple[Optional[str], Optional[str]]:
         address = swap.boltz_lockup_address
@@ -2215,6 +2272,11 @@ class BoltzSwapService:
                     logger.warning("Failed to fetch lockup tx: %s", lockup_err)
                     await db.commit()
                     return swap, lockup_err
+                lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+                if lockup_problem:
+                    logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)
+                    await db.commit()
+                    return swap, lockup_problem
 
                 # Concurrent-claim guard. ``advance_swap`` can be
                 # invoked simultaneously for the same swap by the
@@ -2318,8 +2380,13 @@ class BoltzSwapService:
                     BoltzSwap.status == SwapStatus.CLAIMED,
                 ),
                 # Swaps another feature drives (Anonymize, submarine swaps)
-                # are not the wallet processor's to pay or claim.
-                BoltzSwap.managed_by.is_(None),
+                # are not the wallet processor's to pay or claim. Swaps
+                # someone else pays are still driven and claimed here,
+                # never paid.
+                or_(
+                    BoltzSwap.managed_by.is_(None),
+                    BoltzSwap.managed_by == MANAGED_BY_EXTERNAL_PAYER,
+                ),
             )
         )
         pending_swaps = result.scalars().all()
@@ -2340,7 +2407,7 @@ class BoltzSwapService:
                 # step runs. advance_swap alone is right for post-payment
                 # states (INVOICE_PAID / CLAIMING / CLAIMED), which only need
                 # reconciliation and the claim.
-                if swap.status in (SwapStatus.CREATED, SwapStatus.PAYING_INVOICE):
+                if swap.status in (SwapStatus.CREATED, SwapStatus.PAYING_INVOICE) and swap.managed_by is None:
                     from app.tasks.boltz_tasks import process_boltz_swap
 
                     process_boltz_swap.delay(str(swap.id))
