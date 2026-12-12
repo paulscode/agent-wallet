@@ -1927,24 +1927,47 @@ class LNDService:
         """
         if not outputs:
             return None, "send_outputs requires at least one output"
-        # WalletKit SendOutputs takes a TxOut list (``script + value``).
-        # The REST shim accepts ``AddrToAmount`` for convenience; we
-        # use that to avoid pulling in script-encoding here.
-        addr_to_amount: dict[str, str] = {}
+        # WalletKit SendOutputs (``POST /v2/wallet/sendoutputs``) takes a
+        # TxOut list (``value`` + ``pk_script``, bytes as base64) and a fee
+        # rate in sat/kw. LND's REST gateway drops fields it does not know,
+        # so anything else (an address map, sat/vB) would arrive as an empty
+        # output list and be refused.
+        import base64
+
+        from app.core.config import settings
+        from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+        tx_outs: list[dict] = []
         for o in outputs:
             addr = str(o.get("address", "")).strip()
             amt = int(o.get("amount", 0))
             if not addr or amt <= 0:
                 return None, f"malformed output: {o!r}"
-            addr_to_amount[addr] = str(amt)
+            try:
+                script = address_to_script_pubkey(addr, settings.bitcoin_network)
+            except Exception as exc:  # noqa: BLE001
+                return None, f"malformed output address {addr!r}: {exc}"
+            tx_outs.append({"value": str(amt), "pk_script": base64.b64encode(script).decode("ascii")})
+        if sat_per_vbyte is not None and int(sat_per_vbyte) > 0:
+            # 1 sat/vB = 250 sat/kw.
+            sat_per_kw = int(sat_per_vbyte) * 250
+        else:
+            # No rate given: LND's own estimate (SendOutputs has no default).
+            est, est_err = await self._request("GET", "/v2/wallet/estimatefee/6")
+            try:
+                sat_per_kw = int((est or {}).get("sat_per_kw") or 0)
+            except (TypeError, ValueError):
+                sat_per_kw = 0
+            if est_err or sat_per_kw <= 0:
+                return None, f"send_outputs: no fee rate and LND gave no estimate ({est_err})"
         body: dict = {
-            "AddrToAmount": addr_to_amount,
+            "outputs": tx_outs,
+            # LND refuses less than 253 sat/kw (the relay floor).
+            "sat_per_kw": str(max(253, sat_per_kw)),
             "min_confs": int(min_confs),
             "spend_unconfirmed": False,
             "label": label,
         }
-        if sat_per_vbyte is not None:
-            body["sat_per_vbyte"] = str(sat_per_vbyte)
         data, error = await self._request(
             "POST",
             "/v2/wallet/sendoutputs",

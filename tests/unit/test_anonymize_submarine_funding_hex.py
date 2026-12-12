@@ -74,15 +74,20 @@ class _FakeLndRest:
         self.wallet_txs = wallet_txs
         self.send_outputs_raw = send_outputs_raw
         self.calls: list[tuple[str, str]] = []
+        self.bodies: dict[str, dict] = {}
 
-    async def __call__(self, method: str, path: str, **_kw):
+    async def __call__(self, method: str, path: str, **kw):
         self.calls.append((method, path))
+        if isinstance(kw.get("json"), dict):
+            self.bodies[path] = kw["json"]
         if method == "POST" and path == "/v1/transactions":
             return {"txid": FUNDING_TXID}, None
         if method == "GET" and path == "/v1/transactions":
             return {"transactions": self.wallet_txs}, None
         if method == "POST" and path == "/v2/wallet/sendoutputs":
             return {"raw_tx": self.send_outputs_raw}, None
+        if method == "GET" and path == "/v2/wallet/estimatefee/6":
+            return {"sat_per_kw": "2500"}, None
         return None, f"unexpected LND call {method} {path}"
 
 
@@ -135,20 +140,36 @@ async def test_send_coins_funding_records_the_raw_hex_from_lnd(lnd, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_send_outputs_funding_records_the_hex_lnd_returned(lnd, monkeypatch) -> None:
+    from app.core.config import settings
     from app.services.anonymize.hop_dispatcher import build_default_submarine_hop_deps
+    from app.services.chain.electrum_protocol import address_to_script_pubkey
 
+    # Real addresses: SendOutputs needs each output's script.
+    lockup = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+    decoy = "bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297"
+    monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
     lnd_service, rest = lnd
     rest.send_outputs_raw = base64.b64encode(bytes.fromhex(FUNDING_HEX)).decode("ascii")
-    monkeypatch.setattr(lnd_service, "new_address", AsyncMock(return_value=({"address": "bcrt1p" + "d" * 58}, None)))
+    monkeypatch.setattr(lnd_service, "new_address", AsyncMock(return_value=({"address": decoy}, None)))
 
     deps = build_default_submarine_hop_deps()
     sess = _session(status=AnonymizeStatus.FUNDING.value, pj={})
-    result, err = await deps.build_and_broadcast_funding_tx(lockup_address=LOCKUP, amount_sat=250_000, session=sess)
+    result, err = await deps.build_and_broadcast_funding_tx(lockup_address=lockup, amount_sat=250_000, session=sess)
 
     assert err is None
     assert result["tx_hex"] == FUNDING_HEX
     # SendOutputs answers with the tx, not a txid: it is derived from it.
     assert result["txid"] == FUNDING_TXID
+    # The request is WalletKit's own shape: TxOuts (value + base64 script)
+    # and a fee rate in sat/kw. An address map or sat/vB would be dropped by
+    # LND's REST gateway and the request refused as having no outputs.
+    body = rest.bodies["/v2/wallet/sendoutputs"]
+    assert "AddrToAmount" not in body and "sat_per_vbyte" not in body
+    assert int(body["sat_per_kw"]) >= 253
+    scripts = {o["pk_script"]: int(o["value"]) for o in body["outputs"]}
+    lockup_spk = base64.b64encode(address_to_script_pubkey(lockup, "bitcoin")).decode("ascii")
+    assert scripts[lockup_spk] == 250_000
+    assert len(body["outputs"]) == 2
 
 
 @pytest.mark.asyncio
@@ -351,3 +372,24 @@ async def test_timed_out_hop_refunds_on_a_recorded_txid(monkeypatch) -> None:
     db = AsyncMock()
     await sub_mod._step_observe_settlement(db, sess, deps)
     assert refunded == [sess.id]
+
+
+@pytest.mark.asyncio
+async def test_send_outputs_uses_walletkits_request_shape(lnd, monkeypatch) -> None:
+    """An explicit rate becomes sat/kw (floor 253); without one, LND's own
+    estimate is used; an address that does not encode is refused."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
+    lnd_service, rest = lnd
+    rest.send_outputs_raw = base64.b64encode(bytes.fromhex(FUNDING_HEX)).decode("ascii")
+    out = [{"address": "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", "amount": 1000}]
+
+    _res, err = await lnd_service.send_outputs(out, sat_per_vbyte=4)
+    assert err is None and rest.bodies["/v2/wallet/sendoutputs"]["sat_per_kw"] == "1000"
+    _res, err = await lnd_service.send_outputs(out, sat_per_vbyte=1)
+    assert err is None and rest.bodies["/v2/wallet/sendoutputs"]["sat_per_kw"] == "253"
+    _res, err = await lnd_service.send_outputs(out)
+    assert err is None and rest.bodies["/v2/wallet/sendoutputs"]["sat_per_kw"] == "2500"
+    _res, err = await lnd_service.send_outputs([{"address": "not-an-address", "amount": 1000}], sat_per_vbyte=4)
+    assert err is not None and "malformed output address" in err
