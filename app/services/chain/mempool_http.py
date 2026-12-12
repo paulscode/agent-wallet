@@ -506,6 +506,17 @@ class MempoolHttpBackend:
             for utxo in utxos
         ], None
 
+    async def get_address_txids(self, address: str) -> tuple[Optional[list[str]], Optional[str]]:
+        """Txids of the transactions touching ``address`` (mempool ones and
+        the most recent confirmed ones), or ``(None, error)``."""
+        data, error = await self._request(f"/api/address/{quote(address, safe='')}/txs")
+        if error:
+            return None, error
+        txs: list[dict[str, Any]] = cast(list[dict[str, Any]], data)
+        if not isinstance(txs, list):
+            return None, "mempool: malformed address txs response"
+        return [str(t.get("txid")) for t in txs if isinstance(t, dict) and t.get("txid")], None
+
     # ─── Mempool Statistics ───────────────────────────────────────────
 
     async def get_mempool_stats(

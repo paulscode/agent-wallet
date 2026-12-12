@@ -30,8 +30,9 @@ A reverse swap (Lightning to on-chain) goes like this:
    left before the timeout; closer than that it claims by the script path.
    After a cooperative attempt that did not give it its claim, the wallet
    claims by the script path straight away, and keeps trying while the
-   lockup is unspent. At or past the timeout with the preimage never sent,
-   it does not claim: the service can refund, and the payment comes back.
+   lockup is unspent, whatever the service reports. With fewer than 3
+   blocks left (or past the timeout) and the preimage never sent, it does
+   not claim: the service can refund, and the payment comes back.
 
 The wallet can claim the lockup with its preimage, without the swap
 service, any time before the swap's timeout block. After the timeout
@@ -261,15 +262,19 @@ transitions through these states. Every transition is appended to
 
 The swap service's own status never ends a swap on its own. When it
 reports the payment settled and no claim of the wallet is on record, the
-wallet checks the lockup on its chain backend: unspent, it claims it by
-the script path; spent by its own claim (found at the destination
-address), it records that claim and completes; spent by anything else,
-the swap fails with "The swap service took your Lightning payment ..."
-and a `swap_provider_kept_payment` alert. When the service reports a
-refund, the wallet asks LND about its payment (by hash): failed means
-`refunded`; succeeded means the service had the preimage, and the swap
-fails with the same message and alert unless the lockup can still be
-claimed.
+wallet checks the lockup on its chain backend: unspent, it claims it
+(by the usual rules, unless the preimage is already out); spent, it
+finds the spending transaction in the lockup address's history. If that
+pays the destination it is the wallet's own claim, which it records and
+completes (also after the claim's output was spent onward). If it pays
+elsewhere and LND shows the payment succeeded, the swap fails with "The
+swap service took your Lightning payment ..." and a
+`swap_provider_kept_payment` alert. If it cannot be found, the wallet
+waits. When the service reports a refund, or fails or expires a swap
+whose lockup the wallet saw, the wallet asks LND about its payment (by
+hash): failed means the payment came back; succeeded means the service
+had the preimage, and the swap fails with the same message and alert
+unless the lockup can still be claimed.
 
 Funds are never lost in any of these terminal states: a Lightning
 HTLC that doesn't settle is automatically refunded by LND, and a
@@ -394,7 +399,7 @@ setup.
 | **A swap service acts maliciously** | Funds are locked in a Taproot output the wallet can spend by the script path without the service. The cooperative path is an optimization, not a trust assumption. |
 | **A swap service disappears** | The swap row has what the script-path claim or refund needs, and the lockup transaction can be read from the chain (see "Recovery without the swap service"). |
 | **Tampered provider list** | `operators.json` is used for new swaps only when its signature verifies against the pinned release key; otherwise the wallet makes no new swaps unless you set `SWAP_PROVIDERS_OVERRIDE` yourself. |
-| **Service takes the preimage and refuses to co-sign** | The cooperative claim request carries the preimage. It is recorded before it is sent; if it does not give the wallet its claim, the script-path claim runs at once and on every later tick while the lockup is unspent, also when the service stops answering. No cooperative claim with fewer than `BOLTZ_CLAIM_MIN_BLOCKS_LEFT` blocks to the timeout. |
+| **Service takes the preimage and refuses to co-sign** | The cooperative claim request carries the preimage. It is recorded before it is sent; if it does not give the wallet its claim, the script-path claim runs at once and on every later tick while the lockup is unspent, whatever the service reports and also when it stops answering. No cooperative claim with fewer than `BOLTZ_CLAIM_MIN_BLOCKS_LEFT` blocks to the timeout, and no first claim at all with fewer than 3. |
 | **Lockup replaced after the preimage is out** | The cooperative claim (which reveals the preimage to the service) runs only when the wallet's own chain backend shows the lockup output, in full, with at least 1 confirmation. Until then the swap waits in `claiming`, without an error. Anonymize's claim waits the same way. |
 | **Lockup TX paid the wrong address** | Before claiming, the wallet verifies via the chain backend that a vout in the lockup TX actually pays the address the service committed to during swap creation (`_tx_pays_address`). |
 | **Sensitive material on disk** | `preimage_hex` and `claim_private_key_hex` are encrypted at rest with Fernet (key derived from `SECRET_KEY`). Loss of `SECRET_KEY` means in-flight swaps cannot be claimed cooperatively, but the script path still works. |

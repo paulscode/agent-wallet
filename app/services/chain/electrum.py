@@ -1035,6 +1035,18 @@ class ElectrumChainBackend:
             "spent_txo_count": None,
         }, None
 
+    async def get_address_txids(self, address: str) -> tuple[Optional[list[str]], Optional[str]]:
+        """Txids of the transactions touching ``address`` (its history), or
+        ``(None, error)``."""
+        try:
+            sh = address_to_scripthash(address, self._network)
+        except ValueError as e:
+            return None, f"electrum: {e}"
+        history, err = await self._request_or_error("blockchain.scripthash.get_history", [sh])
+        if err is not None or not isinstance(history, list):
+            return None, err or "electrum: malformed get_history response"
+        return [str(h["tx_hash"]) for h in history if isinstance(h, dict) and h.get("tx_hash")], None
+
     async def get_address_utxos(self, address: str) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
         try:
             sh = address_to_scripthash(address, self._network)

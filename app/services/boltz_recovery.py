@@ -466,7 +466,9 @@ def _classify_status(
                         "The lockup expires very soon. This close to the timeout the "
                         "wallet does not ask the swap service to co-sign: it claims "
                         "without the service (script path), which you can also start "
-                        "now. After the timeout the service can take the lockup back."
+                        "now. In the last 2 blocks it makes no first claim, and your "
+                        "payment comes back. After the timeout the service can take "
+                        "the lockup back."
                     ),
                     actions=(ACTION_UNILATERAL_CLAIM, ACTION_COOPERATIVE_CLAIM),
                     metadata={
