@@ -5014,7 +5014,6 @@ async def dash_anonymize_quote(
             keyset=keyset,
             # Operators enabled for new swaps (Q6), read live.
             operator_registry_size=len(registry_state.enabled()),
-            registry_verified=registry_state.verified,
             egress_endpoints_onion_only=bool(health.get("egress_endpoints_onion_only", True)),
             tor_process_shared_with_lnd=False,  # gate refuses otherwise
             # A trusted local backend is not "public" — no third-party observer,

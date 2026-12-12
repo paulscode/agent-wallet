@@ -118,11 +118,12 @@ If `operators.json` fails its signature check and no override is set:
 
 - the wallet makes **no new swaps** (Cold Storage, Add Receive Capacity
   and Open Inbound say "No swap service is available for new swaps"),
-- Anonymize still runs, but every quote is capped at `weak`,
+- Anonymize refuses to start (a list that does not verify may have been
+  tampered with), as it always has,
 - existing swaps are not affected: they keep going to their own service.
 
 The startup log says so at error level. Setting
-`SWAP_PROVIDERS_OVERRIDE` lifts both limits.
+`SWAP_PROVIDERS_OVERRIDE` replaces the signed list, so both work again.
 
 ---
 

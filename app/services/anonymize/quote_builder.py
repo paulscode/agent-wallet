@@ -139,7 +139,6 @@ def build_quote(
     *,
     keyset: QuoteTokenKeySet,
     operator_registry_size: int = 0,
-    registry_verified: bool = True,
     egress_endpoints_onion_only: bool = True,
     tor_process_shared_with_lnd: bool = False,
     audit_bucket_suppression_disabled: bool = False,
@@ -159,9 +158,8 @@ def build_quote(
     The optional kwargs are populated by the endpoint from app state
     (health snapshot) and the provider registry: ``operator_registry_size``
     is the number of operators *enabled for new swaps* (Q6: a disabled
-    registry row does not lift the cap), ``registry_verified`` False caps
-    the quote at ``weak``. Defaults reflect an LN-source deployment with
-    onion-only egress + no public chain backend.
+    registry row does not lift the cap). Defaults reflect an LN-source
+    deployment with onion-only egress + no public chain backend.
 
     Raises :class:`QuoteBuildError` on:
     * malformed / wrong-network destination
@@ -425,7 +423,7 @@ def build_quote(
         submarine_attested_volume_satoshis=int(sampled_submarine_attested_volume),
         operator_min_volume_multiple=int(settings.anonymize_operator_min_volume_multiple),
         chain_anchor_redaction_disabled=chain_anchor_redaction_disabled,
-        registry_signature_verification_failed_at_load=not registry_verified,
+        registry_signature_verification_failed_at_load=False,
     )
     report = score(pipeline, env)
 

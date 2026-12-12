@@ -70,7 +70,7 @@ For both of these, **two independent operators** is the only defense — neither
 - **Wizard banner.** When you select an on-chain source (`onchain-self` or `ext-onchain`) and no two distinct enabled operators are available, the wizard shows an advisory banner with a "Learn more" link pointing here.
 - **Tier cap.** The scorer caps single-operator on-chain sessions at `moderate` via the existing stacked caps (`no distinct operators`, `on-chain entry and exit`, fewer than 3 operators **enabled for new swaps**; a disabled entry such as Boltz does not count). With the two enabled operators shipped today, the last cap always applies to on-chain sources. The review step shows the cap reason verbatim.
 - **No silent downgrade.** Two distinct enabled operators in the registry (or in `SWAP_PROVIDERS_OVERRIDE`) lift the distinct-operators cap and remove the banner (the on-chain entry and exit cap still holds the session at `moderate`). The per-leg `BOLTZ_SUBMARINE_*` / `BOLTZ_REVERSE_*` URL settings are gone; operators come only from the registry.
-- **Unverified registry.** If `operators.json` fails its signature check and `SWAP_PROVIDERS_OVERRIDE` is not set, Anonymize still runs but every quote is capped at `weak`, and the wallet makes no new swaps of its own.
+- **Unverified registry.** If `operators.json` fails its signature check and `SWAP_PROVIDERS_OVERRIDE` is not set, Anonymize refuses to start (the list may have been tampered with), and the wallet makes no new swaps of its own; existing swaps still go to their own provider.
 
 ## How to find a second operator
 

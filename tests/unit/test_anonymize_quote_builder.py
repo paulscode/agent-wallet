@@ -420,11 +420,3 @@ def test_p2wkh_destination_is_accepted(_keyset) -> None:
         keyset=_keyset,
     )
     assert res.bin_amount_sat > 0
-
-
-def test_unverified_registry_caps_quote_at_weak(_keyset) -> None:
-    """The provider list failed its signature check (and no override):
-    Anonymize still quotes, capped at `weak`."""
-    res = build_quote(_qreq(), keyset=_keyset, registry_verified=False)
-    assert res.advisory_tier == "weak"
-    assert any("without signature verification" in n for n in res.advisory_tier_notes)

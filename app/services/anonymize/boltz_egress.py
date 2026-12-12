@@ -264,8 +264,8 @@ class AnonymizeBoltzClient:
             return None
         try:
             state = load_registry_state()
-            if state.source == "invalid":
-                raise RuntimeError(state.error or "registry invalid")
+            if state.source in ("invalid", "unverified"):
+                raise RuntimeError(state.error or f"registry {state.source}")
             registry = list(state.entries)
         except Exception as exc:  # noqa: BLE001
             # A non-null operator_id means

@@ -151,8 +151,9 @@ def test_invalid_override_means_no_new_swaps(monkeypatch) -> None:
 
 
 def test_unverified_registry_means_no_new_wallet_swaps(monkeypatch, tmp_path) -> None:
-    """The signed file without a valid signature: Anonymize still sees the
-    entries (capped at weak elsewhere), the wallet gets no providers."""
+    """The signed file without a valid signature: nothing routes by it.
+    The wallet gets no providers, and no lookup by id or enabled list
+    returns an entry from it."""
     monkeypatch.setattr(settings, "swap_providers_override", "")
     reg = tmp_path / "operators.json"
     reg.write_text(json.dumps([_entry("a", _A_ONION, "https://a.test/v2")]))
@@ -162,8 +163,41 @@ def test_unverified_registry_means_no_new_wallet_swaps(monkeypatch, tmp_path) ->
     st = load_registry_state()
     assert st.source == "unverified"
     assert [e.operator_id for e in st.entries] == ["a"]
+    assert st.enabled() == [] and st.by_id("a") is None
     assert providers_for_new_swaps("reverse") == []
     assert new_swap_endpoints("reverse") == []
+
+
+def test_unverified_registry_anonymize_refuses_to_start(monkeypatch, tmp_path) -> None:
+    """Fail closed: a registry that does not verify may have been
+    tampered with, so the Anonymize startup gate raises (as before 0.5.0).
+    With the override set, the signed file is not consulted."""
+    from app.services.anonymize.startup import AnonymizeStartupError, assert_signed_operator_registry_loadable
+
+    monkeypatch.setattr(settings, "swap_providers_override", "")
+    reg = tmp_path / "operators.json"
+    reg.write_text(json.dumps([_entry("a", _A_ONION, "https://a.test/v2")]))
+    (tmp_path / "operators.sig").write_bytes(b"\x00" * 64)
+    monkeypatch.setattr(settings, "anonymize_boltz_operator_registry_path", str(reg))
+    monkeypatch.setattr(settings, "anonymize_registry_sig_path", str(tmp_path / "operators.sig"))
+    with pytest.raises(AnonymizeStartupError, match="verification failed"):
+        assert_signed_operator_registry_loadable()
+
+    _override(monkeypatch, [_entry("a", _A_ONION, "https://a.test/v2")])
+    assert assert_signed_operator_registry_loadable() == (True, 1)
+
+
+@pytest.mark.asyncio
+async def test_unverified_registry_existing_swap_still_reaches_its_provider(monkeypatch, tmp_path) -> None:
+    """Recovery of existing swaps does not need the registry: the URL is
+    on the row."""
+    monkeypatch.setattr(settings, "swap_providers_override", "")
+    monkeypatch.setattr(settings, "boltz_use_tor", False)
+    monkeypatch.setattr(settings, "anonymize_registry_sig_path", str(tmp_path / "missing.sig"))
+    router = _Router()
+    svc = _service(router)
+    await svc.get_swap_status_from_boltz(_row("a", "https://a.test/v2"))
+    assert router.hosts() == ["a.test"]
 
 
 @pytest.mark.asyncio

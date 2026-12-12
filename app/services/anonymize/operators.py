@@ -933,8 +933,8 @@ class RegistryState:
     * ``override``: ``SWAP_PROVIDERS_OVERRIDE`` is set and parsed; the
       signed file is not read.
     * ``unverified``: the file parsed but its signature did not verify.
-      Anonymize still uses it, capped at ``weak``; the wallet makes no
-      new swaps.
+      Nothing routes by it: Anonymize refuses to start, the wallet makes
+      no new swaps (existing swaps use the URL on their row).
     * ``empty``: no entries.
     * ``invalid``: the file or the override could not be parsed.
     """
@@ -947,10 +947,17 @@ class RegistryState:
     def verified(self) -> bool:
         return self.source in ("signed", "override")
 
+    @property
+    def trusted_entries(self) -> tuple[OperatorEntry, ...]:
+        """The entries, or none when the registry is not verified: an
+        unverified file may have been tampered with, so nothing routes by
+        it (Anonymize refuses to start; the wallet makes no new swaps)."""
+        return self.entries if self.verified else ()
+
     def by_id(self, operator_id: str | None) -> OperatorEntry | None:
         if not operator_id:
             return None
-        for entry in self.entries:
+        for entry in self.trusted_entries:
             if entry.operator_id == operator_id:
                 return entry
         return None
@@ -958,7 +965,9 @@ class RegistryState:
     def enabled(self, direction: str | None = None) -> list[OperatorEntry]:
         """Entries enabled for new swaps, in registry order, optionally
         only those supporting ``direction``."""
-        return [e for e in self.entries if e.enabled_for_new_swaps and (direction is None or e.supports(direction))]
+        return [
+            e for e in self.trusted_entries if e.enabled_for_new_swaps and (direction is None or e.supports(direction))
+        ]
 
 
 _REGISTRY_STATE_CACHE: dict[tuple[Any, ...], RegistryState] = {}

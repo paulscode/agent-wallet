@@ -389,10 +389,10 @@ def test_startup_gate_fails_closed_when_threshold_unsatisfied(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """Threshold mode configured but only a single maintainer signature
-    present: the registry is not trusted. Boot goes on (Anonymize capped
-    at `weak`, no new wallet swaps) and the gate reports it unverified."""
+    """Boot must refuse when threshold mode is configured but only a
+    single maintainer signature is present."""
     from app.services.anonymize.startup import (
+        AnonymizeStartupError,
         assert_signed_operator_registry_loadable,
     )
 
@@ -415,5 +415,5 @@ def test_startup_gate_fails_closed_when_threshold_unsatisfied(
         f"{fp},{fp2}",
     )
 
-    verified, _size = assert_signed_operator_registry_loadable()
-    assert verified is False
+    with pytest.raises(AnonymizeStartupError):
+        assert_signed_operator_registry_loadable()

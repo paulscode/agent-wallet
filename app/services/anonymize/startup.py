@@ -456,12 +456,13 @@ def assert_signed_operator_registry_loadable() -> tuple[bool, int]:
     Reads :func:`operators.load_registry_state` (the signed
     ``operators.json``, or ``SWAP_PROVIDERS_OVERRIDE`` when set).
 
-    Returns ``(verified, registry_size)``. A registry whose signature does
-    not verify no longer stops the service: Anonymize then uses its
-    entries with every quote capped at ``weak`` (the scorer's
-    ``registry_signature_verification_failed_at_load``), and the wallet
-    makes no new swaps. A registry (or override) that cannot be parsed at
-    all raises :class:`AnonymizeStartupError`.
+    Returns ``(loaded_ok, registry_size)``. Fails closed: a registry
+    whose signature does not verify (and no ``SWAP_PROVIDERS_OVERRIDE``)
+    may have been tampered with, so the gate raises
+    :class:`AnonymizeStartupError` and Anonymize refuses to start, as it
+    always has. (The wallet's own swaps make no new swaps in that state;
+    see ``app/services/swap_providers.py``.) A registry or override that
+    cannot be parsed raises too.
     """
     from .operators import load_registry_state
 
@@ -469,12 +470,8 @@ def assert_signed_operator_registry_loadable() -> tuple[bool, int]:
     if state.source == "invalid":
         raise AnonymizeStartupError(f"the swap provider registry could not be loaded: {state.error}")
     if state.source == "unverified":
-        logger.error(
-            "anonymize: operators.json did not verify (%s); quotes are capped at `weak` until it does "
-            "(or until SWAP_PROVIDERS_OVERRIDE is set)",
-            state.error,
-        )
-    return state.verified, len(state.entries)
+        raise AnonymizeStartupError(f"operators.sig verification failed: {state.error}")
+    return True, len(state.entries)
 
 
 def assert_operator_chain_env_resolves() -> None:
