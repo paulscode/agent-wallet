@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: MIT
+"""``scripts/verify_operator_registry.py``: the release check (plan 8.7).
+
+Run as a subprocess: the script rewrites its own environment so it checks
+what the code ships, not the machine's configuration.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPT = _ROOT / "scripts" / "verify_operator_registry.py"
+
+
+def _run(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(_ROOT),
+        timeout=60,
+    )
+
+
+def test_shipped_registry_fails_until_signed() -> None:
+    """The committed operators.json changed after the last signing, so the
+    check fails (exit 1, one line) until the release signature is added."""
+    proc = _run()
+    assert proc.returncode == 1
+    assert proc.stdout.startswith("FAIL: operators.json does not verify")
+    assert len(proc.stdout.strip().splitlines()) == 1
+
+
+def test_verifies_with_a_throwaway_key(tmp_path) -> None:
+    text = (_ROOT / "app/services/anonymize/operators.json").read_text(encoding="utf-8")
+    reg = tmp_path / "operators.json"
+    reg.write_text(text, encoding="utf-8")
+    key = Ed25519PrivateKey.generate()
+    sig = tmp_path / "operators.sig"
+    sig.write_bytes(key.sign(text.rstrip("\n ").encode("utf-8")))
+    fp = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    ok = _run("--registry", str(reg), "--signature", str(sig), "--fingerprint", fp)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert ok.stdout.startswith("OK: operators.json verifies")
+    assert "satsrouting, middleway, boltz-canonical" in ok.stdout
+
+    # One changed byte and it no longer verifies.
+    reg.write_text(text.replace("SATS Routing", "SATS Routinh"), encoding="utf-8")
+    bad = _run("--registry", str(reg), "--signature", str(sig), "--fingerprint", fp)
+    assert bad.returncode == 1
+    assert bad.stdout.startswith("FAIL:")
+
+    # The wrong key does not verify either.
+    reg.write_text(text, encoding="utf-8")
+    other = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    assert _run("--registry", str(reg), "--signature", str(sig), "--fingerprint", other).returncode == 1
