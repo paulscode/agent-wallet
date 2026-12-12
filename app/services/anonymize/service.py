@@ -1400,10 +1400,9 @@ async def _quote_cache_refresh_run() -> None:
     ``ANONYMIZE_QUOTE_CACHE_SIGNING_KEY_FERNET`` so the read path can
     reject a tampered cache line.
 
-    Single-operator deployments without the curated registry fall back to a
-    single ``default`` operator entry; the round-robin then degenerates
-    to repeated calls against the same operator, but the listener
-    isolation + cadence randomization + signature still hold. Failed
+    Walks the operators enabled for new swaps, one per tick, and asks
+    each at its own onion URL. The listener isolation + cadence
+    randomization + signature hold for every operator. Failed
     egress preserves the existing cache line so a transient Boltz
     outage doesn't drop the cache to empty (the staleness threshold
     handles persistent failures via).
@@ -1413,7 +1412,7 @@ async def _quote_cache_refresh_run() -> None:
 
     from .boltz_egress import fetch_reverse_pair_info_for_cache
     from .metadata import ANONYMIZE_LOGGER_NAME
-    from .operators import load_operator_registry
+    from .operators import load_registry_state
     from .quote_cache import (
         CacheEntry,
         CacheKey,
@@ -1443,52 +1442,60 @@ async def _quote_cache_refresh_run() -> None:
 
             await _asyncio.sleep(jitter_s)
 
-    try:
-        registry = load_operator_registry()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("anonymize quote-cache refresh: registry load failed: %s", exc)
-        registry = []
-    operator_ids = [e.operator_id for e in registry] or ["default"]
-
-    # Round-robin: persist the current cursor in the cache object's
-    # mutable state. The simple modulo over the entry count covers
-    # the single-operator case (same index every tick) and the
-    # multi-operator case (cursor advances 0,1,...,k-1,0,...).
-    cache = get_quote_cache()
-    cursor_attr = "_qc_refresh_cursor"
-    cursor = int(getattr(cache, cursor_attr, 0)) % max(1, len(operator_ids))
-    operator_id = operator_ids[cursor]
-    setattr(cache, cursor_attr, (cursor + 1) % max(1, len(operator_ids)))
-
-    key = CacheKey(operator_id=operator_id, pair="BTC/BTC", asset="BTC")
-    payload, error = await fetch_reverse_pair_info_for_cache(operator_id)
-    if error is not None:
-        log.warning(
-            "anonymize quote-cache refresh: operator=%s egress failed: %s",
-            operator_id,
-            error,
-        )
-        # Preserve the existing entry on failure staleness
-        # path handles persistent outage.
+    registry = load_registry_state().enabled()
+    if not registry:
+        log.info("anonymize quote-cache refresh: no enabled operators; nothing to refresh")
         return
 
-    fetched_at = float(_time.time())
-    generation = 0
-    signature = sign_cache_entry(
-        key=key,
-        payload=payload or {},
-        fetched_at_unix_s=fetched_at,
-        signing_key_generation=generation,
-    )
-    cache.put(
-        CacheEntry(
+    # Round-robin: persist the current cursor in the cache object's
+    # mutable state. The cursor advances 0,1,...,k-1,0,... over the
+    # enabled operators.
+    cache = get_quote_cache()
+    cursor_attr = "_qc_refresh_cursor"
+    cursor = int(getattr(cache, cursor_attr, 0)) % len(registry)
+    entry = registry[cursor]
+    setattr(cache, cursor_attr, (cursor + 1) % len(registry))
+
+    # Each operator's own limits, from its own URL: the reverse pair under
+    # the ``BTC`` asset key (as before) and the submarine pair under
+    # ``BTC-submarine``. Operator selection and the bin check read both.
+    for direction, asset in (("reverse", "BTC"), ("submarine", "BTC-submarine")):
+        if not entry.supports(direction):
+            continue
+        key = CacheKey(operator_id=entry.operator_id, pair="BTC/BTC", asset=asset)
+        payload, error = await fetch_reverse_pair_info_for_cache(
+            entry.operator_id,
+            base_url=entry.onion,
+            direction=direction,
+        )
+        if error is not None:
+            log.warning(
+                "anonymize quote-cache refresh: operator=%s %s egress failed: %s",
+                entry.operator_id,
+                direction,
+                error,
+            )
+            # Preserve the existing entry on failure; the staleness
+            # path handles a persistent outage.
+            continue
+
+        fetched_at = float(_time.time())
+        generation = 0
+        signature = sign_cache_entry(
             key=key,
             payload=payload or {},
             fetched_at_unix_s=fetched_at,
-            operator_signature=signature,
             signing_key_generation=generation,
         )
-    )
+        cache.put(
+            CacheEntry(
+                key=key,
+                payload=payload or {},
+                fetched_at_unix_s=fetched_at,
+                operator_signature=signature,
+                signing_key_generation=generation,
+            )
+        )
 
 
 async def _rotation_tick_run() -> None:

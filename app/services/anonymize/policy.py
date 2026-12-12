@@ -44,6 +44,8 @@ class PipelineEnv:
     exact_audit_logs_enabled: bool
     destination_script_type: str
     plain_bolt11_ext_deposit: bool
+    # Operators enabled for new swaps (not registry rows: a disabled
+    # operator does not lift the "fewer than 3" cap, Q6).
     operator_registry_size: int
     has_funding_change: bool
     egress_endpoints_onion_only: bool
@@ -158,7 +160,7 @@ def score(pipeline: Pipeline, env: PipelineEnv) -> ScoreReport:
         notes.append("plain BOLT11 external deposit caps at `weak`")
     if env.has_onchain_source and env.operator_registry_size < 3:
         cap = min_tier(cap, "moderate")
-        notes.append("on-chain source with fewer than 3 registered operators caps at `moderate`")
+        notes.append("on-chain source with fewer than 3 enabled swap operators caps at `moderate`")
     if env.has_onchain_source and env.has_funding_change:
         cap = min_tier(cap, "weak")
         notes.append("on-chain source with submarine-funding change UTXO caps at `weak`")

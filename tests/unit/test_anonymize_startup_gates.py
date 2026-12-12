@@ -49,51 +49,42 @@ _ONION_DOH = "https://ccccccccccccccccccccccccccccccccccccccccccccccccccccccad.o
 _ONION_ELECTRUM = "tcp://ddddddddddddddddddddddddddddddddddddddddddddddddddddddad.onion:50001"
 
 
-def test_collect_egress_endpoints_uses_onion_urls(monkeypatch) -> None:
-    """The gate checks the URL the production dispatcher
-    actually uses (onion-preferring via ``resolve_*_leg_url``), not
-    the legacy clearnet ``*_API_URL`` fallbacks. A regression that
-    reverted to reading clearnet settings would falsely refuse to
-    start an onion-only deployment."""
-    monkeypatch.setattr(settings, "boltz_submarine_onion_url", _ONION_OPERATOR_A)
-    monkeypatch.setattr(settings, "boltz_reverse_onion_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "boltz_onion_url", _ONION_OPERATOR_B)
+def _override(monkeypatch, *entries: tuple[str, str, bool]) -> None:
+    import json
+
+    monkeypatch.setattr(
+        settings,
+        "swap_providers_override",
+        json.dumps(
+            [
+                {"operator_id": oid, "onion": onion, "public_key_hex": "", "enabled_for_new_swaps": enabled}
+                for oid, onion, enabled in entries
+            ]
+        ),
+    )
+
+
+def test_collect_egress_endpoints_uses_enabled_operator_onions(monkeypatch) -> None:
+    """The gate checks the URL the dispatcher actually uses: each enabled
+    operator's onion from the registry. Disabled operators are not
+    egressed to for new sessions and are not listed."""
+    _override(monkeypatch, ("a", _ONION_OPERATOR_A, True), ("b", _ONION_OPERATOR_B, True), ("off", _ONION_DOH, False))
     monkeypatch.setattr(settings, "lnd_electrum_url", _ONION_ELECTRUM)
     monkeypatch.setattr(settings, "lnd_mempool_url", "")
     out = dict(collect_anonymize_egress_endpoints())
-    assert out["BOLTZ_SUBMARINE_ONION_URL"] == _ONION_OPERATOR_A
-    assert out["BOLTZ_REVERSE_ONION_URL"] == _ONION_OPERATOR_B
+    assert out["swap operator a"] == _ONION_OPERATOR_A
+    assert out["swap operator b"] == _ONION_OPERATOR_B
+    assert "swap operator off" not in out
     assert out["LND_ELECTRUM_URL"] == _ONION_ELECTRUM
     # BIP-353 DoH is Tor-routed via the dedicated
     # ``bip353_dns`` SOCKS listener regardless of URL scheme, so it
     # is intentionally exempt from the onion-only egress gate.
-    # Operators who *want* an onion DoH can still configure one but
-    # the gate doesn't require it.
     assert "ANONYMIZE_BIP353_DOH_ENDPOINT" not in out
-
-
-def test_collect_egress_endpoints_falls_back_to_shared_onion(monkeypatch) -> None:
-    """When the leg-specific onions are unset, the resolver falls
-    back to the shared ``BOLTZ_ONION_URL`` — the gate should see
-    that single URL (no spurious duplicate entry)."""
-    monkeypatch.setattr(settings, "boltz_submarine_onion_url", "")
-    monkeypatch.setattr(settings, "boltz_reverse_onion_url", "")
-    monkeypatch.setattr(settings, "boltz_onion_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "lnd_electrum_url", "")
-    monkeypatch.setattr(settings, "lnd_mempool_url", "")
-    out = dict(collect_anonymize_egress_endpoints())
-    # Single-operator deployment — submarine + reverse resolve to the
-    # same URL; the gate dedupes them so only one entry appears.
-    assert out["BOLTZ_SUBMARINE_ONION_URL"] == _ONION_OPERATOR_B
-    assert "BOLTZ_REVERSE_ONION_URL" not in out
 
 
 def test_onion_only_egress_passes_with_all_onion_endpoints(monkeypatch) -> None:
     monkeypatch.setattr(settings, "anonymize_require_tor", True)
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
-    monkeypatch.setattr(settings, "boltz_submarine_api_url", _ONION_OPERATOR_A)
-    monkeypatch.setattr(settings, "boltz_reverse_api_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "boltz_api_url", _ONION_OPERATOR_B)
     monkeypatch.setattr(settings, "anonymize_bip353_doh_endpoint", _ONION_DOH)
     monkeypatch.setattr(settings, "lnd_electrum_url", _ONION_ELECTRUM)
     monkeypatch.setattr(settings, "lnd_mempool_url", "")
@@ -101,19 +92,16 @@ def test_onion_only_egress_passes_with_all_onion_endpoints(monkeypatch) -> None:
     assert_onion_only_egress()
 
 
-def test_onion_only_egress_rejects_clearnet_boltz(monkeypatch) -> None:
-    """When the operator puts a clearnet URL in ``BOLTZ_ONION_URL``
-    (a misconfiguration — the field is named ``onion`` for a
-    reason), the gate MUST refuse to start. Same rejection applies
-    to the leg-specific ``BOLTZ_REVERSE_ONION_URL`` when set."""
+def test_onion_only_egress_rejects_clearnet_chain_backend(monkeypatch) -> None:
+    """A clearnet chain backend without an opt-in refuses to start.
+    (A swap operator cannot be clearnet here: the registry loader refuses
+    an entry whose ``onion`` is not a .onion.)"""
     monkeypatch.setattr(settings, "anonymize_require_tor", True)
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
-    monkeypatch.setattr(settings, "boltz_submarine_onion_url", "")
-    monkeypatch.setattr(settings, "boltz_reverse_onion_url", "")
-    # Production dispatcher reads ``boltz_onion_url`` via the resolver.
-    monkeypatch.setattr(settings, "boltz_onion_url", "https://api.boltz.exchange/v2")
+    monkeypatch.setattr(settings, "anonymize_allow_public_chain_backend", False)
+    monkeypatch.setattr(settings, "anonymize_trusted_local_chain_backend", False)
     monkeypatch.setattr(settings, "lnd_electrum_url", "")
-    monkeypatch.setattr(settings, "lnd_mempool_url", "")
+    monkeypatch.setattr(settings, "lnd_mempool_url", "https://mempool.space")
     with pytest.raises(AnonymizeStartupError, match="non-onion egress"):
         assert_onion_only_egress()
 
@@ -122,7 +110,6 @@ def test_onion_only_egress_skipped_when_opted_out(monkeypatch) -> None:
     """Operator opt-out: gate does NOT raise; tier cap fires elsewhere."""
     monkeypatch.setattr(settings, "anonymize_require_tor", True)
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", False)
-    monkeypatch.setattr(settings, "boltz_api_url", "https://api.boltz.exchange/v2")
     monkeypatch.setattr(settings, "lnd_electrum_url", "")
     monkeypatch.setattr(settings, "lnd_mempool_url", "")
     assert_onion_only_egress()
@@ -133,8 +120,6 @@ def test_onion_only_egress_allows_clearnet_chain_backend_when_opted_in(monkeypat
     monkeypatch.setattr(settings, "anonymize_require_tor", True)
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
     monkeypatch.setattr(settings, "anonymize_allow_public_chain_backend", True)
-    monkeypatch.setattr(settings, "boltz_reverse_api_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "boltz_api_url", _ONION_OPERATOR_B)
     monkeypatch.setattr(settings, "anonymize_bip353_doh_endpoint", _ONION_DOH)
     monkeypatch.setattr(settings, "lnd_electrum_url", "")
     monkeypatch.setattr(settings, "lnd_mempool_url", "https://mempool.space")
@@ -148,8 +133,6 @@ def test_onion_only_egress_allows_trusted_local_chain_backend(monkeypatch) -> No
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
     monkeypatch.setattr(settings, "anonymize_allow_public_chain_backend", False)
     monkeypatch.setattr(settings, "anonymize_trusted_local_chain_backend", True)
-    monkeypatch.setattr(settings, "boltz_reverse_api_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "boltz_api_url", _ONION_OPERATOR_B)
     monkeypatch.setattr(settings, "anonymize_bip353_doh_endpoint", _ONION_DOH)
     monkeypatch.setattr(settings, "lnd_electrum_url", "tcp://electrs.embassy:50001")
     monkeypatch.setattr(settings, "lnd_mempool_url", "http://mempool-rdts.embassy:8999")
@@ -163,8 +146,6 @@ def test_onion_only_egress_trusted_local_inert_on_public_backend(monkeypatch) ->
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
     monkeypatch.setattr(settings, "anonymize_allow_public_chain_backend", False)
     monkeypatch.setattr(settings, "anonymize_trusted_local_chain_backend", True)
-    monkeypatch.setattr(settings, "boltz_reverse_api_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "boltz_api_url", _ONION_OPERATOR_B)
     monkeypatch.setattr(settings, "anonymize_bip353_doh_endpoint", _ONION_DOH)
     monkeypatch.setattr(settings, "lnd_electrum_url", "")
     monkeypatch.setattr(settings, "lnd_mempool_url", "https://mempool.space")
@@ -192,9 +173,6 @@ def test_run_anonymize_startup_gates_returns_status(monkeypatch) -> None:
     monkeypatch.setattr(settings, "anonymize_quote_cache_signing_key_fernet", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "anonymize_require_tor", True)
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
-    monkeypatch.setattr(settings, "boltz_submarine_api_url", "")
-    monkeypatch.setattr(settings, "boltz_reverse_api_url", _ONION_OPERATOR_B)
-    monkeypatch.setattr(settings, "boltz_api_url", _ONION_OPERATOR_B)
     monkeypatch.setattr(settings, "anonymize_bip353_doh_endpoint", _ONION_DOH)
     monkeypatch.setattr(settings, "lnd_electrum_url", "")
     monkeypatch.setattr(settings, "lnd_mempool_url", "")

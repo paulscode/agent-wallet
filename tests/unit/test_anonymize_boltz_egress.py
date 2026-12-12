@@ -491,7 +491,7 @@ def test_verify_response_signature_fails_closed_when_registry_load_raises(
         raise RuntimeError("operators.sig corrupted")
 
     monkeypatch.setattr(
-        "app.services.anonymize.operators.load_signed_operator_registry",
+        "app.services.anonymize.operators.load_registry_state",
         _boom,
     )
 

@@ -257,10 +257,10 @@ def build_multi_output_plan_from_request(
     }:
         raise MultiOutputPlanError(f"unsupported source kind: {request.source_kind!r}")
     if request.source_kind in {"onchain-self", "ext-onchain"}:
-        from .operators import has_distinct_legs_configured
+        from .operators import distinct_operators_available
 
-        if not has_distinct_legs_configured():
-            raise MultiOutputPlanError("on-chain sources require distinct Boltz operator URLs ")
+        if not distinct_operators_available():
+            raise MultiOutputPlanError("on-chain sources require two distinct enabled swap operators")
 
     min_sat = int(settings.anonymize_min_sat)
     max_sat = int(settings.anonymize_max_sat)

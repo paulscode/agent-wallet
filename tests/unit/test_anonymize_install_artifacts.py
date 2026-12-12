@@ -60,9 +60,9 @@ _REQUIRED_ANONYMIZE_KEYS = (
     "ANONYMIZE_BIP353_DOH_ENDPOINT",
     "ANONYMIZE_BIP353_DEPOSIT_DOMAIN",
     "ANONYMIZE_EXT_LIGHTNING_DEPOSIT_METHOD",
-    # Operator-diversity URLs (always present, blank by default)
-    "BOLTZ_SUBMARINE_ONION_URL",
-    "BOLTZ_REVERSE_ONION_URL",
+    # Operator pins (always present, blank by default)
+    "ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY",
+    "ANONYMIZE_REVERSE_OPERATOR",
 )
 
 
@@ -82,51 +82,57 @@ def test_start_sh_emits_required_anonymize_keys() -> None:
     assert not missing, f"missing keys from start.sh heredoc: {missing}"
 
 
-# ── Curated alt-operator pin ───────────────────────────────
+# ── Swap provider URLs (0.5.0) ───────────────────────────────
 
 
-# Verified 2026-05-13 via `curl --socks5-hostname 127.0.0.1:9050` against
-# /v2/version and /v2/swap/* — both return valid Boltz pair-info JSON.
-# A regression here would point reverse swaps to an unintended host.
-_MIDDLE_WAY_API_ONION = "middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2"
-_ELDAMAR_API_ONION = "mnyazp2duhs3jewqzw7g6vv44g73ijiujdmk5z6js72fn3epybup2yqd.onion/v2"
+_BOLTZ_URL_KEYS = (
+    "BOLTZ_API_URL",
+    "BOLTZ_ONION_URL",
+    "BOLTZ_SUBMARINE_ONION_URL",
+    "BOLTZ_REVERSE_ONION_URL",
+)
 
 
-def test_start_sh_pins_middle_way_api_onion() -> None:
-    """The Middle Way prompt is wired to its API onion (not the
-    SwapMarket web-app frontend); a silent edit would silently route
-    reverse swaps to an unintended host."""
+def test_new_installs_write_no_boltz_urls() -> None:
+    """The registry decides the providers: neither the generated .env nor
+    the example sets a provider URL any more."""
+    for path in (_START_SH, _ENV_EXAMPLE):
+        text = path.read_text(encoding="utf-8")
+        for key in _BOLTZ_URL_KEYS:
+            assert f"\n{key}=" not in text, f"{path.name} still writes {key}"
+
+
+def test_start_sh_upgrade_removes_old_boltz_urls(tmp_path) -> None:
+    """The upgrade step strips the URLs an older start.sh wrote into .env,
+    keeps every other line, and prints a note."""
+    import subprocess
+
+    env = tmp_path / ".env"
+    env.write_text(
+        "SECRET_KEY=x\n"
+        "BOLTZ_API_URL=https://api.boltz.exchange/v2\n"
+        "BOLTZ_ONION_URL=http://boltzzz.onion/api/v2\n"
+        "BOLTZ_USE_TOR=true\n"
+        "BOLTZ_SUBMARINE_ONION_URL=\n"
+        "BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2\n"
+        "ANONYMIZE_REVERSE_OPERATOR=\n"
+    )
     text = _START_SH.read_text(encoding="utf-8")
-    assert _MIDDLE_WAY_API_ONION in text, "Middle Way API onion missing or mutated in start.sh"
-    # The wizard MUST disclose the dead contact link so operators know
-    # what they're trusting.
-    assert "igit.me/middleway" in text
-    assert "Middle Way" in text
-
-
-def test_start_sh_pins_eldamar_api_onion() -> None:
-    """The Eldamar prompt is wired to its API onion + the wizard names
-    the liquidity limitation so a user picking it knows that bins above
-    1M sat will fail at this operator."""
-    text = _START_SH.read_text(encoding="utf-8")
-    assert _ELDAMAR_API_ONION in text, "Eldamar API onion missing or mutated in start.sh"
-    assert "Eldamar" in text
-    # Liquidity-limit disclosure — bins ≥ 2.5M will fail.
-    assert "≥ 2.5M" in text or "2_500_000" in text or "2500000" in text
-
-
-def test_start_sh_advises_chain_skips_eldamar_for_large_bins() -> None:
-    """Capacity pre-filter — Eldamar
-    caps at 1M sat max-send. The chain logic skips Eldamar for bins
-    that exceed its capacity; the install prose surfaces this so the
-    user understands why their large-bin session never reaches Eldamar
-    even when Middleway is unreachable.
-    """
-    text = _START_SH.read_text(encoding="utf-8")
-    # The prose explains the per-bin skip without prescribing a
-    # specific MAX_SAT change (the chain logic handles it
-    # automatically per-quote rather than via a static cap).
-    assert "the chain logic skips Eldamar" in text
+    start = text.index("_upgrade_env_drop_boltz_urls() {")
+    end = text.index("\n}\n", start) + 3
+    script = (
+        'info() { echo "INFO $*"; }\nDIM=; RESET=\n'
+        + f"ENV_FILE={env}\n"
+        + text[start:end]
+        + "\n_upgrade_env_drop_boltz_urls\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+    assert env.read_text() == "SECRET_KEY=x\nBOLTZ_USE_TOR=true\nANONYMIZE_REVERSE_OPERATOR=\n"
+    assert "SWAP_PROVIDERS_OVERRIDE" in out
+    assert "BOLTZ_REVERSE_ONION_URL=http://rev.onion/v2" in out
+    # Run again: nothing left to do, no note.
+    out2 = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+    assert out2 == ""
 
 
 def test_start_sh_references_operator_diversity_docs() -> None:
@@ -134,35 +140,6 @@ def test_start_sh_references_operator_diversity_docs() -> None:
     model + the diligence checklist for evaluating an operator."""
     text = _START_SH.read_text(encoding="utf-8")
     assert "anonymize_operator_diversity.md" in text
-
-
-def test_start_sh_canonical_boltz_on_reverse_leg() -> None:
-    """The
-    threat-model-correct assignment puts canonical Boltz (most
-    vetted) on the REVERSE leg (where the destination address is
-    visible) and curated alt operators on the SUBMARINE leg (which
-    sees only the funding UTXO, which already assumes is
-    identity-linked). A regression that flipped the legs would
-    degrade destination privacy without alerting the user.
-
-     the curated install does NOT pin URLs at all — it
-    leaves both ``BOLTZ_*_ONION_URL`` blank so the chain-selection
-    logic (operator_selection.py) governs the picks. The prose
-    must explicitly explain the reverse=Boltz default so the
-    operator reading the wizard understands which leg goes where.
-    """
-    text = _START_SH.read_text(encoding="utf-8")
-    # The prose must state the canonical-on-reverse default.
-    assert "canonical Boltz on the REVERSE leg" in text
-    # And it must explain that the curated alt operators land on
-    # the submarine leg with a fallback chain.
-    assert "curated alt operators on the" in text
-    # The default install MUST NOT pre-write either URL pin
-    # (which would disable the fallback chain).
-    assert 'boltz_reverse_onion_url="$_mw_onion"' not in text
-    assert 'boltz_reverse_onion_url="$_eldamar_onion"' not in text
-    assert 'boltz_submarine_onion_url="$_mw_onion"' not in text
-    assert 'boltz_submarine_onion_url="$_eldamar_onion"' not in text
 
 
 # ── Fernet auto-generation ───────────────────────────────────────────
@@ -217,10 +194,12 @@ def test_operators_json_example_exists_and_parses() -> None:
     signs + commits the matching operators.json."""
     assert _OPERATORS_JSON_EXAMPLE.is_file()
     entries = _load_example_registry()
-    # Three pre-vetted operators ship at v1.
-    assert len(entries) == 3
-    op_ids = {e.operator_id for e in entries}
-    assert op_ids == {"boltz-canonical", "middleway", "eldamar"}
+    # SATS Routing and Middle Way take new swaps, in that order; Boltz is
+    # kept, disabled, for its existing swaps; Eldamar is gone (Q1, Q4).
+    assert [e.operator_id for e in entries] == ["satsrouting", "middleway", "boltz-canonical"]
+    assert [e.enabled_for_new_swaps for e in entries] == [True, True, False]
+    assert [e.name for e in entries] == ["SATS Routing", "Middle Way", "Boltz"]
+    assert all(e.directions == ("reverse", "submarine") for e in entries)
 
 
 def test_operators_json_onions_match_api_endpoints() -> None:
@@ -234,7 +213,8 @@ def test_operators_json_onions_match_api_endpoints() -> None:
         "boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2"
     )
     assert entries["middleway"].onion.endswith("middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2")
-    assert entries["eldamar"].onion.endswith("mnyazp2duhs3jewqzw7g6vv44g73ijiujdmk5z6js72fn3epybup2yqd.onion/v2")
+    assert entries["satsrouting"].onion.endswith("w2mqd2fcbgiop7oyxoes2ozmdnvgon22oipj7vzh2rquepf7cxauauad.onion/v2")
+    assert entries["satsrouting"].clearnet_fallback == "https://satsrouting.exchange/v2"
 
 
 def test_operators_json_signing_keys_blank_at_v1() -> None:

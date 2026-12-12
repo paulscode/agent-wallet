@@ -21,8 +21,8 @@ Drives the wallet through the Boltz submarine-swap protocol:
    spending the lockup output back to its own change address using
    the persisted refund private key.
 
-Submarine and reverse legs go through *distinct* Boltz
-operators (``BOLTZ_SUBMARINE_API_URL`` / ``BOLTZ_REVERSE_API_URL``).
+Submarine and reverse legs go through *distinct* swap
+operators (chosen per session among those enabled in the registry).
 Mandatory inter-leg delay 6–48 h between submarine
 completion and reverse-swap creation.
 
@@ -450,9 +450,8 @@ async def _step_observe_settlement(
 
     # Pass the bound
     # submarine operator_id so the status poll hits the SAME
-    # operator the swap was created with. Otherwise the poll
-    # defaults to ``BOLTZ_SUBMARINE_ONION_URL`` / ``BOLTZ_ONION_URL``
-    # which may not be where the swap actually lives.
+    # operator the swap was created with (the dispatcher reads the
+    # swap row's recorded URL first, then this operator's).
     op_id = getattr(session, "submarine_operator_id", None) or pj.get(
         "submarine_operator_id",
     )

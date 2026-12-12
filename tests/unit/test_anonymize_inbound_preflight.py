@@ -194,6 +194,29 @@ def _mock_request(*, body: dict | None, cookie: str = "preflight") -> MagicMock:
     return req
 
 
+def _fixed_selection(monkeypatch) -> None:
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    from app.services.anonymize import operator_selection
+    from app.services.anonymize.operators import OperatorEntry
+
+    sub = OperatorEntry(operator_id="op-a", onion="http://op-a.onion/v2", public_key_hex="")
+    rev = OperatorEntry(operator_id="op-b", onion="http://op-b.onion/v2", public_key_hex="")
+    monkeypatch.setattr(
+        operator_selection,
+        "select_operators_for_onchain_session",
+        _AsyncMock(
+            return_value=operator_selection.OperatorSelectionResult(
+                submarine=sub,
+                reverse=rev,
+                submarine_chain_attempted=(),
+                submarine_primary="op-a",
+                selection_source="primary",
+            )
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_create_refuses_onchain_when_inbound_insufficient(
     db_session,
@@ -212,18 +235,9 @@ async def test_create_refuses_onchain_when_inbound_insufficient(
     )
 
     settings.anonymize_enabled = True
-    # Pin both Boltz onion URLs so the on-chain quote skips the
-    # operator-selection / live-probe path (needs no registry/network).
-    monkeypatch.setattr(
-        settings,
-        "boltz_submarine_onion_url",
-        "http://op-a.onion/api/v2",
-    )
-    monkeypatch.setattr(
-        settings,
-        "boltz_reverse_onion_url",
-        "http://op-b.onion/api/v2",
-    )
+    # A fixed operator selection, so the on-chain quote needs no live
+    # probes (no network).
+    _fixed_selection(monkeypatch)
     # Node can't receive the bin amount over Lightning.
     mock_lnd = MagicMock()
     mock_lnd.inbound_capacity = AsyncMock(
@@ -275,16 +289,9 @@ async def test_create_refuses_ext_onchain_before_deriving_address(
     )
 
     settings.anonymize_enabled = True
-    monkeypatch.setattr(
-        settings,
-        "boltz_submarine_onion_url",
-        "http://op-a.onion/api/v2",
-    )
-    monkeypatch.setattr(
-        settings,
-        "boltz_reverse_onion_url",
-        "http://op-b.onion/api/v2",
-    )
+    # A fixed operator selection, so the on-chain quote needs no live
+    # probes (no network).
+    _fixed_selection(monkeypatch)
     mock_lnd = MagicMock()
     mock_lnd.inbound_capacity = AsyncMock(
         return_value=(

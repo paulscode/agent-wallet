@@ -2,8 +2,8 @@
 """Quote-cache refresh tick wiring.
 
 The refresh tick must:
-* iterate operator entries (round-robin) — degenerating to the
-  ``"default"`` operator id when no registry file is configured;
+* iterate the enabled operators (round-robin), asking each at its own
+  onion URL for its reverse and submarine pair info;
 * issue the egress through the dedicated ``quote_cache_refresh``
   SOCKS listener (asserted indirectly by mocking
   :func:`fetch_reverse_pair_info_for_cache`);
@@ -38,13 +38,12 @@ def cache_signing_key(monkeypatch):
 
 
 @pytest.fixture
-def empty_registry(monkeypatch, tmp_path):
-    """Force the operator registry to be empty so the refresh falls
-    back to the single ``default`` operator id."""
+def empty_registry(monkeypatch):
+    """A one-operator registry (operator id ``default``)."""
     monkeypatch.setattr(
         settings,
-        "anonymize_boltz_operator_registry_path",
-        str(tmp_path / "nonexistent.json"),
+        "swap_providers_override",
+        '[{"operator_id": "default", "onion": "http://default.onion/v2", "public_key_hex": ""}]',
     )
 
 
@@ -112,10 +111,10 @@ async def test_refresh_tick_populates_signed_cache_entry(
     empty_registry,
     skip_first_egress_jitter,
 ) -> None:
-    captured: list[str] = []
+    captured: list[tuple[str, str, str]] = []
 
-    async def _stub(operator_id, **_):
-        captured.append(operator_id)
+    async def _stub(operator_id, **kw):
+        captured.append((operator_id, kw.get("base_url"), kw.get("direction")))
         return {"fee_floor_sat_per_vb": 1.0, "min": 50_000}, None
 
     monkeypatch.setattr(
@@ -126,8 +125,12 @@ async def test_refresh_tick_populates_signed_cache_entry(
 
     await anon_service._quote_cache_refresh_run()
 
-    # Default operator id used when registry is empty.
-    assert captured == ["default"]
+    # The operator is asked at its own onion, for both directions.
+    assert captured == [
+        ("default", "http://default.onion/v2", "reverse"),
+        ("default", "http://default.onion/v2", "submarine"),
+    ]
+    assert get_quote_cache().get(CacheKey(operator_id="default", pair="BTC/BTC", asset="BTC-submarine")) is not None
 
     cache = get_quote_cache()
     key = CacheKey(operator_id="default", pair="BTC/BTC", asset="BTC")
@@ -197,17 +200,12 @@ async def test_refresh_tick_round_robins_across_registry(
 ) -> None:
     """When a multi-operator registry is configured the refresh tick
     advances the cursor one operator per tick."""
-    registry_path = tmp_path / "operators.json"
-    registry_path.write_text(
-        '[{"operator_id": "alpha", "onion": "abc.onion", '
-        '"public_key_hex": "11"},'
-        '{"operator_id": "beta", "onion": "def.onion", '
-        '"public_key_hex": "22"}]'
-    )
     monkeypatch.setattr(
         settings,
-        "anonymize_boltz_operator_registry_path",
-        str(registry_path),
+        "swap_providers_override",
+        '[{"operator_id": "alpha", "onion": "abc.onion", "public_key_hex": "11"},'
+        '{"operator_id": "off", "onion": "off.onion", "public_key_hex": "33", "enabled_for_new_swaps": false},'
+        '{"operator_id": "beta", "onion": "def.onion", "public_key_hex": "22", "directions": ["reverse"]}]',
     )
 
     captured: list[str] = []
@@ -222,8 +220,9 @@ async def test_refresh_tick_round_robins_across_registry(
         _stub,
     )
 
-    # Three ticks cycle alpha → beta → alpha.
+    # Three ticks cycle alpha → beta → alpha over the enabled operators,
+    # each asked for the directions it supports (beta: reverse only).
     await anon_service._quote_cache_refresh_run()
     await anon_service._quote_cache_refresh_run()
     await anon_service._quote_cache_refresh_run()
-    assert captured == ["alpha", "beta", "alpha"]
+    assert captured == ["alpha", "alpha", "beta", "alpha", "alpha"]

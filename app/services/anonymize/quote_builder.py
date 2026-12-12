@@ -139,6 +139,7 @@ def build_quote(
     *,
     keyset: QuoteTokenKeySet,
     operator_registry_size: int = 0,
+    registry_verified: bool = True,
     egress_endpoints_onion_only: bool = True,
     tor_process_shared_with_lnd: bool = False,
     audit_bucket_suppression_disabled: bool = False,
@@ -156,8 +157,11 @@ def build_quote(
     """Produce a signed quote token for ``request``.
 
     The optional kwargs are populated by the endpoint from app state
-    (health snapshot, registry size). Defaults reflect an LN-source
-    deployment with onion-only egress + no public chain backend.
+    (health snapshot) and the provider registry: ``operator_registry_size``
+    is the number of operators *enabled for new swaps* (Q6: a disabled
+    registry row does not lift the cap), ``registry_verified`` False caps
+    the quote at ``weak``. Defaults reflect an LN-source deployment with
+    onion-only egress + no public chain backend.
 
     Raises :class:`QuoteBuildError` on:
     * malformed / wrong-network destination
@@ -165,10 +169,6 @@ def build_quote(
     * unsupported source kind (LN-source-only deployments admit LN
       sources only)
     """
-    # On-chain sources are admitted only when the operator has
-    # configured distinct submarine + reverse Boltz URLs.
-    # Deployments without that configuration get a clear error
-    # pointing at the required setting.
     if request.source_kind not in {
         "lightning-self",
         "ext-lightning",
@@ -176,21 +176,10 @@ def build_quote(
         "ext-onchain",
     }:
         raise QuoteBuildError(f"unsupported source kind: {request.source_kind!r}")
-    # On-chain sources are *preferred* with two distinct
-    # Boltz operators (one per swap leg) so neither operator
-    # individually sees both ends of the mix. Single-operator
-    # deployments are still admitted: the session is honestly
-    # tier-capped at ``moderate`` by the scorer (see
-    # :func:`policy.score`: distinct-operators / on-chain entry and
-    # exit / ≥3-registry-size caps stack against single-operator on-chain),
-    # and the SPA renders a "single-operator deployment" advisory
-    # banner (with a Learn more link to
-    # docs/anonymize_operator_diversity.md) so the user understands
-    # the trust posture before committing. Operators who configure
-    # a second Boltz onion via ``BOLTZ_SUBMARINE_ONION_URL`` +
-    # ``BOLTZ_REVERSE_ONION_URL`` get the banner suppressed; the
-    # on-chain entry and exit cap still holds on-chain sources at
-    # ``moderate``.
+    # On-chain sources are *preferred* with two distinct swap operators
+    # (one per leg) so neither operator individually sees both ends of the
+    # mix. A single-operator session (user-consented fallback) is still
+    # admitted, honestly tier-capped at ``moderate`` by the scorer.
 
     min_sat = int(settings.anonymize_min_sat)
     max_sat = int(settings.anonymize_max_sat)
@@ -299,46 +288,36 @@ def build_quote(
     # (soft-note) volumes per the reverse-leg-only model.
     sampled_reverse_attested_volume: int = 0
     sampled_submarine_attested_volume: int = 0
-    if is_onchain_source:
-        if selection is not None:
-            sampled_submarine_id = selection.submarine.operator_id
-            sampled_reverse_id = selection.reverse.operator_id
-            sampled_reverse_attested_volume = int(selection.reverse.attested_min_24h_volume_satoshis or 0)
-            sampled_submarine_attested_volume = int(selection.submarine.attested_min_24h_volume_satoshis or 0)
-        else:
-            # URL-pin bypass — the endpoint detected
-            # ``BOLTZ_SUBMARINE_ONION_URL`` / ``BOLTZ_REVERSE_ONION_URL``
-            # in settings and skipped the chain selector. The legacy
-            # single-operator-deployment path takes over: operator IDs
-            # stay None (the swap egress reads URLs directly from
-            # settings via ``resolve_*_leg_url``), and both attested-
-            # volume figures stay 0 so the scorer caps the tier
-            # honestly without surfacing a volume-specific note.
-            #
-            # Refuse only when the endpoint failed to pre-resolve a
-            # selection AND no URL pins are set — that's a wiring
-            # bug, not a power-user escape hatch.
-            if not (
-                getattr(settings, "boltz_submarine_onion_url", "") or getattr(settings, "boltz_reverse_onion_url", "")
-            ):
-                raise QuoteBuildError(
-                    "on-chain source requires pre-computed operator "
-                    "selection — the endpoint must call "
-                    "select_operators_for_onchain_session() first"
-                )
-    else:
-        # LN-only path — no submarine leg, single reverse pick from
-        # the registry. Submarine attested volume stays 0 so the
-        # soft note is suppressed (the `> 0` guard).
-        try:
-            from .operators import load_signed_operator_registry
+    from .operator_selection import operator_fits
+    from .operators import load_registry_state
 
-            ln_registry = load_signed_operator_registry()
-        except Exception:  # noqa: BLE001
-            ln_registry = []
-        if ln_registry:
-            sampled_reverse_id = ln_registry[0].operator_id
-            sampled_reverse_attested_volume = int(ln_registry[0].attested_min_24h_volume_satoshis or 0)
+    if is_onchain_source:
+        if selection is None:
+            raise QuoteBuildError(
+                "on-chain source requires pre-computed operator "
+                "selection; the endpoint must call "
+                "select_operators_for_onchain_session() first"
+            )
+        # Both legs' invoices are the bin amount; each operator's live
+        # limits must fit it, or the bin is not offered.
+        if not (
+            operator_fits(selection.submarine, "submarine", bin_amount)
+            and operator_fits(selection.reverse, "reverse", bin_amount)
+        ):
+            raise QuoteBuildError(f"no swap operator assignment fits the {bin_amount:,} sat bin")
+        sampled_submarine_id = selection.submarine.operator_id
+        sampled_reverse_id = selection.reverse.operator_id
+        sampled_reverse_attested_volume = int(selection.reverse.attested_min_24h_volume_satoshis or 0)
+        sampled_submarine_attested_volume = int(selection.submarine.attested_min_24h_volume_satoshis or 0)
+    else:
+        # LN-only path, no submarine leg: the first enabled reverse
+        # operator whose live limits fit the bin. Submarine attested volume
+        # stays 0 so the soft note is suppressed (the `> 0` guard).
+        ln_candidates = [e for e in load_registry_state().enabled("reverse") if operator_fits(e, "reverse", bin_amount)]
+        if not ln_candidates:
+            raise QuoteBuildError(f"no enabled swap operator fits the {bin_amount:,} sat bin")
+        sampled_reverse_id = ln_candidates[0].operator_id
+        sampled_reverse_attested_volume = int(ln_candidates[0].attested_min_24h_volume_satoshis or 0)
 
     # Pipeline shape depends on source kind:
     # * lightning-self: a self-pay source hop, reverse exit.
@@ -424,13 +403,11 @@ def build_quote(
         max_pipeline_json_bytes=int(settings.anonymize_max_pipeline_json_bytes),
     )
 
-    from .operators import has_distinct_legs_configured
-
     env = PipelineEnv(
         has_onchain_source=request.source_kind.startswith("onchain") or request.source_kind.startswith("ext-onchain"),
         # On-chain pipelines require distinct legs; LN-only
         # falls back to "shared OK" because there's only one leg.
-        distinct_operators=(has_distinct_legs_configured() if is_onchain_source else True),
+        distinct_operators=(sampled_submarine_id != sampled_reverse_id if is_onchain_source else True),
         amount_is_binned=(bin_amount == request.requested_amount_sat),
         exit_diversity="asn",
         tor_process_shared_with_lnd=tor_process_shared_with_lnd,
@@ -448,7 +425,7 @@ def build_quote(
         submarine_attested_volume_satoshis=int(sampled_submarine_attested_volume),
         operator_min_volume_multiple=int(settings.anonymize_operator_min_volume_multiple),
         chain_anchor_redaction_disabled=chain_anchor_redaction_disabled,
-        registry_signature_verification_failed_at_load=False,
+        registry_signature_verification_failed_at_load=not registry_verified,
     )
     report = score(pipeline, env)
 

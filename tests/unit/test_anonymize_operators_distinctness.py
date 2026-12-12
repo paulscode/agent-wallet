@@ -8,7 +8,6 @@ import pytest
 from app.services.anonymize.operators import (
     OperatorEntry,
     assert_operators_distinct,
-    assert_url_pair_distinct,
     canonicalize_operator_url,
 )
 
@@ -56,24 +55,3 @@ def test_same_onion_host_rejected() -> None:
     b = _e("b", host=a.onion)
     with pytest.raises(ValueError, match="onion host"):
         assert_operators_distinct(a, b)
-
-
-def test_url_pair_distinct_passes() -> None:
-    assert_url_pair_distinct(
-        "http://aaa.onion/api/v2",
-        "http://bbb.onion/api/v2",
-    )
-
-
-def test_url_pair_distinct_rejects_same_host() -> None:
-    with pytest.raises(ValueError, match="share hostname"):
-        assert_url_pair_distinct(
-            "http://aaa.onion:80/api",
-            "http://AAA.onion/v2",  # same host, different scheme/path
-        )
-
-
-def test_url_pair_distinct_skips_when_either_empty() -> None:
-    """Single-operator deployments have empty BOLTZ_SUBMARINE_API_URL."""
-    assert_url_pair_distinct("", "http://aaa.onion")
-    assert_url_pair_distinct("http://aaa.onion", "")

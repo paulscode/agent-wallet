@@ -375,7 +375,7 @@ def test_wizard_step1_renders_single_operator_banner() -> None:
     block = _anonymize_tab_block()
     assert 'x-show="anonymizeShowSingleOperatorBanner()"' in block
     assert "Privacy capped at moderate" in block
-    assert "single Boltz operator handling both legs" in block
+    assert "single swap service handling both legs" in block
     # The Learn-more anchor is x-bind:href to the policy-returned URL
     # so the SPA stays in sync with whichever docs path the backend
     # advertises.

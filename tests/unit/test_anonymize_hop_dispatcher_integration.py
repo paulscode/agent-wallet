@@ -50,28 +50,13 @@ def test_build_default_reverse_hop_deps_constructs() -> None:
 
 
 def test_reverse_hop_client_uses_reverse_leg_url(monkeypatch) -> None:
-    """The production reverse-hop client MUST be constructed
-    against ``resolve_reverse_leg_url()`` (which prefers the leg-specific
-    ``BOLTZ_REVERSE_ONION_URL`` env var). Without this, a deployment
-    that configures distinct submarine + reverse onions for
-    operator-splitting would pass the admission gate but route both
-    legs to ``BOLTZ_ONION_URL``, silently defeating the protection."""
+    """The production reverse-hop client MUST be constructed against the
+    onion of the reverse operator the session's quote bound. Otherwise the
+    distinct-operator splitting would be decorative."""
     from unittest.mock import patch
 
-    from app.core.config import settings
     from app.services.anonymize.hop_dispatcher import (
         build_default_reverse_hop_deps,
-    )
-
-    monkeypatch.setattr(
-        settings,
-        "boltz_onion_url",
-        "http://shared-default.onion/api/v2",
-    )
-    monkeypatch.setattr(
-        settings,
-        "boltz_reverse_onion_url",
-        "http://reverse-leg-pinned.onion/v2",
     )
 
     captured: dict[str, str | None] = {}
@@ -109,7 +94,7 @@ def test_reverse_hop_client_uses_reverse_leg_url(monkeypatch) -> None:
     ):
         deps = build_default_reverse_hop_deps()
         sess = MagicMock()
-        sess.reverse_operator_id = None
+        sess.reverse_operator_id = "middleway"
         sess.pipeline_json = {}
         asyncio.run(
             deps.boltz_create_reverse_swap(
@@ -119,27 +104,15 @@ def test_reverse_hop_client_uses_reverse_leg_url(monkeypatch) -> None:
             )
         )
 
-    assert captured["base_url"] == "http://reverse-leg-pinned.onion/v2"
+    assert captured["base_url"] == "http://middlwayksj5gak7pgaag32kcslzkjrpois57qtquiydpaqpy5fhzhqd.onion/v2"
 
 
 def test_submarine_hop_client_uses_submarine_leg_url(monkeypatch) -> None:
     """Symmetric assertion for the submarine leg."""
     from unittest.mock import patch
 
-    from app.core.config import settings
     from app.services.anonymize.hop_dispatcher import (
         build_default_submarine_hop_deps,
-    )
-
-    monkeypatch.setattr(
-        settings,
-        "boltz_onion_url",
-        "http://shared-default.onion/api/v2",
-    )
-    monkeypatch.setattr(
-        settings,
-        "boltz_submarine_onion_url",
-        "http://submarine-leg-pinned.onion/v2",
     )
 
     captured: dict[str, str | None] = {}
@@ -172,7 +145,7 @@ def test_submarine_hop_client_uses_submarine_leg_url(monkeypatch) -> None:
     ):
         deps = build_default_submarine_hop_deps()
         sess = MagicMock()
-        sess.submarine_operator_id = None
+        sess.submarine_operator_id = "satsrouting"
         sess.pipeline_json = {}
         sess.id = uuid4_mock()
         asyncio.run(
@@ -183,7 +156,7 @@ def test_submarine_hop_client_uses_submarine_leg_url(monkeypatch) -> None:
             )
         )
 
-    assert captured["base_url"] == "http://submarine-leg-pinned.onion/v2"
+    assert captured["base_url"] == "http://w2mqd2fcbgiop7oyxoes2ozmdnvgon22oipj7vzh2rquepf7cxauauad.onion/v2"
 
 
 @pytest.mark.asyncio
@@ -224,7 +197,7 @@ async def test_reverse_adapter_forwards_operator_id_from_pipeline_json(
         # explicitly to None on the MagicMock so the test exercises the
         # pipeline_json fallback path.
         sess.reverse_operator_id = None
-        sess.pipeline_json = {"reverse_operator_id": "boltz-mirror-eu"}
+        sess.pipeline_json = {"reverse_operator_id": "middleway"}
         await deps.boltz_create_reverse_swap(
             db=None,
             request_body={
@@ -234,7 +207,7 @@ async def test_reverse_adapter_forwards_operator_id_from_pipeline_json(
             session=sess,
         )
 
-    assert captured.get("operator_id") == "boltz-mirror-eu", (
+    assert captured.get("operator_id") == "middleway", (
         "reverse adapter dropped operator_id from pipeline_json —  response-signature verification would be disabled"
     )
 
@@ -281,13 +254,12 @@ async def test_submarine_adapter_forwards_operator_id_from_pipeline_json(
 
 
 @pytest.mark.asyncio
-async def test_reverse_adapter_passes_none_when_operator_id_unset(
+async def test_reverse_adapter_takes_first_enabled_operator_when_unset(
     monkeypatch,
 ) -> None:
-    """When the registry is empty (single-operator deployment),
-    ``pipeline_json`` has no ``reverse_operator_id`` — the adapter MUST
-    pass ``operator_id=None`` rather than raising KeyError. The client
-    then routes through the skip-when-no-registry path."""
+    """A session without a bound reverse operator (made before operators
+    were recorded) creates its swap at the first operator enabled for
+    reverse swaps, and the client is told which (the row records it)."""
     from unittest.mock import MagicMock, patch
 
     from app.services.anonymize import boltz_egress as _be
@@ -319,8 +291,7 @@ async def test_reverse_adapter_passes_none_when_operator_id_unset(
             session=sess,
         )
 
-    assert "operator_id" in captured
-    assert captured["operator_id"] is None
+    assert captured["operator_id"] == "satsrouting"
 
 
 def uuid4_mock():
@@ -330,14 +301,11 @@ def uuid4_mock():
     return UUID(int=0)
 
 
-def test_hop_clients_fall_back_to_shared_url_when_leg_unset(
+def test_hop_clients_use_first_enabled_operator_when_unbound(
     monkeypatch,
 ) -> None:
-    """When the leg-specific env vars are blank, the resolver falls
-    back to the shared ``BOLTZ_ONION_URL`` (single-operator deployment
-    posture). Both legs route to the same URL — which is the v1
-    default + the case that triggers the operator-diversity advisory
-    banner on the wizard."""
+    """With no operator bound, each leg goes to the first operator enabled
+    for its direction. A disabled operator (Boltz) is never used."""
     from unittest.mock import patch
 
     from app.core.config import settings
@@ -348,11 +316,13 @@ def test_hop_clients_fall_back_to_shared_url_when_leg_unset(
 
     monkeypatch.setattr(
         settings,
-        "boltz_onion_url",
-        "http://shared-fallback.onion/api/v2",
+        "swap_providers_override",
+        '[{"operator_id": "boltz-canonical", "onion": "http://boltz.onion/api/v2", "public_key_hex": "", '
+        '"enabled_for_new_swaps": false},'
+        '{"operator_id": "rev-only", "onion": "http://rev.onion/v2", "public_key_hex": "", "directions": ["reverse"]},'
+        '{"operator_id": "sub-only", "onion": "http://sub.onion/v2", "public_key_hex": "", '
+        '"directions": ["submarine"]}]',
     )
-    monkeypatch.setattr(settings, "boltz_submarine_onion_url", "")
-    monkeypatch.setattr(settings, "boltz_reverse_onion_url", "")
 
     import asyncio
     from unittest.mock import MagicMock
@@ -413,11 +383,9 @@ def test_hop_clients_fall_back_to_shared_url_when_leg_unset(
             )
         )
 
-    # Both clients constructed against the shared fallback URL when
-    # neither leg-pin nor registry operator is set.
     assert captured_urls == [
-        "http://shared-fallback.onion/api/v2",
-        "http://shared-fallback.onion/api/v2",
+        "http://rev.onion/v2",
+        "http://sub.onion/v2",
     ]
 
 

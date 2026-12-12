@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: MIT
 """Per-leg operator selection for on-chain anonymize sessions.
 
-Default policy: canonical Boltz on the **reverse** leg (where the
-destination address is visible) and a curated alt operator on the
-**submarine** leg (where only the funding UTXO is visible — which
-under the threat model already assumes is identity-linked).
+Only operators enabled for new swaps take part. Default policy: the
+**reverse** leg (where the destination address is visible) goes to an
+operator chosen at random per session among those whose live limits fit
+the bin (preferring one that leaves a different operator for the other
+leg), and the **submarine** leg (where only the funding UTXO is visible)
+to another enabled operator. No operator is a hardcoded default.
 
-A pre-funding fallback chain (Middleway → Eldamar → user-consented
-single-operator-Boltz) lets a single alt-operator outage degrade
-gracefully without forcing the user to abandon the session. Once the
-user has funded the submarine lockup, the operator is fixed for that
-session and the existing refund machinery handles failures.
+A pre-funding fallback chain (primary, then secondary submarine
+operator, then user-consented single-operator) lets a single operator
+outage degrade gracefully without forcing the user to abandon the
+session. Once the user has funded the submarine lockup, the operator is
+fixed for that session and the existing refund machinery handles failures.
 
 Selection happens at quote-build time; the result is bound into the
 signed quote token and persisted on the session row at session-create
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Literal
@@ -161,50 +164,92 @@ def _reset_probe_cache_for_tests() -> None:
 # ── Capacity pre-filter ────────────────────────────────────
 
 
+# Quote-cache asset key for each direction's pair info (see the refresh
+# tick in ``service.py``).
+_PAIR_ASSET: dict[str, str] = {"reverse": "BTC", "submarine": "BTC-submarine"}
+
+
 def _capacity_supports_bin(
     operator_id: str,
     bin_amount_sat: int,
+    direction: str = "reverse",
 ) -> bool:
-    """Capacity pre-filter — return False when the cached ``/v2/pairs`` data says
-    this operator can't serve ``bin_amount_sat`` (``maximal < bin``).
+    """Capacity pre-filter: False when the operator's cached pair info for
+    ``direction`` says it can't serve ``bin_amount_sat`` (outside its
+    ``minimal`` to ``maximal``).
 
     Returns True on cache miss so the probe + actual ``/createswap``
-    handle the filtering ("When the cache is empty, the
-    selector treats every operator as capacity-OK").
+    handle the filtering ("When the cache is empty, the selector treats
+    every operator as capacity-OK").
     """
-    pair_info = _cached_pair_info_max(operator_id)
-    if pair_info is None:
+    limits = _cached_pair_limits(operator_id, direction)
+    if limits is None:
         return True
-    return pair_info >= bin_amount_sat
+    lo, hi = limits
+    if hi is not None and bin_amount_sat > hi:
+        return False
+    if lo is not None and bin_amount_sat < lo:
+        return False
+    return True
 
 
 def _cached_pair_info_max(operator_id: str) -> int | None:
-    """Read ``payload['BTC']['BTC']['limits']['maximal']`` from the
-    quote-cache for ``operator_id``. Returns None when there is no
-    cached entry or the payload shape doesn't expose a numeric maximal.
+    """The cached reverse-pair ``maximal`` for ``operator_id``, or None."""
+    limits = _cached_pair_limits(operator_id, "reverse")
+    return limits[1] if limits is not None else None
 
-    The quote-cache stores the reverse-pair-info payload from Boltz
-    ``GET /swap/reverse``; the maximal field is the operator's upper
-    bin limit for the BTC/BTC pair.
+
+def _cached_pair_limits(operator_id: str, direction: str) -> tuple[int | None, int | None] | None:
+    """Read ``payload['BTC']['BTC']['limits']`` (``minimal``, ``maximal``)
+    from the quote-cache entry for ``operator_id`` and ``direction``.
+    Returns None when there is no cached entry or the payload exposes
+    neither limit.
     """
     from .quote_cache import CacheKey, get_quote_cache
 
     cache = get_quote_cache()
-    entry = cache.get(CacheKey(operator_id=operator_id, pair="BTC/BTC", asset="BTC"))
+    entry = cache.get(CacheKey(operator_id=operator_id, pair="BTC/BTC", asset=_PAIR_ASSET[direction]))
     if entry is None:
         return None
     payload = entry.payload or {}
     try:
-        # Boltz pair-info shape: {"BTC": {"BTC": {"limits": {"maximal": int}}}}.
+        # Boltz pair-info shape: {"BTC": {"BTC": {"limits": {"minimal": int, "maximal": int}}}}.
         node = payload.get("BTC", {}).get("BTC", {})
         limits = node.get("limits") if isinstance(node, dict) else None
-        if isinstance(limits, dict):
-            maximal = limits.get("maximal")
-            if isinstance(maximal, (int, float)):
-                return int(maximal)
+        if not isinstance(limits, dict):
+            return None
+        lo = limits.get("minimal")
+        hi = limits.get("maximal")
+        lo_i = int(lo) if isinstance(lo, (int, float)) else None
+        hi_i = int(hi) if isinstance(hi, (int, float)) else None
+        if lo_i is None and hi_i is None:
+            return None
+        return lo_i, hi_i
     except (AttributeError, TypeError):
         return None
-    return None
+
+
+def operator_fits(entry: OperatorEntry, direction: str, amount_sat: int) -> bool:
+    """``entry`` supports ``direction`` and its live limits (cache miss:
+    assumed to fit) admit ``amount_sat``."""
+    return entry.supports(direction) and _capacity_supports_bin(entry.operator_id, amount_sat, direction)
+
+
+def bin_is_offered(registry: list[OperatorEntry], bin_amount_sat: int, *, onchain: bool) -> bool:
+    """Whether some assignment of enabled operators fits ``bin_amount_sat``.
+
+    Both legs' invoices are the bin amount. Lightning sources need one
+    reverse operator that fits; on-chain sources need a submarine operator
+    and a reverse operator that both fit, distinct when two operators can
+    take the bin (else one operator for both, the consented single-operator
+    case).
+    """
+    enabled = [e for e in registry if e.enabled_for_new_swaps]
+    revs = [e for e in enabled if operator_fits(e, "reverse", bin_amount_sat)]
+    if not onchain:
+        return bool(revs)
+    subs = [e for e in enabled if operator_fits(e, "submarine", bin_amount_sat)]
+    return bool(revs) and bool(subs)
 
 
 # ── Probe (fresh network probe) ─────────────────────────────────────
@@ -308,32 +353,48 @@ def _resolve_by_id(
 
 def _compute_chain(
     registry: list[OperatorEntry],
+    bin_amount_sat: int | None = None,
 ) -> _ChainConfig:
-    """Resolve (primary, secondary, reverse) for the given registry.
+    """Resolve (primary, secondary, reverse) among the operators enabled
+    for new swaps.
 
-    : env vars take precedence; blank values fall through to
-    the default-computation rule (Boltz canonical on reverse;
-    remaining operators sorted by last_audit_date desc, then by
-    attested volume desc, for primary + secondary).
+    Env vars take precedence; blank values fall through to the default:
+    the reverse operator is picked at random among the enabled reverse
+    operators whose live limits fit the bin, preferring one that leaves a
+    different enabled submarine operator that fits too; the remaining
+    enabled submarine operators, sorted by last_audit_date desc then by
+    attested volume desc, are primary + secondary.
     """
+    enabled = [e for e in registry if e.enabled_for_new_swaps]
+
     # Step 1 — reverse pick.
     cfg_reverse = (settings.anonymize_reverse_operator or "").strip()
     reverse: OperatorEntry | None
     reverse_source: Literal["explicit", "default"]
     if cfg_reverse:
-        reverse = _resolve_by_id(registry, cfg_reverse)
+        reverse = _resolve_by_id(enabled, cfg_reverse)
         reverse_source = "explicit"
     else:
-        reverse = _resolve_by_id(registry, "boltz-canonical")
-        if reverse is None and registry:
-            reverse = registry[0]
+        revs = [e for e in enabled if e.supports("reverse")]
+        if bin_amount_sat is not None:
+            fitting = [e for e in revs if operator_fits(e, "reverse", bin_amount_sat)]
+            revs = fitting or revs
+
+            def _leaves_submarine(rev: OperatorEntry) -> bool:
+                return any(
+                    e.operator_id != rev.operator_id and operator_fits(e, "submarine", bin_amount_sat) for e in enabled
+                )
+
+            preferred = [e for e in revs if _leaves_submarine(e)]
+            revs = preferred or revs
+        reverse = secrets.SystemRandom().choice(revs) if revs else None
         reverse_source = "default"
 
     if reverse is None:
-        raise RuntimeError("operator-selection: cannot compute reverse leg — registry is empty")
+        raise RuntimeError("operator-selection: cannot compute reverse leg: no enabled reverse operator")
 
-    # Step 2 — submarine pick from non-reverse operators.
-    non_reverse = [e for e in registry if e.operator_id != reverse.operator_id]
+    # Step 2: submarine pick from the other enabled submarine operators.
+    non_reverse = [e for e in enabled if e.operator_id != reverse.operator_id and e.supports("submarine")]
 
     cfg_primary = (settings.anonymize_submarine_operator_primary or "").strip()
     cfg_secondary = (settings.anonymize_submarine_operator_secondary or "").strip()
@@ -341,7 +402,7 @@ def _compute_chain(
     primary: OperatorEntry | None
     primary_source: Literal["explicit", "default"]
     if cfg_primary:
-        primary = _resolve_by_id(registry, cfg_primary)
+        primary = _resolve_by_id(enabled, cfg_primary)
         primary_source = "explicit"
     elif non_reverse:
         sorted_non_reverse = sorted(
@@ -360,7 +421,7 @@ def _compute_chain(
     secondary: OperatorEntry | None
     secondary_source: Literal["explicit", "default", "absent"]
     if cfg_secondary:
-        secondary = _resolve_by_id(registry, cfg_secondary)
+        secondary = _resolve_by_id(enabled, cfg_secondary)
         secondary_source = "explicit"
     elif primary is not None and len(non_reverse) >= 2:
         sorted_non_reverse = sorted(
@@ -420,8 +481,11 @@ async def _evaluate_candidate(
     if candidate.operator_id in degraded_ids:
         return "degraded"
 
-    # Capacity pre-filter.
-    if not _capacity_supports_bin(candidate.operator_id, bin_amount_sat):
+    # Capacity pre-filter (the limits of the leg this candidate would serve).
+    direction = "submarine" if call_site == "boltz_submarine" else "reverse"
+    if not candidate.supports(direction) or not _capacity_supports_bin(
+        candidate.operator_id, bin_amount_sat, direction
+    ):
         return "skipped_amount_unsupported"
 
     # Probe-result cache (positive or negative). Keyed on
@@ -495,7 +559,7 @@ async def select_operators_for_onchain_session(
     if not registry:
         raise RuntimeError("operator-selection: cannot select operators — registry is empty")
 
-    chain = _compute_chain(registry)
+    chain = _compute_chain(registry, bin_amount_sat)
     degraded_ids = await all_degraded_operator_ids(db)
 
     # Walk the submarine chain. each candidate's probe goes
@@ -572,7 +636,7 @@ async def select_operators_for_onchain_session(
     # calls for a consolidated-target probe before declaring the
     # path viable — otherwise we'd return success and the per-session
     # loop would discover at swap-create time that the submarine
-    # listener can't reach Boltz canonical.
+    # listener can't reach that operator.
     consolidated_status = await _evaluate_candidate(
         chain.reverse,
         bin_amount_sat=bin_amount_sat,
@@ -615,7 +679,11 @@ def _single_operator_fallback_available(
     implicit when this helper is called — see the chain-exhaustion
     branch in :func:`select_operators_for_onchain_session`.
     """
-    return _capacity_supports_bin(reverse.operator_id, bin_amount_sat)
+    return (
+        reverse.supports("submarine")
+        and _capacity_supports_bin(reverse.operator_id, bin_amount_sat, "submarine")
+        and _capacity_supports_bin(reverse.operator_id, bin_amount_sat, "reverse")
+    )
 
 
 async def emit_operator_selection_audit_events(
@@ -701,6 +769,8 @@ __all__ = [
     "SubmarineChainExhausted",
     "emit_operator_selection_audit_events",
     "emit_reverse_probe_failed_audit",
+    "bin_is_offered",
     "invalidate_probe_cache",
+    "operator_fits",
     "select_operators_for_onchain_session",
 ]

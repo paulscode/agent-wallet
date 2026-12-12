@@ -56,41 +56,92 @@ async def test_policy_returns_stable_shape() -> None:
 
 
 @pytest.mark.asyncio
-async def test_policy_exposes_operator_diversity_block() -> None:
+async def test_policy_exposes_operator_diversity_block(monkeypatch) -> None:
     """The SPA reads ``operator_diversity.distinct_operators_configured``
     to decide whether to render the single-operator advisory banner.
-    The default test config leaves both leg URLs unset (single-operator
-    posture); the field MUST be False so the banner fires."""
+    With one enabled operator (a disabled one does not count) the field
+    MUST be False so the banner fires."""
     settings.anonymize_enabled = True
+    monkeypatch.setattr(
+        settings,
+        "swap_providers_override",
+        '[{"operator_id": "a", "onion": "http://op-a.onion/v2", "public_key_hex": ""},'
+        '{"operator_id": "b", "onion": "http://op-b.onion/v2", "public_key_hex": "", '
+        '"enabled_for_new_swaps": false}]',
+    )
     out = await dash_anonymize_policy(_request_with_app_state())
     assert "operator_diversity" in out
     od = out["operator_diversity"]
     assert isinstance(od, dict)
     assert od["distinct_operators_configured"] is False
+    assert out["operator_registry_size"] == 1
     assert od["learn_more_url"].endswith(
         "anonymize_operator_diversity.html",
     )
 
 
 @pytest.mark.asyncio
-async def test_policy_operator_diversity_flips_when_two_legs_configured(
-    monkeypatch,
-) -> None:
-    """When both ``BOLTZ_SUBMARINE_ONION_URL`` and ``BOLTZ_REVERSE_ONION_URL``
-    point at distinct onions, the SPA suppresses the banner."""
+async def test_policy_operator_diversity_flips_when_two_operators_enabled() -> None:
+    """With the shipped registry (SATS Routing and Middle Way enabled,
+    Boltz disabled) the legs can go to distinct operators."""
     settings.anonymize_enabled = True
-    monkeypatch.setattr(
-        settings,
-        "boltz_submarine_onion_url",
-        "http://op-a.onion/api/v2",
-    )
-    monkeypatch.setattr(
-        settings,
-        "boltz_reverse_onion_url",
-        "http://op-b.onion/api/v2",
-    )
     out = await dash_anonymize_policy(_request_with_app_state())
     assert out["operator_diversity"]["distinct_operators_configured"] is True
+    assert out["operator_registry_size"] == 2
+
+
+@pytest.mark.asyncio
+async def test_policy_offers_only_bins_the_operators_fit(monkeypatch) -> None:
+    """A bin is offered only if some assignment of enabled operators fits
+    it under their live (cached) limits."""
+    import time
+
+    from app.services.anonymize.quote_cache import CacheEntry, CacheKey, get_quote_cache
+
+    settings.anonymize_enabled = True
+    monkeypatch.setattr(settings, "anonymize_amount_bins_sat", "100000,2000000,5000000")
+    cache = get_quote_cache()
+    saved = dict(cache.entries)
+    cache.entries.clear()
+    try:
+        for op, (lo, hi) in {"satsrouting": (2_000, 2_000_000), "middleway": (100_000, 10_000_000)}.items():
+            for asset in ("BTC", "BTC-submarine"):
+                cache.put(
+                    CacheEntry(
+                        key=CacheKey(operator_id=op, pair="BTC/BTC", asset=asset),
+                        payload={"BTC": {"BTC": {"limits": {"minimal": lo, "maximal": hi}}}},
+                        fetched_at_unix_s=time.time(),
+                    )
+                )
+        out = await dash_anonymize_policy(_request_with_app_state())
+    finally:
+        cache.entries.clear()
+        cache.entries.update(saved)
+    assert out["amount_bins_sat"] == [100_000, 2_000_000, 5_000_000]
+    assert out["onchain_amount_bins_sat"] == [100_000, 2_000_000, 5_000_000]
+
+    cache.entries.clear()
+    try:
+        cache.put(
+            CacheEntry(
+                key=CacheKey(operator_id="middleway", pair="BTC/BTC", asset="BTC"),
+                payload={"BTC": {"BTC": {"limits": {"minimal": 100_000, "maximal": 2_000_000}}}},
+                fetched_at_unix_s=time.time(),
+            )
+        )
+        cache.put(
+            CacheEntry(
+                key=CacheKey(operator_id="satsrouting", pair="BTC/BTC", asset="BTC"),
+                payload={"BTC": {"BTC": {"limits": {"minimal": 2_000, "maximal": 2_000_000}}}},
+                fetched_at_unix_s=time.time(),
+            )
+        )
+        out = await dash_anonymize_policy(_request_with_app_state())
+    finally:
+        cache.entries.clear()
+        cache.entries.update(saved)
+    # 5M fits no operator's reverse limit any more.
+    assert out["amount_bins_sat"] == [100_000, 2_000_000]
 
 
 @pytest.mark.asyncio

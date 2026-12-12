@@ -88,22 +88,29 @@ def _build_request() -> QuoteRequest:
     )
 
 
-def test_quote_binds_no_operator_ids_when_registry_empty(
+@pytest.fixture(autouse=True)
+def _signed_file_not_override(monkeypatch):
+    """These cases exercise the signed registry file, not the override."""
+    monkeypatch.setattr(settings, "swap_providers_override", "")
+
+
+def test_quote_refused_when_registry_empty(
     monkeypatch,
     tmp_path,
     _quote_keyset,
 ) -> None:
-    """Single-operator deployment (no registry) leaves both IDs None."""
+    """No registry means no swap operator: the quote is refused (there is
+    no wallet-wide default operator any more)."""
+    from app.services.anonymize.quote_builder import QuoteBuildError
+
     monkeypatch.setattr(
         settings,
         "anonymize_boltz_operator_registry_path",
         str(tmp_path / "nonexistent.json"),
     )
     keyset = load_quote_token_keyset()
-    out = build_quote(_build_request(), keyset=keyset)
-    bound = decode_quote_token(out.quote_token, keyset=keyset)
-    assert bound.get("submarine_operator_id") is None
-    assert bound.get("reverse_operator_id") is None
+    with pytest.raises(QuoteBuildError, match="no enabled swap operator"):
+        build_quote(_build_request(), keyset=keyset)
 
 
 def test_quote_binds_single_operator_id_when_only_one_registered(

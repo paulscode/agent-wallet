@@ -77,20 +77,6 @@ logger = logging.getLogger(ANONYMIZE_LOGGER_NAME)
 _CALL_SITE = "boltz_reverse"
 
 
-def _boltz_base_url() -> str:
-    """Return the Boltz base URL the anonymize stack should hit.
-
-    Always prefers the onion URL when configured — the anonymize
-    wrapper routes through the dedicated ``boltz_reverse`` SOCKS
-    listener regardless, but the onion service shortens the path
-    and avoids the exit-relay step.
-    """
-    onion = (settings.boltz_onion_url or "").strip()
-    if onion:
-        return onion
-    return settings.boltz_api_url
-
-
 async def _anonymize_tip_for_check() -> int | None:
     """Chain tip for the swap timeout check, through the anonymize chain
     client (never the wallet's shared one). None fails the check closed."""
@@ -227,12 +213,17 @@ class AnonymizeBoltzClient:
     def __init__(
         self,
         *,
-        base_url: str | None = None,
+        base_url: str,
         socks_host: str | None = None,
         socks_port: int | None = None,
         timeout_s: float = 30.0,
     ) -> None:
-        self._base_url = base_url or _boltz_base_url()
+        # The operator's API root. Always given: a session's swap goes to the
+        # operator its quote picked (or, for an existing swap, the URL on its
+        # row), never to a wallet-wide default.
+        if not (base_url or "").strip():
+            raise ValueError("AnonymizeBoltzClient needs the operator's base URL")
+        self._base_url = base_url.strip().rstrip("/")
         self._socks_host = socks_host or resolve_socks_host()
         # Late-bind the port so missing SOCKS-listener configuration
         # raises only when an egress is actually attempted (tests that
@@ -266,13 +257,16 @@ class AnonymizeBoltzClient:
             return None
         try:
             from .operators import (
-                load_signed_operator_registry,
+                load_registry_state,
                 verify_operator_api_response,
             )
         except ImportError:  # pragma: no cover — defensive
             return None
         try:
-            registry = load_signed_operator_registry()
+            state = load_registry_state()
+            if state.source == "invalid":
+                raise RuntimeError(state.error or "registry invalid")
+            registry = list(state.entries)
         except Exception as exc:  # noqa: BLE001
             # A non-null operator_id means
             # this session is bound to a specific registry operator whose
@@ -471,6 +465,8 @@ class AnonymizeBoltzClient:
         swap = BoltzSwap(
             boltz_swap_id=data["id"],
             api_key_id=api_key_id,
+            provider_id=operator_id or "unknown",
+            provider_base_url=self._base_url,
             invoice_amount_sats=invoice_amount_sats,
             onchain_amount_sats=data.get("onchainAmount"),
             destination_address=destination_address,
@@ -650,6 +646,8 @@ class AnonymizeBoltzClient:
         swap = BoltzSwap(
             boltz_swap_id=data["id"],
             api_key_id=api_key_id,
+            provider_id=operator_id or "unknown",
+            provider_base_url=self._base_url,
             invoice_amount_sats=0,  # set by upstream invoice; not on the wire
             onchain_amount_sats=data.get("expectedAmount"),
             destination_address=data.get("address") or "",
@@ -778,14 +776,16 @@ _CACHE_REFRESH_CALL_SITE = "quote_cache_refresh"
 async def fetch_reverse_pair_info_for_cache(
     operator_id: str,
     *,
-    base_url: str | None = None,
+    base_url: str,
+    direction: str = "reverse",
     socks_host: str | None = None,
     socks_port: int | None = None,
     timeout_s: float = 30.0,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Refresh the Boltz reverse-swap pair-info into the
-    quote cache via the dedicated ``quote_cache_refresh`` SOCKS
-    listener.
+    """Fetch one operator's pair info (``direction``: ``reverse`` or
+    ``submarine``) for the quote cache via the dedicated
+    ``quote_cache_refresh`` SOCKS listener, from that operator's own
+    ``base_url``.
 
     A separate listener from ``boltz_reverse`` means a passive
     observer of the reverse-hop call site can't correlate cache
@@ -795,8 +795,10 @@ async def fetch_reverse_pair_info_for_cache(
     """
     resolved_host = socks_host or resolve_socks_host()
     resolved_port = socks_port if socks_port is not None else resolve_socks_port(_CACHE_REFRESH_CALL_SITE)
-    resolved_base = (base_url or _boltz_base_url()).rstrip("/")
-    url = f"{resolved_base}/swap/reverse"
+    if direction not in ("reverse", "submarine"):
+        return None, f"unknown pair direction {direction!r}"
+    resolved_base = base_url.rstrip("/")
+    url = f"{resolved_base}/swap/{direction}"
     try:
         async with get_anonymize_client(
             call_site=_CACHE_REFRESH_CALL_SITE,
@@ -808,11 +810,11 @@ async def fetch_reverse_pair_info_for_cache(
             response.raise_for_status()
             data = response.json()
     except httpx.HTTPStatusError as exc:
-        return None, (f"Boltz pair-info refresh failed: {exc.response.status_code}: {exc.response.text[:200]}")
+        return None, (f"pair-info refresh failed: {exc.response.status_code}: {exc.response.text[:200]}")
     except Exception as exc:  # noqa: BLE001
-        return None, f"Boltz pair-info refresh failed: {exc}"
+        return None, f"pair-info refresh failed: {exc}"
     if not isinstance(data, dict):
-        return None, "Boltz pair-info response was not a JSON object"
+        return None, "pair-info response was not a JSON object"
     return data, None
 
 

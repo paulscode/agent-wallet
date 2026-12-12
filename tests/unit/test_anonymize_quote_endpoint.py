@@ -154,53 +154,46 @@ async def test_quote_admits_onchain_source_via_chain_selector(
 
 
 @pytest.mark.asyncio
-async def test_quote_url_pin_bypass_skips_chain_selector(
+async def test_quote_runs_selector_on_the_bin_among_enabled_operators(
     _quote_keyset,
     monkeypatch,
 ) -> None:
-    """URL-pin bypass — when ``BOLTZ_SUBMARINE_ONION_URL`` or
-    ``BOLTZ_REVERSE_ONION_URL`` is set, the endpoint MUST skip the
-    chain selector entirely. The session uses the pinned URL directly
-    and the chain logic is suppressed.
+    """There is no URL-pin bypass any more: an on-chain quote always runs
+    the selector, over the operators enabled for new swaps only, with the
+    quantized bin amount (both legs' invoices are the bin)."""
+    from app.services.anonymize.operator_selection import OperatorSelectionResult
 
-    Verifies the bypass path doesn't crash and the response shape
-    omits the chain-trajectory fields (since no chain ran).
-    """
     settings.anonymize_enabled = True
-    monkeypatch.setattr(
-        settings,
-        "boltz_submarine_onion_url",
-        "http://pinned-sub.onion/v2",
-    )
-    monkeypatch.setattr(
-        settings,
-        "boltz_reverse_onion_url",
-        "http://pinned-rev.onion/v2",
-    )
+    seen: dict = {}
 
-    # Patch the selector to raise if called — the URL-pin bypass
-    # must skip it entirely.
-    async def _selector_must_not_run(**_kwargs):
-        raise AssertionError("selector was called despite URL pins being set; the bypass is broken")
+    async def _selector(**kwargs):
+        seen.update(kwargs)
+        reg = kwargs["registry"]
+        return OperatorSelectionResult(
+            submarine=reg[1],
+            reverse=reg[0],
+            submarine_chain_attempted=(),
+            submarine_primary=reg[1].operator_id,
+            selection_source="primary",
+        )
 
     monkeypatch.setattr(
         "app.services.anonymize.operator_selection.select_operators_for_onchain_session",
-        _selector_must_not_run,
+        _selector,
     )
-
     out = await dash_anonymize_quote(
         _mock_request(
             body={
                 "source_kind": "onchain-self",
                 "destination_address": _REGTEST_P2TR,
-                "requested_amount_sat": 250_000,
+                "requested_amount_sat": 300_000,
             }
         )
     )
     assert isinstance(out, dict)
     assert "quote_token" in out
-    # No chain ran → no submarine_chain field in response.
-    assert "submarine_chain" not in out
+    assert seen["bin_amount_sat"] == 250_000
+    assert [e.operator_id for e in seen["registry"]] == ["satsrouting", "middleway"]
 
 
 @pytest.mark.asyncio

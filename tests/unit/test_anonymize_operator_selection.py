@@ -45,10 +45,13 @@ def _clear_probe_cache():
 
 @pytest.fixture(autouse=True)
 def _clear_chain_env(monkeypatch):
-    """Reset chain-composition env vars to defaults between cases."""
+    """Reset chain-composition env vars between cases. The reverse leg is
+    pinned to ``boltz-canonical`` (explicit config) so these cases, written
+    for a fixed reverse operator, stay deterministic; the default random
+    reverse pick has its own tests below."""
     monkeypatch.setattr(settings, "anonymize_submarine_operator_primary", "")
     monkeypatch.setattr(settings, "anonymize_submarine_operator_secondary", "")
-    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "boltz-canonical")
 
 
 def _entry(
@@ -78,9 +81,9 @@ _BUNDLED_REGISTRY = [
 
 
 def test_default_chain_picks_middleway_primary_eldamar_secondary() -> None:
-    """Default-computation rule with the bundled 3-operator registry.
+    """Chain with a 3-operator registry and the reverse leg pinned.
 
-    Boltz canonical is fixed on the reverse leg. The non-reverse
+    Boltz canonical is pinned on the reverse leg. The non-reverse
     operators sort by last_audit_date desc (tied here, all on
     2026-05-13) then by attested_min_24h_volume_satoshis desc
     (Middleway 2M > Eldamar 1M) → Middleway is primary, Eldamar
@@ -101,7 +104,7 @@ def test_explicit_env_vars_override_defaults(monkeypatch) -> None:
     )
     chain = _compute_chain(_BUNDLED_REGISTRY)
     assert chain.primary.operator_id == "eldamar"
-    # Reverse stays at the default (boltz-canonical).
+    # Reverse stays at the pinned boltz-canonical.
     assert chain.reverse.operator_id == "boltz-canonical"
     # Secondary auto-falls-to the remaining non-reverse, non-primary
     # operator (Middleway).
@@ -453,14 +456,14 @@ def test_resolve_operator_url_from_registry_returns_onion(monkeypatch) -> None:
     """The registry lookup returns the operator's onion URL
     so the hop_dispatcher can route per-session swap egress to the
     correct operator. Without this, the chain selector would be
-    decorative — egress would always hit ``BOLTZ_*_ONION_URL``.
+    decorative.
     """
     from app.services.anonymize import operators
 
     monkeypatch.setattr(
         operators,
-        "load_signed_operator_registry",
-        lambda *_a, **_k: _BUNDLED_REGISTRY,
+        "load_registry_state",
+        lambda: operators.RegistryState(tuple(_BUNDLED_REGISTRY), "signed"),
     )
     url = operators.resolve_operator_url_from_registry("middleway")
     assert url == "http://middleway.onion"
@@ -470,14 +473,14 @@ def test_resolve_operator_url_from_registry_returns_onion(monkeypatch) -> None:
 
 
 def test_resolve_operator_url_returns_none_for_unknown(monkeypatch) -> None:
-    """Unknown operator_id → None so the caller can fall back to
-    ``resolve_*_leg_url()`` env-pin resolution."""
+    """Unknown operator_id → None (the caller then uses the swap row's
+    recorded URL or the known-provider list)."""
     from app.services.anonymize import operators
 
     monkeypatch.setattr(
         operators,
-        "load_signed_operator_registry",
-        lambda *_a, **_k: _BUNDLED_REGISTRY,
+        "load_registry_state",
+        lambda: operators.RegistryState(tuple(_BUNDLED_REGISTRY), "signed"),
     )
     assert operators.resolve_operator_url_from_registry("no-such-op") is None
     # Empty string / None also map to None.
@@ -845,3 +848,105 @@ async def test_degraded_operator_skipped_without_probing(monkeypatch) -> None:
     assert result.submarine_chain_attempted[0].status == "degraded"
     # And Middleway was NEVER probed.
     assert "middleway" not in probe_calls
+
+
+# ── enabled operators only, no hardcoded reverse default (0.5.0) ───────
+
+
+def _op(op_id: str, *, enabled: bool = True, directions=("reverse", "submarine")) -> OperatorEntry:
+    return OperatorEntry(
+        operator_id=op_id,
+        onion=f"http://{op_id}.onion/v2",
+        public_key_hex="",
+        enabled_for_new_swaps=enabled,
+        directions=tuple(directions),
+    )
+
+
+def _put_limits(op_id: str, direction: str, lo: int, hi: int) -> None:
+    import time
+
+    from app.services.anonymize.quote_cache import CacheEntry, CacheKey, get_quote_cache
+
+    asset = "BTC" if direction == "reverse" else "BTC-submarine"
+    get_quote_cache().put(
+        CacheEntry(
+            key=CacheKey(operator_id=op_id, pair="BTC/BTC", asset=asset),
+            payload={"BTC": {"BTC": {"limits": {"minimal": lo, "maximal": hi}}}},
+            fetched_at_unix_s=time.time(),
+        )
+    )
+
+
+@pytest.fixture
+def _clean_cache():
+    from app.services.anonymize.quote_cache import get_quote_cache
+
+    cache = get_quote_cache()
+    saved = dict(cache.entries)
+    cache.entries.clear()
+    yield
+    cache.entries.clear()
+    cache.entries.update(saved)
+
+
+def test_default_reverse_is_never_a_disabled_operator(monkeypatch, _clean_cache) -> None:
+    """With no reverse configured, the reverse leg is picked among enabled
+    operators only: a disabled Boltz entry is never chosen, and the
+    submarine leg goes to the other enabled operator."""
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    registry = [_op("boltz-canonical", enabled=False), _op("satsrouting"), _op("middleway")]
+    seen = set()
+    for _ in range(40):
+        chain = _compute_chain(registry, 250_000)
+        assert chain.reverse.operator_id in {"satsrouting", "middleway"}
+        assert chain.primary is not None
+        assert chain.primary.operator_id in {"satsrouting", "middleway"}
+        assert chain.primary.operator_id != chain.reverse.operator_id
+        assert chain.secondary is None
+        seen.add(chain.reverse.operator_id)
+    # Random per session: both get the reverse leg sometimes.
+    assert seen == {"satsrouting", "middleway"}
+
+
+def test_default_reverse_prefers_one_whose_limits_fit(monkeypatch, _clean_cache) -> None:
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    _put_limits("small", "reverse", 2_000, 2_000_000)
+    _put_limits("small", "submarine", 50_000, 2_000_000)
+    _put_limits("big", "reverse", 100_000, 10_000_000)
+    _put_limits("big", "submarine", 100_000, 10_000_000)
+    registry = [_op("small"), _op("big")]
+    for _ in range(20):
+        chain = _compute_chain(registry, 5_000_000)
+        assert chain.reverse.operator_id == "big"
+
+
+def test_explicit_reverse_must_be_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "boltz-canonical")
+    with pytest.raises(RuntimeError):
+        _compute_chain([_op("boltz-canonical", enabled=False), _op("satsrouting")])
+
+
+def test_bin_is_offered_needs_an_assignment_that_fits(_clean_cache) -> None:
+    from app.services.anonymize.operator_selection import bin_is_offered
+
+    _put_limits("sats", "reverse", 2_000, 2_000_000)
+    _put_limits("sats", "submarine", 50_000, 2_000_000)
+    _put_limits("mw", "reverse", 100_000, 10_000_000)
+    _put_limits("mw", "submarine", 100_000, 10_000_000)
+    registry = [_op("sats"), _op("mw"), _op("off", enabled=False)]
+    # 2M fits both operators in both directions.
+    assert bin_is_offered(registry, 2_000_000, onchain=True)
+    assert bin_is_offered(registry, 2_000_000, onchain=False)
+    # 5M fits only Middle Way: still one assignment for Lightning (and the
+    # consented single-operator case on chain).
+    assert bin_is_offered(registry, 5_000_000, onchain=False)
+    # 20M fits nobody.
+    assert not bin_is_offered(registry, 20_000_000, onchain=False)
+    assert not bin_is_offered(registry, 20_000_000, onchain=True)
+    # 40k: below Middle Way's minimum and SATS Routing's submarine minimum.
+    assert bin_is_offered(registry, 40_000, onchain=False)
+    assert not bin_is_offered(registry, 40_000, onchain=True)
+    # A disabled operator's limits never make a bin offered.
+    _put_limits("off", "reverse", 1, 100_000_000)
+    assert not bin_is_offered([_op("off", enabled=False)], 20_000_000, onchain=False)

@@ -62,15 +62,9 @@ def collect_anonymize_egress_endpoints() -> list[tuple[str, str]]:
     name the offending endpoint. Empty values are skipped — those are
     optional knobs the operator hasn't set yet.
 
-    For the Boltz legs we check the URL the *production* dispatcher
-    actually uses (i.e., the onion form when configured), not the
-    clearnet `*_API_URL` fallbacks. The dispatcher constructs
-    ``AnonymizeBoltzClient(base_url=resolve_*_leg_url())`` which
-    prefers `*_ONION_URL`; the clearnet `*_API_URL` is purely a
-    documentation / fallback artifact for non-Tor deployments. The
-    earlier shape of this function flagged operators with valid
-    onion-only configurations as "non-onion egress" because their
-    clearnet `*_API_URL` default was still in place.
+    For the swap operators we check the URL the dispatcher actually
+    uses: each enabled operator's onion from the registry (its clearnet
+    URL is never used by Anonymize).
 
     The BIP-353 DoH endpoint is intentionally exempted — per the
      design (and `docs/anonymize.md`), the wallet routes DoH
@@ -80,22 +74,15 @@ def collect_anonymize_egress_endpoints() -> list[tuple[str, str]]:
     onion DoH endpoint can still configure one; the gate just doesn't
     require it.
     """
-    from .operators import (
-        resolve_reverse_leg_url,
-        resolve_submarine_leg_url,
-    )
+    from .operators import load_registry_state
 
     out: list[tuple[str, str]] = []
 
-    # distinct-operator splitting. Check the URL the production
-    # dispatcher uses (onion-preferring) rather than the clearnet
-    # fallback.
-    submarine = resolve_submarine_leg_url(prefer_onion=True)
-    if submarine:
-        out.append(("BOLTZ_SUBMARINE_ONION_URL", submarine))
-    reverse = resolve_reverse_leg_url(prefer_onion=True)
-    if reverse and reverse != submarine:
-        out.append(("BOLTZ_REVERSE_ONION_URL", reverse))
+    # Swap operators: Anonymize always egresses to an operator's onion
+    # (the registry loader refuses an entry without one), so the gate
+    # checks each enabled operator's onion URL.
+    for entry in load_registry_state().enabled():
+        out.append((f"swap operator {entry.operator_id}", entry.onion))
 
     # BIP-353 DoH endpoint — Tor-routed via the dedicated
     # `bip353_dns` SOCKS listener regardless of URL scheme; clearnet
@@ -464,62 +451,48 @@ def assert_anonymize_tor_distinct_from_lnd() -> bool:
 
 
 def assert_signed_operator_registry_loadable() -> tuple[bool, int]:
-    """Signed-registry startup gate.
+    """Provider-registry startup gate.
 
-    Calls :func:`operators.load_signed_operator_registry` which:
-    * returns ``[]`` on an empty / missing registry (single-operator default),
-    * raises :class:`RegistrySignatureError` when ``operators.json``
-      is present but ``operators.sig`` is missing / does not verify
-      against any pinned ``ANONYMIZE_REGISTRY_RELEASE_KEY_FINGERPRINTS``
-      entry.
+    Reads :func:`operators.load_registry_state` (the signed
+    ``operators.json``, or ``SWAP_PROVIDERS_OVERRIDE`` when set).
 
-    Returns ``(loaded_ok, registry_size)`` so the health card can
-    distinguish "loaded zero" from "loaded N". A signature failure
-    raises :class:`AnonymizeStartupError` so the lifespan refuses to
-    start the orchestrator with a tampered registry.
-
-    The grace policy:
-    ``ANONYMIZE_OPERATOR_SIG_MISMATCH_GRACE_S`` controls how long
-    a *runtime* signature mismatch may persist before active sessions
-    are routed through reconciliation. The startup gate has no
-    grace — boot refuses immediately on mismatch, since a
-    fresh-start operator can simply roll back the registry.
+    Returns ``(verified, registry_size)``. A registry whose signature does
+    not verify no longer stops the service: Anonymize then uses its
+    entries with every quote capped at ``weak`` (the scorer's
+    ``registry_signature_verification_failed_at_load``), and the wallet
+    makes no new swaps. A registry (or override) that cannot be parsed at
+    all raises :class:`AnonymizeStartupError`.
     """
-    from .operators import (
-        RegistryLoadError,
-        RegistrySignatureError,
-        load_signed_operator_registry,
-    )
+    from .operators import load_registry_state
 
-    try:
-        entries = load_signed_operator_registry()
-    except RegistrySignatureError as exc:
-        raise AnonymizeStartupError(f"operators.sig verification failed: {exc}") from exc
-    except RegistryLoadError as exc:
-        raise AnonymizeStartupError(f"operators.json could not be loaded: {exc}") from exc
-    return True, len(entries)
+    state = load_registry_state()
+    if state.source == "invalid":
+        raise AnonymizeStartupError(f"the swap provider registry could not be loaded: {state.error}")
+    if state.source == "unverified":
+        logger.error(
+            "anonymize: operators.json did not verify (%s); quotes are capped at `weak` until it does "
+            "(or until SWAP_PROVIDERS_OVERRIDE is set)",
+            state.error,
+        )
+    return state.verified, len(state.entries)
 
 
 def assert_operator_chain_env_resolves() -> None:
     """Validate the
-    chain-composition env vars against the loaded registry.
+    chain-composition env vars against the operators enabled for new
+    swaps.
 
     Refuses to boot when any explicit operator-id env var is set but
-    doesn't resolve, or when the resulting chain violates a pairwise
-    distinctness invariant (primary≠reverse, primary≠secondary,
-    reverse≠secondary). Empty env vars defer to the
+    doesn't name an enabled operator, or when the resulting chain
+    violates a pairwise distinctness invariant (primary≠reverse,
+    primary≠secondary, reverse≠secondary). Empty env vars defer to the
     default-computation rule, which is always valid.
     """
     from app.core.config import settings as _settings
 
-    from .operators import RegistryLoadError, load_signed_operator_registry
+    from .operators import load_registry_state
 
-    try:
-        registry = load_signed_operator_registry()
-    except RegistryLoadError:
-        # The signed-registry gate already surfaces this; here we
-        # just skip the chain check rather than double-reporting.
-        return
+    registry = load_registry_state().enabled()
 
     primary = (_settings.anonymize_submarine_operator_primary or "").strip()
     secondary = (_settings.anonymize_submarine_operator_secondary or "").strip()
@@ -532,7 +505,9 @@ def assert_operator_chain_env_resolves() -> None:
 
     def _check_in_registry(env_name: str, op_id: str) -> None:
         if op_id and op_id not in known_ids:
-            raise AnonymizeStartupError(f"{env_name}={op_id!r} but no operator with that id is in the loaded registry")
+            raise AnonymizeStartupError(
+                f"{env_name}={op_id!r} but no operator with that id is enabled for new swaps in the registry"
+            )
 
     _check_in_registry("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", primary)
     _check_in_registry("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", secondary)

@@ -117,7 +117,23 @@ def test_ext_lightning_pipeline_has_no_self_pay_hop(_keyset) -> None:
     assert [h["kind"] for h in canonical_pj["hops"]] == []
 
 
-def test_onchain_source_below_submarine_minimum_rejected(_keyset) -> None:
+@pytest.fixture
+def _fifty_k_floor(monkeypatch):
+    """The global floor and bins of 0.4.x (50k bin), so the on-chain
+    minimum is what refuses a 50k on-chain request."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "anonymize_min_sat", 50_000)
+    monkeypatch.setattr(settings, "anonymize_amount_bins_sat", "50000,100000,250000,500000,1000000,2000000")
+
+
+def test_default_bins_are_100k_to_2m() -> None:
+    from app.core.config import Settings
+
+    assert Settings().anonymize_amount_bins_list == [100_000, 250_000, 500_000, 1_000_000, 2_000_000]
+
+
+def test_onchain_source_below_submarine_minimum_rejected(_keyset, _fifty_k_floor) -> None:
     # On-chain sources fund via a submarine swap (operator min 100k by
     # default). A below-minimum request must fail fast at quote time
     # rather than create a session that wedges at swap-create.
@@ -125,12 +141,12 @@ def test_onchain_source_below_submarine_minimum_rejected(_keyset) -> None:
         build_quote(_qreq(source_kind="onchain-self", amount=50_000), keyset=_keyset)
 
 
-def test_ext_onchain_below_submarine_minimum_rejected(_keyset) -> None:
+def test_ext_onchain_below_submarine_minimum_rejected(_keyset, _fifty_k_floor) -> None:
     with pytest.raises(QuoteBuildError, match="submarine swap minimum"):
         build_quote(_qreq(source_kind="ext-onchain", amount=50_000), keyset=_keyset)
 
 
-def test_lightning_source_not_constrained_by_onchain_minimum(_keyset) -> None:
+def test_lightning_source_not_constrained_by_onchain_minimum(_keyset, _fifty_k_floor) -> None:
     # The on-chain minimum must NOT apply to Lightning sources — they
     # don't use a submarine swap. 50k is allowed (global floor).
     res = build_quote(_qreq(source_kind="lightning-self", amount=50_000), keyset=_keyset)
@@ -404,3 +420,11 @@ def test_p2wkh_destination_is_accepted(_keyset) -> None:
         keyset=_keyset,
     )
     assert res.bin_amount_sat > 0
+
+
+def test_unverified_registry_caps_quote_at_weak(_keyset) -> None:
+    """The provider list failed its signature check (and no override):
+    Anonymize still quotes, capped at `weak`."""
+    res = build_quote(_qreq(), keyset=_keyset, registry_verified=False)
+    assert res.advisory_tier == "weak"
+    assert any("without signature verification" in n for n in res.advisory_tier_notes)
