@@ -442,6 +442,68 @@ def reset_anonymize_service() -> None:
     anonymize_service = None
 
 
+async def count_non_terminal_anonymize_sessions() -> int | None:
+    """How many live sessions are not in a terminal status, or ``None``
+    when the database cannot say (the caller only logs it)."""
+    try:
+        from sqlalchemy import func, select
+
+        from app.core.database import get_session_maker
+        from app.models.anonymize_session import ANONYMIZE_TERMINAL_STATUSES, AnonymizeSession
+
+        async with get_session_maker()() as db:
+            count = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(AnonymizeSession)
+                    .where(AnonymizeSession.status.not_in(sorted(ANONYMIZE_TERMINAL_STATUSES)))
+                    .where(AnonymizeSession.deleted_at.is_(None))
+                )
+            ).scalar_one()
+        return int(count)
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not count non-terminal Anonymize sessions", exc_info=True)
+        return None
+
+
+async def start_anonymize_recovery_sweeps() -> AnonymizeService:
+    """Run only Anonymize's money-recovery sweeps, for when Anonymize is
+    unavailable (a startup check or the orchestrator's bootstrap failed).
+
+    The self-broadcast claim sweep and the submarine refund sweep act only
+    on existing sessions' recorded transactions and swap URLs, not on the
+    provider registry, so they keep a signed claim or a timed-out lockup
+    from being lost while Anonymize is off. Nothing else runs: no session
+    task (hop progression), no quote refresh, no new session (its
+    endpoints answer 503).
+
+    A partly started orchestrator is stopped and replaced first.
+    """
+    previous = get_anonymize_service()
+    try:
+        await previous.stop()
+    except Exception:  # noqa: BLE001
+        logger.warning("Stopping the partly started Anonymize orchestrator raised", exc_info=True)
+    reset_anonymize_service()
+    svc = get_anonymize_service()
+    svc.register_recurring(
+        RecurringTask(
+            name="self_broadcast_fallback",
+            interval_s=float(settings.anonymize_boltz_poll_interval_s),
+            run_fn=_self_broadcast_tick_run,
+        )
+    )
+    svc.register_recurring(
+        RecurringTask(
+            name="submarine_refund_sweep",
+            interval_s=float(_SUBMARINE_REFUND_SWEEP_INTERVAL_S),
+            run_fn=_submarine_refund_sweep_run,
+        )
+    )
+    await svc.start()
+    return svc
+
+
 async def bootstrap_anonymize_orchestrator(app: "FastAPI | None" = None) -> AnonymizeService:
     """Wire production tick adapters + start the orchestrator.
 

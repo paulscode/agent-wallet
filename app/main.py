@@ -355,33 +355,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
         app.state.anonymize_unavailable_reason = None
         try:
             anonymize_status = run_anonymize_startup_gates()
-        except AnonymizeStartupError as exc:
-            # Anonymize stays off (fail closed): no orchestrator, and its
-            # endpoints answer 503 with this reason. The rest of the wallet
-            # (swap recovery, the lockup banner and refunds, payments) keeps
-            # running: an unverified provider list or a bad override must
-            # not take the whole API down. The message names what failed
-            # (for example the endpoint and the
-            # ``ANONYMIZE_ENFORCE_ONION_ONLY_EGRESS`` escape hatch).
-            reason = str(exc)
-            app.state.anonymize_unavailable_reason = reason
-            app.state.anonymize_health = {}
-            logger.critical(
-                "ANONYMIZE IS UNAVAILABLE: a startup check failed: %s. The wallet keeps running; "
-                "Anonymize stays off until this is fixed and the wallet restarted.",
-                reason,
-            )
-            try:
-                from app.services.alert_service import send_alert
-
-                await send_alert(
-                    "anonymize_unavailable",
-                    f"Anonymize is unavailable: {reason}",
-                    details={"reason": reason},
-                )
-            except Exception:  # noqa: BLE001
-                logger.warning("Could not send the anonymize_unavailable alert", exc_info=True)
-        else:
             # Surface the boolean health summary on the FastAPI app state
             # so the ``/dashboard/api/anonymize/health`` endpoint can read
             # it without re-running the gates on every request.
@@ -395,6 +368,54 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
             )
 
             await bootstrap_anonymize_orchestrator(app=app)
+        except Exception as exc:  # noqa: BLE001
+            # ANY failure here (a startup gate, a missing quote-token key,
+            # the destination-key canary, the orchestrator's bootstrap)
+            # leaves Anonymize off (fail closed): its endpoints answer 503
+            # with this reason. The rest of the wallet (swap recovery, the
+            # lockup banner and refunds, payments) keeps running: an
+            # Anonymize problem must not take the whole API down. The
+            # message names what failed (for example the endpoint and the
+            # ``ANONYMIZE_ENFORCE_ONION_ONLY_EGRESS`` escape hatch).
+            reason = str(exc) if isinstance(exc, AnonymizeStartupError) else f"{type(exc).__name__}: {exc}"
+            app.state.anonymize_unavailable_reason = reason
+            app.state.anonymize_health = {}
+            from app.services.anonymize.service import (
+                count_non_terminal_anonymize_sessions,
+                start_anonymize_recovery_sweeps,
+            )
+
+            # Sessions already under way keep their money-recovery sweeps
+            # (claim self-broadcast, submarine refund): they act only on
+            # each session's recorded transactions, not on the registry.
+            sweeps = "running"
+            try:
+                await start_anonymize_recovery_sweeps()
+            except Exception:  # noqa: BLE001
+                sweeps = "NOT running (see the error above)"
+                logger.exception("Could not start the Anonymize recovery sweeps")
+            open_sessions = await count_non_terminal_anonymize_sessions()
+            open_text = "unknown" if open_sessions is None else str(open_sessions)
+            logger.critical(
+                "ANONYMIZE IS UNAVAILABLE: a startup check failed: %s. The wallet keeps running; "
+                "Anonymize stays off until this is fixed and the wallet restarted. "
+                "Non-terminal Anonymize sessions: %s; their claim and refund sweeps are %s.",
+                reason,
+                open_text,
+                sweeps,
+                exc_info=not isinstance(exc, AnonymizeStartupError),
+            )
+            try:
+                from app.services.alert_service import send_alert
+
+                await send_alert(
+                    "anonymize_unavailable",
+                    f"Anonymize is unavailable: {reason}. Non-terminal sessions: {open_text}; "
+                    f"their claim and refund sweeps are {sweeps}.",
+                    details={"reason": reason, "non_terminal_sessions": open_sessions, "recovery_sweeps": sweeps},
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not send the anonymize_unavailable alert", exc_info=True)
 
     # Warn when the dashboard is exposed beyond loopback but no
     # ``TRUSTED_PROXIES`` are configured. Without trusted proxies the

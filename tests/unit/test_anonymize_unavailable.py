@@ -129,3 +129,117 @@ async def test_dashboard_page_carries_the_reason(monkeypatch) -> None:
     ):
         await routes.dashboard_page(request)
     assert captured["anonymize_unavailable_reason"] == "operators.sig verification failed: x"
+
+
+# ── A4/A5: any startup failure keeps the wallet up; recovery sweeps run ──
+
+
+async def _run_lifespan_with(*, gates=None, bootstrap_exc=None, open_sessions=3):
+    """Run the lifespan with Anonymize's gates/bootstrap made to fail; return
+    (reason, recovery-sweeps mock, recover mock, critical log lines)."""
+    from app.main import lifespan
+
+    app = FastAPI()
+    sweeps = AsyncMock()
+    bootstrap = AsyncMock(side_effect=bootstrap_exc)
+    with (
+        patch("app.main.settings") as main_settings,
+        patch("app.main.engine_registry", {}),
+        patch("app.tasks.boltz_tasks.recover_boltz_swaps") as recover,
+        patch("app.services.lnd_service.lnd_service") as lnd,
+        patch("app.services.boltz_service.boltz_service") as boltz,
+        patch("app.services.mempool_fee_service.mempool_fee_service") as mempool,
+        patch("app.core.rate_limit.close_redis", new_callable=AsyncMock),
+        patch("app.services.anonymize.startup.run_anonymize_startup_gates", side_effect=gates, return_value={}),
+        patch("app.services.anonymize.service.bootstrap_anonymize_orchestrator", bootstrap),
+        patch("app.services.anonymize.service.start_anonymize_recovery_sweeps", sweeps),
+        patch(
+            "app.services.anonymize.service.count_non_terminal_anonymize_sessions",
+            AsyncMock(return_value=open_sessions),
+        ),
+        patch("app.main.logger") as main_logger,
+    ):
+        main_settings.secret_key = "a" * 64
+        main_settings.bitcoin_network = "regtest"
+        main_settings.boltz_use_tor = False
+        main_settings.anonymize_enabled = True
+        lnd.close = AsyncMock()
+        boltz.close = AsyncMock()
+        mempool.close = AsyncMock()
+        async with lifespan(app):
+            recover.delay.assert_called_once()
+            reason = app.state.anonymize_unavailable_reason
+        criticals = [c.args[0] % c.args[1:] for c in main_logger.critical.call_args_list]
+    return reason, sweeps, criticals
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_failure_keeps_the_wallet_running_with_recovery_sweeps(monkeypatch) -> None:
+    """A failure in the orchestrator's bootstrap (the canary decrypt here)
+    used to abort the whole app."""
+    reason, sweeps, criticals = await _run_lifespan_with(bootstrap_exc=RuntimeError("canary decrypt failed"))
+    assert reason == "RuntimeError: canary decrypt failed"
+    sweeps.assert_awaited_once()
+    assert any("Non-terminal Anonymize sessions: 3" in line and "running" in line for line in criticals)
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_quote_token_key_keeps_the_wallet_running(monkeypatch) -> None:
+    from app.services.anonymize.quote_token import QuoteTokenKeysetUnconfiguredError
+
+    reason, sweeps, criticals = await _run_lifespan_with(gates=QuoteTokenKeysetUnconfiguredError("no key"))
+    assert reason.startswith("QuoteTokenKeysetUnconfiguredError")
+    sweeps.assert_awaited_once()
+    assert criticals
+
+
+@pytest.mark.asyncio
+async def test_recovery_sweeps_run_only_the_money_recovery_tasks(db_engine, monkeypatch) -> None:
+    """Unavailable: the claim self-broadcast and submarine refund sweeps
+    run; nothing else (no session tasks, no quote refresh)."""
+    from app.services.anonymize import service as anon_service
+
+    anon_service.reset_anonymize_service()
+    partial = anon_service.get_anonymize_service()
+    await partial.start()
+    try:
+        svc = await anon_service.start_anonymize_recovery_sweeps()
+        assert svc is not partial
+        assert partial._state.started is False
+        names = sorted(t.name for t in svc._state.scheduler.tasks())
+        assert names == ["self_broadcast_fallback", "submarine_refund_sweep"]
+        assert svc._state.per_session_tasks == {}
+    finally:
+        await anon_service.get_anonymize_service().stop()
+        anon_service.reset_anonymize_service()
+
+
+@pytest.mark.asyncio
+async def test_count_non_terminal_sessions(db_engine, monkeypatch) -> None:
+    from uuid import uuid4
+
+    from app.models.anonymize_session import AnonymizeSession, AnonymizeStatus
+    from app.services.anonymize.service import count_non_terminal_anonymize_sessions
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
+    async with factory() as db:
+        for status in (AnonymizeStatus.LN_HOLDING, AnonymizeStatus.AWAITING_RECONCILIATION, AnonymizeStatus.COMPLETED):
+            db.add(
+                AnonymizeSession(
+                    id=uuid4(),
+                    status=status.value,
+                    source_kind="onchain-self",
+                    requested_amount_sat=250_000,
+                    bin_amount_sat=250_000,
+                    pipeline_json={},
+                    quote_hmac=b"x" * 32,
+                    destination_address_enc=b"ct",
+                    destination_script_type="p2tr",
+                    pipeline_schema_version=10,
+                    destination_address_blake2b_keyed=b"\xab" * 32,
+                    destination_reuse_key_generation=0,
+                )
+            )
+        await db.commit()
+    assert await count_non_terminal_anonymize_sessions() == 2
