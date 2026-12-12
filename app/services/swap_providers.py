@@ -92,12 +92,14 @@ def wallet_uses_tor() -> bool:
 def endpoint_for_new_swap(entry: OperatorEntry) -> Optional[ProviderEndpoint]:
     """The endpoint the wallet uses to make a new swap at ``entry``.
 
-    Through Tor: the onion. Without Tor: the clearnet URL, or nothing when
-    the provider has none (an onion cannot be reached without Tor).
+    Through Tor: the onion (the clearnet URL, over Tor, for an override
+    entry that has no onion). Without Tor: the clearnet URL, or nothing
+    when the provider has none (an onion cannot be reached without Tor).
     """
     clearnet = (entry.clearnet_fallback or "").strip() or None
-    if wallet_uses_tor():
-        base = entry.onion.strip()
+    onion = (entry.onion or "").strip() or None
+    if wallet_uses_tor() and onion:
+        base = onion
     elif clearnet:
         base = clearnet
     else:
@@ -143,9 +145,24 @@ def why_no_providers(direction: str = "reverse") -> str:
         )
     if st.source == "invalid":
         return f"No swap service is available for new swaps: the provider list could not be read ({st.error})."
+    if not st.new_swaps_allowed:
+        return (
+            f"No swap service is available for new swaps on {settings.bitcoin_network}: the built-in "
+            "providers are mainnet services. Set SWAP_PROVIDERS_OVERRIDE to a provider for this network."
+        )
     if not st.enabled(direction):
         return "No swap service is enabled for new swaps."
     return "No swap service can be reached without Tor; enable Tor for swaps (BOLTZ_USE_TOR with LND_TOR_PROXY)."
+
+
+def _registry_entry(provider_id: str) -> Optional[OperatorEntry]:
+    """The registry entry for ``provider_id``, or ``None``. Never raises:
+    calls on existing swaps must not fail because of the registry."""
+    try:
+        return load_registry_state().by_id(provider_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Swap provider registry lookup for %s failed: %s", provider_id, exc)
+        return None
 
 
 def provider_display_name(provider_id: Optional[str]) -> str:
@@ -153,7 +170,7 @@ def provider_display_name(provider_id: Optional[str]) -> str:
     list, else the id itself."""
     if not provider_id:
         return ""
-    entry = load_registry_state().by_id(provider_id)
+    entry = _registry_entry(provider_id)
     if entry is not None:
         return entry.name
     known = KNOWN_PROVIDER_URLS.get(provider_id)
@@ -163,7 +180,7 @@ def provider_display_name(provider_id: Optional[str]) -> str:
 
 
 def _clearnet_for(provider_id: str) -> Optional[str]:
-    entry = load_registry_state().by_id(provider_id)
+    entry = _registry_entry(provider_id)
     if entry is not None and entry.clearnet_fallback:
         return entry.clearnet_fallback.strip().rstrip("/") or None
     known = KNOWN_PROVIDER_URLS.get(provider_id)
@@ -171,9 +188,9 @@ def _clearnet_for(provider_id: str) -> Optional[str]:
 
 
 def _onion_for(provider_id: str) -> Optional[str]:
-    entry = load_registry_state().by_id(provider_id)
-    if entry is not None:
-        return entry.onion.strip().rstrip("/")
+    entry = _registry_entry(provider_id)
+    if entry is not None and entry.onion:
+        return entry.onion.strip().rstrip("/") or None
     known = KNOWN_PROVIDER_URLS.get(provider_id)
     return known[0] if known is not None else None
 
@@ -200,9 +217,13 @@ def endpoint_for_swap(swap: "BoltzSwap") -> Optional[ProviderEndpoint]:
     clearnet = base if not _is_onion(base) else _clearnet_for(provider_id)
     if _is_onion(base) and not wallet_uses_tor() and clearnet:
         base = clearnet
+    try:
+        display_name = provider_display_name(provider_id) or provider_id
+    except Exception:  # noqa: BLE001
+        display_name = provider_id
     return ProviderEndpoint(
         provider_id=provider_id,
-        display_name=provider_display_name(provider_id),
+        display_name=display_name,
         base_url=base,
         clearnet_url=clearnet,
     )

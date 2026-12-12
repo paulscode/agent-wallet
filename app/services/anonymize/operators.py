@@ -23,6 +23,7 @@ selection uses ``secrets.SystemRandom`` over the eligible-pair set
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,8 @@ from app.core.config import settings
 
 from .http import EgressFingerprintError
 from .metadata import ANONYMIZE_FORBIDDEN_EGRESS_FIELDS
+
+logger = logging.getLogger(__name__)
 
 SWAP_DIRECTIONS: tuple[str, ...] = ("reverse", "submarine")
 
@@ -140,17 +143,94 @@ class RegistryLoadError(RuntimeError):
     """Raised when ``operators.json`` cannot be loaded or is malformed."""
 
 
+def _host_of(url: str) -> str:
+    """Lowercased hostname of a URL or bare host (``""`` when unparsable)."""
+    from urllib.parse import urlsplit
+
+    raw = url.strip().lower()
+    if "://" not in raw:
+        return raw.split("/", 1)[0].split(":", 1)[0]
+    try:
+        return (urlsplit(raw).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _optional_str(item: dict[str, Any], key: str) -> str | None:
+    """``item[key]`` as a stripped string, ``None`` when absent, null or
+    blank. Any other type is refused."""
+    value = item.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string or null")
+    return value.strip() or None
+
+
+def _parse_registry_entry(item: dict[str, Any], *, require_onion: bool) -> OperatorEntry:
+    """One registry entry, every field type-checked. Raises
+    :class:`ValueError` on any field of the wrong type or value."""
+    operator_id = item.get("operator_id")
+    if not isinstance(operator_id, str) or not operator_id.strip():
+        raise ValueError("operator_id must be a non-empty string")
+    onion = _optional_str(item, "onion")
+    clearnet = _optional_str(item, "clearnet_fallback")
+    if require_onion and "public_key_hex" not in item:
+        raise ValueError("public_key_hex is required")
+    public_key_hex = item.get("public_key_hex", "")
+    if not isinstance(public_key_hex, str):
+        raise ValueError("public_key_hex must be a string")
+    volume = item.get("attested_min_24h_volume_satoshis", 0)
+    if isinstance(volume, bool) or not isinstance(volume, int) or volume < 0:
+        raise ValueError("attested_min_24h_volume_satoshis must be a non-negative integer")
+    last_audit_date = _optional_str(item, "last_audit_date")
+    display_name = _optional_str(item, "display_name") or ""
+    enabled = item.get("enabled_for_new_swaps", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled_for_new_swaps must be true or false")
+    raw_directions = item.get("directions", list(SWAP_DIRECTIONS))
+    if not isinstance(raw_directions, list) or not all(
+        isinstance(d, str) and d in SWAP_DIRECTIONS for d in raw_directions
+    ):
+        raise ValueError(f"directions must be a list drawn from {list(SWAP_DIRECTIONS)}")
+
+    # The signed registry's operators must publish a v3 onion (Anonymize
+    # only ever egresses to it). ``SWAP_PROVIDERS_OVERRIDE`` may list a
+    # provider with only a clearnet URL (a self-hosted regtest backend, no
+    # Tor). The field accepts a raw hostname or a full URL with the API
+    # path (``/api/v2`` for Boltz, ``/v2`` for the community operators).
+    if onion is not None and not _host_of(onion).endswith(".onion"):
+        raise ValueError("`onion` is not a v3 .onion hostname")
+    if onion is None and require_onion:
+        raise ValueError("`onion` is required")
+    if onion is None and clearnet is None:
+        raise ValueError("an entry needs an onion or a clearnet_fallback URL")
+    if clearnet is not None and not _host_of(clearnet):
+        raise ValueError("clearnet_fallback is not a URL")
+
+    return OperatorEntry(
+        operator_id=operator_id.strip(),
+        onion=onion or "",
+        public_key_hex=public_key_hex.strip(),
+        attested_min_24h_volume_satoshis=volume,
+        clearnet_fallback=clearnet,
+        last_audit_date=last_audit_date,
+        display_name=display_name,
+        enabled_for_new_swaps=enabled,
+        directions=tuple(d for d in SWAP_DIRECTIONS if d in raw_directions),
+    )
+
+
 def load_operator_registry(
     path: str | Path | None = None,
     *,
     text: str | None = None,
+    require_onion: bool = True,
 ) -> list[OperatorEntry]:
     """Load and parse ``operators.json``.
 
     A single-operator deployment ships an empty file (or no file at
-    all) — the wallet then uses the legacy ``BOLTZ_API_URL`` flow.
-    The curated registry accompanies the on-chain self-source path;
-    its startup wires the ``operators.sig`` detached-signature
+    all). Its startup wires the ``operators.sig`` detached-signature
     verification in front of this loader.
 
     When ``text`` is supplied the parser uses those exact bytes instead
@@ -158,8 +238,12 @@ def load_operator_registry(
     verified so the verified content and the parsed content cannot differ
     (closes a verify-then-reread TOCTOU).
 
-    Returns ``[]`` when the file is absent or empty so callers can
-    fall back to the single-entry path without raising.
+    Every field is type-checked; anything malformed raises
+    :class:`RegistryLoadError`. ``require_onion=False`` (the
+    ``SWAP_PROVIDERS_OVERRIDE`` path) admits an entry with only a clearnet
+    URL.
+
+    Returns ``[]`` when the file is absent or empty.
     """
     if path is None:
         path = settings.anonymize_boltz_operator_registry_path
@@ -189,28 +273,7 @@ def load_operator_registry(
         if not isinstance(item, dict):
             raise RegistryLoadError(f"{p}[{i}]: entry is not an object")
         try:
-            enabled = item.get("enabled_for_new_swaps", True)
-            if not isinstance(enabled, bool):
-                raise ValueError("enabled_for_new_swaps must be true or false")
-            raw_directions = item.get("directions", list(SWAP_DIRECTIONS))
-            if not isinstance(raw_directions, list) or not all(d in SWAP_DIRECTIONS for d in raw_directions):
-                raise ValueError(f"directions must be a list drawn from {list(SWAP_DIRECTIONS)}")
-            display_name = item.get("display_name") or ""
-            if not isinstance(display_name, str):
-                raise ValueError("display_name must be a string")
-            entry = OperatorEntry(
-                operator_id=item["operator_id"],
-                onion=item["onion"],
-                public_key_hex=item["public_key_hex"],
-                attested_min_24h_volume_satoshis=int(item.get("attested_min_24h_volume_satoshis", 0)),
-                clearnet_fallback=item.get("clearnet_fallback") or None,
-                last_audit_date=item.get("last_audit_date"),
-                display_name=display_name.strip(),
-                enabled_for_new_swaps=enabled,
-                directions=tuple(d for d in SWAP_DIRECTIONS if d in raw_directions),
-            )
-            if not isinstance(entry.operator_id, str) or not entry.operator_id.strip():
-                raise ValueError("operator_id must be a non-empty string")
+            entry = _parse_registry_entry(item, require_onion=require_onion)
         except (KeyError, TypeError, ValueError) as exc:
             raise RegistryLoadError(f"{p}[{i}]: malformed entry ({exc})") from exc
         if entry.operator_id in seen_ids:
@@ -222,21 +285,6 @@ def load_operator_registry(
         # in any meaningful sense.
         if entry.public_key_hex and entry.public_key_hex in seen_keys:
             raise RegistryLoadError(f"{p}: duplicate public_key_hex for operator_id {entry.operator_id!r}")
-        # Operators must publish a v3 onion. The clearnet_fallback
-        # field exists for documentation only (never selected). The field
-        # accepts both a raw hostname (legacy / test fixtures) and a full
-        # URL with API path suffix (production — canonical Boltz mounts at
-        # ``/api/v2`` and the community operators mount at ``/v2``).
-        from urllib.parse import urlsplit
-
-        _raw = entry.onion.strip().lower()
-        if "://" in _raw:
-            _host = (urlsplit(_raw).hostname or "").lower()
-        else:
-            # No scheme — treat the value as a raw hostname.
-            _host = _raw.split("/", 1)[0]
-        if not _host.endswith(".onion"):
-            raise RegistryLoadError(f"{p}[{i}]: operator {entry.operator_id!r} `onion` is not a v3 .onion hostname")
         seen_ids.add(entry.operator_id)
         if entry.public_key_hex:
             seen_keys.add(entry.public_key_hex)
@@ -311,7 +359,7 @@ def resolve_operator_url_from_registry(operator_id: str | None) -> str | None:
     if not operator_id:
         return None
     entry = load_registry_state().by_id(operator_id)
-    return entry.onion if entry is not None else None
+    return (entry.onion or None) if entry is not None else None
 
 
 def distinct_operators_available(state: "RegistryState | None" = None) -> bool:
@@ -937,11 +985,17 @@ class RegistryState:
       no new swaps (existing swaps use the URL on their row).
     * ``empty``: no entries.
     * ``invalid``: the file or the override could not be parsed.
+
+    ``new_swaps_allowed`` is False for the signed (mainnet) registry on a
+    test network (testnet, signet, regtest): its providers are mainnet
+    services, so it offers none for new swaps there (only the override
+    does). Lookups by id still work, for display names and old rows.
     """
 
     entries: tuple[OperatorEntry, ...]
     source: RegistrySource
     error: str | None = None
+    new_swaps_allowed: bool = True
 
     @property
     def verified(self) -> bool:
@@ -965,6 +1019,8 @@ class RegistryState:
     def enabled(self, direction: str | None = None) -> list[OperatorEntry]:
         """Entries enabled for new swaps, in registry order, optionally
         only those supporting ``direction``."""
+        if not self.new_swaps_allowed:
+            return []
         return [
             e for e in self.trusted_entries if e.enabled_for_new_swaps and (direction is None or e.supports(direction))
         ]
@@ -980,6 +1036,10 @@ def _mtime(path: Path) -> int:
         return -1
 
 
+def _is_mainnet() -> bool:
+    return (settings.bitcoin_network or "bitcoin").strip().lower() in ("bitcoin", "mainnet")
+
+
 def _registry_state_cache_key() -> tuple[Any, ...]:
     override = (settings.swap_providers_override or "").strip()
     if override:
@@ -989,6 +1049,7 @@ def _registry_state_cache_key() -> tuple[Any, ...]:
     sig_asc = sig.with_suffix(sig.suffix + ".asc")
     return (
         "file",
+        _is_mainnet(),
         str(reg),
         _mtime(reg),
         str(sig),
@@ -1005,7 +1066,7 @@ def _compute_registry_state() -> RegistryState:
     override = (settings.swap_providers_override or "").strip()
     if override:
         try:
-            entries = load_operator_registry("SWAP_PROVIDERS_OVERRIDE", text=override)
+            entries = load_operator_registry("SWAP_PROVIDERS_OVERRIDE", text=override, require_onion=False)
         except RegistryLoadError as exc:
             return RegistryState((), "invalid", str(exc))
         return RegistryState(tuple(entries), "override" if entries else "empty")
@@ -1019,20 +1080,34 @@ def _compute_registry_state() -> RegistryState:
         return RegistryState(tuple(unverified), "unverified", str(exc))
     except RegistryLoadError as exc:
         return RegistryState((), "invalid", str(exc))
-    return RegistryState(tuple(entries), "signed" if entries else "empty")
+    if not entries:
+        return RegistryState((), "empty")
+    # The signed registry lists mainnet services: on a test network it
+    # offers no provider for new swaps (set SWAP_PROVIDERS_OVERRIDE).
+    return RegistryState(tuple(entries), "signed", new_swaps_allowed=_is_mainnet())
 
 
 def load_registry_state() -> RegistryState:
-    """The current provider registry. Never raises.
+    """The current provider registry. Never raises: any failure to read or
+    parse it (including an unexpected exception) is an ``invalid`` state,
+    logged.
 
-    Cached per (override, file paths, file mtimes, trusted keys), so a
-    signature check runs once per change rather than on every call.
+    Cached per (override, network, file paths, file mtimes, trusted keys),
+    so a signature check runs once per change rather than on every call.
     """
-    key = _registry_state_cache_key()
+    try:
+        key = _registry_state_cache_key()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Swap provider registry: could not read its settings: %s", exc)
+        return RegistryState((), "invalid", f"settings unreadable: {exc}")
     cached = _REGISTRY_STATE_CACHE.get(key)
     if cached is not None:
         return cached
-    state = _compute_registry_state()
+    try:
+        state = _compute_registry_state()
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Swap provider registry could not be loaded")
+        state = RegistryState((), "invalid", f"{type(exc).__name__}: {exc}")
     _REGISTRY_STATE_CACHE.clear()
     _REGISTRY_STATE_CACHE[key] = state
     return state

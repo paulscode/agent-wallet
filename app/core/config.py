@@ -195,6 +195,10 @@ class Settings(BaseSettings):
     swap_providers_override: str = ""
     boltz_use_tor: bool = True
     boltz_fallback_clearnet: bool = False
+    # Fee ceiling for new swaps, in percent of the amount. A provider whose
+    # live percentage fee is above it is never used for a new swap (it is
+    # not shown either).
+    swap_max_fee_percent: float = 1.5
     # Max MPP parts for the Boltz swap LN payment. >1 lets LND split the
     # invoice across several channels (multi-path payment), so a node
     # whose total outbound spans multiple small channels can still pay a

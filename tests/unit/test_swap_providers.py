@@ -71,6 +71,8 @@ class _Router:
         self.down: set[str] = set()
         self.limits: dict[str, tuple[int, int]] = {}
         self.create_error: set[str] = set()
+        # host: (percentage, lockup miner fee, claim miner fee)
+        self.fees: dict[str, tuple[float, int, int]] = {}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -80,13 +82,14 @@ class _Router:
         path = request.url.path
         if request.method == "GET" and path.endswith("/swap/reverse"):
             lo, hi = self.limits.get(host, (25_000, 25_000_000))
+            pct, lockup, claim = self.fees.get(host, (0.5, 200, 200))
             return httpx.Response(
                 200,
                 json={
                     "BTC": {
                         "BTC": {
                             "limits": {"minimal": lo, "maximal": hi},
-                            "fees": {"percentage": 0.5, "minerFees": {"lockup": 200, "claim": 200}},
+                            "fees": {"percentage": pct, "minerFees": {"lockup": lockup, "claim": claim}},
                             "hash": "h",
                         }
                     }
@@ -481,3 +484,250 @@ async def test_anonymize_status_goes_to_row_url_not_session_operator(monkeypatch
 
     assert await hop_dispatcher._existing_swap_base_url("anon-1", "middleway") == "http://row-recorded.onion/v2"
     assert await hop_dispatcher._existing_swap_base_url("no-row", "eldamar") == KNOWN_PROVIDER_URLS["eldamar"][0]
+
+
+# ── review fixes (0.5.0) ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"onion": None},
+        {"public_key_hex": ["a"]},
+        {"clearnet_fallback": 5},
+        {"display_name": 7},
+        {"last_audit_date": 20261212},
+        {"attested_min_24h_volume_satoshis": "lots"},
+        {"attested_min_24h_volume_satoshis": True},
+        {"directions": "reverse"},
+        {"directions": [["reverse"]]},
+        {"operator_id": 3},
+    ],
+)
+def test_loader_type_checks_every_field(bad) -> None:
+    """P1: a field of the wrong type is a RegistryLoadError (never an
+    AttributeError or TypeError), and an override carrying one is an
+    ``invalid`` state rather than an exception."""
+    from app.services.anonymize.operators import RegistryLoadError, load_operator_registry
+
+    entry = {**_entry("a", _A_ONION, "https://a.test/v2"), **bad}
+    with pytest.raises(RegistryLoadError):
+        load_operator_registry("x", text=json.dumps([entry]))
+
+
+def test_bad_override_field_types_never_raise(monkeypatch) -> None:
+    for bad in ({"onion": None, "clearnet_fallback": None}, {"public_key_hex": ["a"]}, {"clearnet_fallback": 5}):
+        _override(monkeypatch, [{**_entry("a", _A_ONION, "https://a.test/v2"), **bad}])
+        st = load_registry_state()
+        assert st.source == "invalid", bad
+        assert new_swap_endpoints("reverse") == []
+
+
+def test_load_registry_state_never_raises(monkeypatch) -> None:
+    from app.services.anonymize import operators
+
+    def _boom():
+        raise AttributeError("unexpected")
+
+    operators.reset_registry_state_cache()
+    monkeypatch.setattr(operators, "_compute_registry_state", _boom)
+    st = load_registry_state()
+    assert st.source == "invalid" and "unexpected" in (st.error or "")
+    operators.reset_registry_state_cache()
+
+
+def test_endpoint_for_swap_survives_a_broken_registry(monkeypatch, two_providers) -> None:
+    """Calls on an existing swap never fail because of the registry; the
+    display name falls back to the provider id."""
+    from app.services import swap_providers
+
+    def _boom():
+        raise RuntimeError("registry exploded")
+
+    monkeypatch.setattr(swap_providers, "load_registry_state", _boom)
+    ep = endpoint_for_swap(_row("myprov", "https://my.test/v2"))
+    assert ep is not None
+    assert ep.base_url == "https://my.test/v2"
+    assert ep.display_name == "myprov"
+
+
+def test_override_accepts_clearnet_only_entry_signed_file_does_not(monkeypatch) -> None:
+    """P3: a self-hosted regtest backend without Tor needs only a clearnet
+    URL in the override; the signed file still requires an onion."""
+    from app.services.anonymize.operators import RegistryLoadError, load_operator_registry
+
+    entry = {"operator_id": "local", "clearnet_fallback": "http://boltz-backend:9001/v2"}
+    with pytest.raises(RegistryLoadError):
+        load_operator_registry("x", text=json.dumps([entry]))
+    monkeypatch.setattr(settings, "boltz_use_tor", False)
+    _override(monkeypatch, [entry])
+    st = load_registry_state()
+    assert st.source == "override"
+    eps = new_swap_endpoints("reverse")
+    assert [(e.provider_id, e.base_url) for e in eps] == [("local", "http://boltz-backend:9001/v2")]
+    # Neither onion nor clearnet: refused.
+    _override(monkeypatch, [{"operator_id": "nowhere"}])
+    assert load_registry_state().source == "invalid"
+
+
+def _signed_registry(monkeypatch, tmp_path) -> None:
+    """A registry file whose signature verifies (signing key generated here)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.services.anonymize.operators import _canonicalize_registry_for_signing
+
+    key = Ed25519PrivateKey.generate()
+    pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    reg = tmp_path / "operators.json"
+    reg.write_text(json.dumps([_entry("a", _A_ONION, "https://a.test/v2")]))
+    sig = tmp_path / "operators.sig"
+    sig.write_bytes(key.sign(_canonicalize_registry_for_signing(reg.read_bytes())))
+    monkeypatch.setattr(settings, "swap_providers_override", "")
+    monkeypatch.setattr(settings, "anonymize_boltz_operator_registry_path", str(reg))
+    monkeypatch.setattr(settings, "anonymize_registry_sig_path", str(sig))
+    monkeypatch.setattr(settings, "anonymize_registry_release_key_fingerprints", pub)
+
+
+@pytest.mark.parametrize("network", ["testnet", "signet", "regtest"])
+@pytest.mark.asyncio
+async def test_signed_registry_offers_nothing_off_mainnet(monkeypatch, tmp_path, network) -> None:
+    """P3: the signed (mainnet) registry offers no provider for new swaps on
+    a test network; only the override does."""
+    monkeypatch.setattr(settings, "boltz_use_tor", False)
+    _signed_registry(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "bitcoin_network", "bitcoin")
+    st = load_registry_state()
+    assert st.source == "signed" and [e.operator_id for e in st.enabled()] == ["a"]
+
+    monkeypatch.setattr(settings, "bitcoin_network", network)
+    st = load_registry_state()
+    assert st.source == "signed" and st.enabled() == [] and st.enabled("reverse") == []
+    assert st.by_id("a") is not None  # names and old rows still resolve
+    assert new_swap_endpoints("reverse") == []
+    from app.services.swap_providers import why_no_providers
+
+    assert network in why_no_providers("reverse")
+    router = _Router()
+    assert await _service(router).any_provider_answering() is False
+    assert router.calls == []
+
+    _override(monkeypatch, [_entry("b", _B_ONION, "https://b.test/v2")])
+    assert [e.provider_id for e in new_swap_endpoints("reverse")] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_never_charges_more_than_shown(monkeypatch, two_providers, db_session) -> None:
+    """P2: the fees shown are the first answering provider's; a later
+    provider with a higher percentage or miner fee is not used."""
+    router = _Router()
+    router.fees["a.test"] = (0.5, 200, 200)
+    router.fees["b.test"] = (0.9, 200, 200)
+    svc = _service(router)
+    info, _ = await svc.get_reverse_pair_info()
+    assert info["provider_id"] == "a" and info["fees_percentage"] == 0.5
+
+    async def _fail_a(db, endpoint, pair_info, **kw):
+        if endpoint.provider_id == "a":
+            return None, "refused"
+        return MagicMock(provider_id=endpoint.provider_id), None
+
+    with patch.object(svc, "_create_reverse_swap_at", side_effect=_fail_a) as at:
+        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+    assert swap is None
+    assert [c.args[1].provider_id for c in at.call_args_list] == ["a"]
+    assert "fees higher than the ones shown" in err
+
+    # Higher miner fees only: also refused.
+    router.fees["b.test"] = (0.5, 200, 900)
+    svc2 = _service(router)
+    with patch.object(svc2, "_create_reverse_swap_at", side_effect=_fail_a) as at2:
+        swap, err = await svc2.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+    assert swap is None and [c.args[1].provider_id for c in at2.call_args_list] == ["a"]
+
+    # Same or lower fees: the fallback is used.
+    router.fees["b.test"] = (0.4, 100, 200)
+    svc3 = _service(router)
+    with patch.object(svc3, "_create_reverse_swap_at", side_effect=_fail_a):
+        swap, err = await svc3.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+    assert err is None and swap.provider_id == "b"
+
+
+@pytest.mark.asyncio
+async def test_fee_ceiling(monkeypatch, two_providers, db_session) -> None:
+    """P2: SWAP_MAX_FEE_PERCENT (default 1.5): a provider above it is never
+    used nor shown; nothing below it gives a clear error."""
+    from app.services.boltz_service import public_swap_error
+
+    assert settings.swap_max_fee_percent == 1.5
+    router = _Router()
+    router.fees["a.test"] = (2.0, 200, 200)
+    router.fees["b.test"] = (0.6, 200, 200)
+    svc = _service(router)
+    info, _ = await svc.get_reverse_pair_info()
+    assert info["provider_id"] == "b"
+    assert [p["provider_id"] for p in info["providers"]] == ["b"]
+    seen: list[str] = []
+
+    async def _at(db, endpoint, pair_info, **kw):
+        seen.append(endpoint.provider_id)
+        return MagicMock(provider_id=endpoint.provider_id), None
+
+    with patch.object(svc, "_create_reverse_swap_at", side_effect=_at):
+        swap, err = await svc.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+    assert err is None and seen == ["b"]
+
+    router.fees["b.test"] = (1.6, 200, 200)
+    svc2 = _service(router)
+    seen.clear()
+    with patch.object(svc2, "_create_reverse_swap_at", side_effect=_at):
+        swap, err = await svc2.create_reverse_swap(db_session, uuid4(), 100_000, "bcrt1qdest")
+    assert swap is None and seen == []
+    assert "fee ceiling" in public_swap_error(err)
+    assert await svc2.any_provider_answering() is False
+
+
+@pytest.mark.asyncio
+async def test_amount_in_gap_between_ranges_names_the_ranges(monkeypatch, two_providers, db_session) -> None:
+    """P5: an amount between two providers' ranges gets the 'no swap
+    service accepts this amount' message with the ranges (a 400, not a
+    generic upstream error)."""
+    from app.services.boltz_service import public_swap_error
+
+    router = _Router()
+    router.limits["a.test"] = (2_000, 1_000_000)
+    router.limits["b.test"] = (3_000_000, 10_000_000)
+    svc = _service(router)
+    swap, err = await svc.create_reverse_swap(db_session, uuid4(), 2_000_000, "bcrt1qdest")
+    assert swap is None
+    assert "no swap service accepts this amount" in err
+    assert "2,000 to 1,000,000 sats" in err and "3,000,000 to 10,000,000 sats" in err
+    assert public_swap_error(err) == err and err.startswith("Amount ")
+
+
+@pytest.mark.asyncio
+async def test_aggregate_health_counts_enabled_providers_only(monkeypatch, two_providers) -> None:
+    """P5: polls for old swaps at a disabled provider (the dead Boltz) do
+    not mark the swap service unhealthy."""
+    from app.services import boltz_service as bs
+    from app.services.health import get_health
+
+    agg = get_health("boltz")
+    agg.consecutive_failures = 0
+    agg.last_success_at = None
+    router = _Router()
+    router.down.add("old.test")
+    svc = _service(router)
+    await svc.get_swap_status_from_boltz(_row("old", "https://old.test/v2"))
+    assert agg.consecutive_failures == 0
+    assert get_health("swap:old").enabled is False
+    bs._record_failure("a", "boom")
+    assert agg.consecutive_failures == 1
+    bs._record_success("a")
+
+
+def test_wallet_uses_tor_defined_once() -> None:
+    from app.services import boltz_service, swap_providers
+
+    assert boltz_service.wallet_uses_tor is swap_providers.wallet_uses_tor
+

@@ -90,8 +90,11 @@ def _build_request() -> QuoteRequest:
 
 @pytest.fixture(autouse=True)
 def _signed_file_not_override(monkeypatch):
-    """These cases exercise the signed registry file, not the override."""
+    """These cases exercise the signed registry file, not the override. The
+    signed registry offers providers on mainnet only, so the registry is
+    told it is on mainnet (addresses stay regtest)."""
     monkeypatch.setattr(settings, "swap_providers_override", "")
+    monkeypatch.setattr("app.services.anonymize.operators._is_mainnet", lambda: True)
 
 
 def test_quote_refused_when_registry_empty(

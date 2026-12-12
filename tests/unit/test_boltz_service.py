@@ -15,6 +15,7 @@ Tests:
 - Service lifecycle (close)
 """
 
+import contextlib
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,18 @@ def _row(boltz_swap_id: str) -> MagicMock:
     swap.provider_id = "test"
     swap.provider_base_url = "https://swap.test/v2"
     return swap
+
+
+@contextlib.contextmanager
+def _patch_swap_settings():
+    """Patch the settings the swap service reads, in ``boltz_service`` and in
+    ``swap_providers`` (where ``wallet_uses_tor`` lives), with one mock."""
+    mock_settings = MagicMock()
+    with (
+        patch("app.services.boltz_service.settings", mock_settings),
+        patch("app.services.swap_providers.settings", mock_settings),
+    ):
+        yield mock_settings
 
 
 def _patch_capped(*, return_value=None, side_effect=None):
@@ -1522,7 +1535,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=httpx.ConnectError("refused")),
         ):
             mock_settings.boltz_fallback_clearnet = False
@@ -1542,7 +1555,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=httpx.ConnectError("tor failed")),
             patch.object(
                 svc, "_request_clearnet", new_callable=AsyncMock, return_value=({"ok": True}, None)
@@ -1569,7 +1582,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=httpx.ConnectError("tor failed")),
             patch.object(svc, "_request_clearnet", new_callable=AsyncMock) as mock_clearnet,
         ):
@@ -1597,7 +1610,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=httpx.ProxyError("proxy down")),
             patch.object(svc, "_request_clearnet", new_callable=AsyncMock, return_value=({"ok": True}, None)),
         ):
@@ -1617,7 +1630,7 @@ class TestBoltzServiceRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=httpx.ReadTimeout("timeout")),
             patch.object(svc, "_request_clearnet", new_callable=AsyncMock, return_value=({"ok": True}, None)),
         ):
@@ -1733,13 +1746,13 @@ class TestBoltzServiceProperties:
 
     def test_proxy_none_when_clearnet(self):
         svc = BoltzSwapService()
-        with patch("app.services.boltz_service.settings") as mock_settings:
+        with _patch_swap_settings() as mock_settings:
             mock_settings.boltz_use_tor = False
             assert svc._proxy is None
 
     def test_proxy_set_when_tor(self):
         svc = BoltzSwapService()
-        with patch("app.services.boltz_service.settings") as mock_settings:
+        with _patch_swap_settings() as mock_settings:
             mock_settings.boltz_use_tor = True
             mock_settings.lnd_tor_proxy = "socks5://proxy:9050"
             # Normalized to socks5h so the destination resolves at the proxy.
@@ -1840,7 +1853,7 @@ class TestBoltzRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=_httpx.ConnectError("conn refused")),
         ):
             mock_settings.boltz_fallback_clearnet = False
@@ -1864,7 +1877,7 @@ class TestBoltzRequest:
         svc._client = mock_client
 
         with (
-            patch("app.services.boltz_service.settings") as mock_settings,
+            _patch_swap_settings() as mock_settings,
             _patch_capped(side_effect=_httpx.ConnectError("conn refused")),
             patch.object(
                 svc, "_request_clearnet", new_callable=AsyncMock, return_value=({"ok": True}, None)

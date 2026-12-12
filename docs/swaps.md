@@ -52,7 +52,20 @@ service that does not answer, and a service whose live limits do not
 fit the amount, and uses the first one left. If none fits, the swap is
 refused with a message that gives the limit, for example "Amount
 12,000,000 sats is above the largest swap the swap services accept
-right now (10,000,000 sats)."
+right now (10,000,000 sats)." An amount that falls between two
+services' ranges is refused with each service's range.
+
+Two rules keep the fee within what you agreed to:
+
+- **Fee ceiling.** A service whose live percentage fee is above
+  `SWAP_MAX_FEE_PERCENT` (default 1.5) is never used for a new swap, and
+  its fees are not shown.
+- **No higher fee than shown.** The fee breakdown shows the fees of the
+  first service that answers. The wallet moves on to a later service
+  only when that service's percentage fee and its miner fees are no
+  higher than the ones shown. When no service qualifies, the swap is
+  refused ("No swap service is available within the fees shown and the
+  1.5% fee ceiling").
 
 The dashboard reads the limits from `GET /dashboard/api/cold-storage/fees`:
 `min` is the smallest minimum and `max` the largest maximum across the
@@ -89,9 +102,9 @@ Each entry has these fields:
 | ----- | ------- |
 | `operator_id` | Stable id, recorded on every swap row. |
 | `display_name` | Name shown to users. |
-| `onion` | Onion URL of the service's API v2 root (used through Tor). |
+| `onion` | Onion URL of the service's API v2 root (used through Tor). Required in the signed registry; optional in `SWAP_PROVIDERS_OVERRIDE` when `clearnet_fallback` is set. |
 | `clearnet_fallback` | Clearnet URL of the same API, used without Tor, or with `BOLTZ_FALLBACK_CLEARNET=true` when Tor fails. |
-| `public_key_hex` | Operator public key (may be empty). |
+| `public_key_hex` | Operator public key (may be empty; optional in the override). |
 | `attested_min_24h_volume_satoshis` | Attested minimum daily volume. |
 | `last_audit_date` | Date of the last review of the entry. |
 | `enabled_for_new_swaps` | `false` keeps the service known for existing swaps only. |
@@ -105,12 +118,32 @@ file is not read, and the wallet logs a warning at startup that names
 the services it uses. It is meant for installs that run their own
 swap service, and for development before a registry change is signed.
 
+Every field is type-checked; an override with a field of the wrong type
+is refused as a whole (the wallet then makes no new swaps and logs why).
+An override entry may leave out `onion` when it has a
+`clearnet_fallback`, for example a self-hosted regtest backend reached
+without Tor (`BOLTZ_USE_TOR=false`):
+
+```bash
+SWAP_PROVIDERS_OVERRIDE='[{"operator_id":"local","display_name":"Local Boltz","clearnet_fallback":"http://boltz-backend:9001/v2"}]'
+```
+
+A full entry looks like this:
+
 ```bash
 SWAP_PROVIDERS_OVERRIDE='[{"operator_id":"myboltz","display_name":"My Boltz","onion":"http://example...onion/v2","clearnet_fallback":"https://boltz.example.com/v2","public_key_hex":"","attested_min_24h_volume_satoshis":0,"last_audit_date":"2026-12-12","enabled_for_new_swaps":true,"directions":["reverse","submarine"]}]'
 ```
 
 At startup the wallet logs one line saying where the services come
 from (the signed registry or the override) and which ones are disabled.
+
+### Testnet, signet and regtest
+
+The signed registry lists mainnet services. On any other
+`BITCOIN_NETWORK` it offers no service for new swaps: the wallet makes
+new swaps only with services listed in `SWAP_PROVIDERS_OVERRIDE`, and
+features that need a swap say "No swap service is available for new
+swaps on regtest". Existing swaps still go to their own service.
 
 ### When the registry does not verify
 
@@ -210,12 +243,13 @@ API process.
 
 | Variable                  | Description | Default |
 | ------------------------- | ----------- | ------- |
-| `SWAP_PROVIDERS_OVERRIDE` | JSON list that replaces the signed registry (see above). | `""` (use the signed registry) |
+| `SWAP_PROVIDERS_OVERRIDE` | JSON list that replaces the signed registry (see above). The only source of services on testnet, signet and regtest. | `""` (use the signed registry) |
+| `SWAP_MAX_FEE_PERCENT`    | Fee ceiling for new swaps, in percent. A service whose percentage fee is above it is not used. | `1.5` |
 | `BOLTZ_USE_TOR`           | Route swap service calls through `LND_TOR_PROXY`, to each service's onion. Strongly recommended: swap traffic reveals swap intent. | `true` |
 | `BOLTZ_FALLBACK_CLEARNET` | If Tor is unreachable, retry against the service's clearnet URL. Less private but more reliable. | `false` |
 | `LND_TOR_PROXY`           | SOCKS5 proxy used when `BOLTZ_USE_TOR=true`. Shared with LND and Mempool egress. | `""` |
 | `LND_MAX_PAYMENT_SATS`    | Per-payment safety limit. Swaps above this size are rejected before any swap service is contacted. | enforced |
-| `BITCOIN_NETWORK`         | `bitcoin` \| `testnet` \| `signet` \| `regtest`. Determines address validation; on regtest a self-hosted Boltz backend is required (point `SWAP_PROVIDERS_OVERRIDE` at it). | `bitcoin` |
+| `BITCOIN_NETWORK`         | `bitcoin` \| `testnet` \| `signet` \| `regtest`. Determines address validation. On any network but `bitcoin` the signed registry offers no service for new swaps; point `SWAP_PROVIDERS_OVERRIDE` at one (for regtest, a self-hosted Boltz backend; a clearnet URL is enough). | `bitcoin` |
 
 `BOLTZ_USE_TOR` and `BOLTZ_FALLBACK_CLEARNET` keep their names and
 apply to every swap service.
@@ -228,7 +262,7 @@ service URLs come from the registry (or `SWAP_PROVIDERS_OVERRIDE`).
 
 ### Tor egress
 
-Every swap service in the registry has an onion URL, so swap requests
+Every swap service in the signed registry has an onion URL, so swap requests
 don't correlate your clearnet IP with the on-chain destination address.
 `BOLTZ_USE_TOR=true` (the default) routes every swap service call
 through `LND_TOR_PROXY`. With `BOLTZ_FALLBACK_CLEARNET=false`

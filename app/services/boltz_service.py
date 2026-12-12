@@ -55,6 +55,8 @@ from app.services.swap_providers import (
     ProviderEndpoint,
     endpoint_for_swap,
     new_swap_endpoints,
+    providers_for_new_swaps,
+    wallet_uses_tor,
     why_no_providers,
 )
 
@@ -102,9 +104,26 @@ def public_swap_error(error: Optional[str]) -> Optional[str]:
     return None
 
 
-def wallet_uses_tor() -> bool:
-    """Whether the wallet's swap traffic goes through its Tor proxy."""
-    return bool(settings.boltz_use_tor and settings.lnd_tor_proxy)
+def _fee_percent(pair_info: dict) -> float:
+    """A provider's percentage fee from its pair info (unparsable counts as
+    infinite, so it is never used)."""
+    try:
+        return float(pair_info.get("fees_percentage", FALLBACK_FEE_PERCENTAGE))
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def _miner_fees(pair_info: dict) -> int:
+    try:
+        return int(pair_info.get("fees_miner_lockup", 0) or 0) + int(pair_info.get("fees_miner_claim", 0) or 0)
+    except (TypeError, ValueError):
+        return 2**62
+
+
+def _fees_within(candidate: dict, shown: dict) -> bool:
+    """Whether ``candidate``'s percentage and miner fees are no higher than
+    the ``shown`` provider's."""
+    return _fee_percent(candidate) <= _fee_percent(shown) and _miner_fees(candidate) <= _miner_fees(shown)
 
 
 def _driven_elsewhere(swap: "BoltzSwap") -> bool:
@@ -118,8 +137,8 @@ WALLET_SWAP_TX_MAX_VBYTES = 170
 # critical path for everyday wallet operations, so the breaker is a little
 # more permissive: we tolerate a couple more failures before opening because
 # the Tor path is genuinely flaky. ``boltz`` stays as the aggregate health
-# entry (any provider's success or failure) for ``/ready`` and the status
-# page; each provider also gets ``swap:<id>``.
+# entry for ``/ready`` and the status page, fed only by the providers
+# enabled for new swaps; each provider also gets ``swap:<id>``.
 _SWAP_HEALTH = register_health("boltz")
 _PROVIDER_BREAKERS: dict[str, CircuitBreaker] = {}
 
@@ -137,18 +156,34 @@ def _breaker_for(provider_id: str) -> CircuitBreaker:
     return breaker
 
 
-def _health_for(provider_id: str) -> Any:
-    return register_health(f"swap:{provider_id}", breaker=_breaker_for(provider_id))
+def _health_for(provider_id: str, enabled: bool = True) -> Any:
+    # A provider not used for new swaps shows as disabled, not unhealthy.
+    return register_health(f"swap:{provider_id}", enabled=enabled, breaker=_breaker_for(provider_id))
+
+
+def _counts_for_aggregate_health(provider_id: str) -> bool:
+    """Whether ``provider_id`` is one the wallet uses for new swaps. Only
+    those feed the aggregate ``boltz`` health entry: status polls for old
+    swaps at a provider that has been disabled (Boltz) must not mark the
+    swap service unhealthy."""
+    try:
+        return any(e.operator_id == provider_id for e in providers_for_new_swaps("reverse"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _record_success(provider_id: str) -> None:
-    _SWAP_HEALTH.record_success()
-    _health_for(provider_id).record_success()
+    in_use = _counts_for_aggregate_health(provider_id)
+    if in_use:
+        _SWAP_HEALTH.record_success()
+    _health_for(provider_id, in_use).record_success()
 
 
 def _record_failure(provider_id: str, error: str) -> None:
-    _SWAP_HEALTH.record_failure(f"{provider_id}: {error}")
-    _health_for(provider_id).record_failure(error)
+    in_use = _counts_for_aggregate_health(provider_id)
+    if in_use:
+        _SWAP_HEALTH.record_failure(f"{provider_id}: {error}")
+    _health_for(provider_id, in_use).record_failure(error)
 
 
 _BOLTZ_RETRYABLE_EXC: tuple[type[BaseException], ...] = (
@@ -666,6 +701,7 @@ class BoltzSwapService:
         )
         out: list[tuple[ProviderEndpoint, dict]] = []
         errors: list[str] = []
+        ceiling = float(settings.swap_max_fee_percent)
         for ep, res in zip(endpoints, results):
             if isinstance(res, BaseException):
                 errors.append(f"{ep.display_name}: {res}")
@@ -677,8 +713,15 @@ class BoltzSwapService:
             if info.get("stale"):
                 errors.append(f"{ep.display_name}: not answering")
                 continue
+            if _fee_percent(info) > ceiling:
+                errors.append(f"{ep.display_name}: fee {_fee_percent(info)}% is above SWAP_MAX_FEE_PERCENT")
+                continue
             out.append((ep, info))
         if not out:
+            if errors and all("SWAP_MAX_FEE_PERCENT" in e for e in errors):
+                return [], (
+                    f"No swap service is available within the fee ceiling of {ceiling}% (" + "; ".join(errors) + ")"
+                )
             return [], "No swap service is answering right now (" + "; ".join(errors) + ")"
         return out, None
 
@@ -736,8 +779,14 @@ class BoltzSwapService:
         A provider is skipped when it does not answer, when the amount is
         outside its live limits, or when creating the swap there fails
         (including a response that fails our checks). The row records the
-        provider used. An amount above every answering provider's maximum
-        (or below every minimum) is refused with the limit in the error.
+        provider used. An amount no answering provider accepts is refused
+        with the limits in the error.
+
+        Fees: a provider whose percentage fee is above
+        ``SWAP_MAX_FEE_PERCENT`` is never used. The fees the user was shown
+        are the first answering provider's (:meth:`get_reverse_pair_info`
+        without an endpoint), so a later provider is used only when its
+        percentage fee and its miner fees are no higher than those.
 
         ``managed_by=MANAGED_BY_EXTERNAL_PAYER`` when someone other than our
         LND pays the invoice, so the processor never pays it.
@@ -746,8 +795,11 @@ class BoltzSwapService:
         if not endpoints:
             return None, why_no_providers("reverse")
 
+        ceiling = float(settings.swap_max_fee_percent)
         attempts: list[str] = []
-        limits_seen: list[tuple[int, int]] = []
+        limits_seen: list[tuple[str, int, int]] = []
+        shown: Optional[dict] = None  # the fees the user was shown
+        fee_refusals = 0
         for endpoint in endpoints:
             pair_info, err = await self.get_reverse_pair_info(endpoint)
             if err or pair_info is None:
@@ -756,9 +808,19 @@ class BoltzSwapService:
             if pair_info.get("stale"):
                 attempts.append(f"{endpoint.display_name}: not answering")
                 continue
+            if _fee_percent(pair_info) > ceiling:
+                attempts.append(f"{endpoint.display_name}: fee {_fee_percent(pair_info)}% above the {ceiling}% ceiling")
+                fee_refusals += 1
+                continue
+            if shown is None:
+                shown = pair_info
+            elif not _fees_within(pair_info, shown):
+                attempts.append(f"{endpoint.display_name}: fees higher than the ones shown")
+                fee_refusals += 1
+                continue
             min_amt = int(pair_info["min"])
             max_amt = int(pair_info["max"])
-            limits_seen.append((min_amt, max_amt))
+            limits_seen.append((endpoint.display_name, min_amt, max_amt))
             if invoice_amount_sats < min_amt or invoice_amount_sats > max_amt:
                 attempts.append(f"{endpoint.display_name}: amount outside {min_amt:,} to {max_amt:,} sats")
                 continue
@@ -777,9 +839,10 @@ class BoltzSwapService:
             logger.warning("Reverse swap at %s failed, trying the next provider: %s", endpoint.provider_id, create_err)
             attempts.append(f"{endpoint.display_name}: {create_err}")
 
-        if limits_seen and not any(lo <= invoice_amount_sats <= hi for lo, hi in limits_seen):
-            largest = max(hi for _lo, hi in limits_seen)
-            smallest = min(lo for lo, _hi in limits_seen)
+        detail = "; ".join(attempts)
+        if limits_seen and not any(lo <= invoice_amount_sats <= hi for _n, lo, hi in limits_seen):
+            largest = max(hi for _n, _lo, hi in limits_seen)
+            smallest = min(lo for _n, lo, _hi in limits_seen)
             if invoice_amount_sats > largest:
                 return None, (
                     f"Amount {invoice_amount_sats:,} sats is above the largest swap the swap services "
@@ -790,9 +853,19 @@ class BoltzSwapService:
                     f"Amount {invoice_amount_sats:,} sats is below the smallest swap the swap services "
                     f"accept right now ({smallest:,} sats)."
                 )
+            ranges = "; ".join(f"{n}: {lo:,} to {hi:,} sats" for n, lo, hi in limits_seen)
+            return None, (
+                f"Amount {invoice_amount_sats:,} sats: no swap service accepts this amount right now. "
+                f"Accepted ranges: {ranges}."
+            )
+        if not limits_seen and fee_refusals:
+            return None, (
+                f"No swap service is available within the fees shown and the {ceiling}% fee ceiling "
+                f"(SWAP_MAX_FEE_PERCENT; {detail})"
+            )
         if not limits_seen:
-            return None, "No swap service is answering right now (" + "; ".join(attempts) + ")"
-        return None, "Swap creation failed at every swap service (" + "; ".join(attempts) + ")"
+            return None, "No swap service is answering right now (" + detail + ")"
+        return None, "Swap creation failed at every swap service (" + detail + ")"
 
     async def _create_reverse_swap_at(
         self,
