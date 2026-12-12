@@ -23,7 +23,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -6847,17 +6847,20 @@ async def swap_lockup_refund(
     request: Request,
     swap_id: UUID,
     db: AsyncSession = Depends(get_db),
+    lockup_txid: Annotated[Optional[str], Query(pattern=r"^[0-9a-fA-F]{64}$")] = None,
 ) -> Any:
+    """Refund one output at the swap's lockup address: the one of
+    ``lockup_txid`` (each listed item carries it), else the swap's own."""
     from app.services.submarine_lockup_service import refund_lockup
 
-    txid, error = await refund_lockup(db, swap_id)
+    txid, error = await refund_lockup(db, swap_id, lockup_txid)
     ip = request.client.host if request.client else None
     await log_dashboard_action(
         db,
         DASHBOARD_KEY_ID,
         "swap_lockup_refund",
         "swap",
-        details={"swap_id": str(swap_id), "refund_txid": txid},
+        details={"swap_id": str(swap_id), "lockup_txid": lockup_txid, "refund_txid": txid},
         success=txid is not None,
         error_message=error,
         ip_address=ip,

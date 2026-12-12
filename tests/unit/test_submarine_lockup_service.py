@@ -65,6 +65,9 @@ class _Chain:
     async def get_block_tip_height(self):
         return self.cached_tip_height, None
 
+    async def get_transaction_hex(self, txid: str):
+        return "02" + txid, None
+
 
 @pytest.fixture
 def chain(monkeypatch):
@@ -520,3 +523,69 @@ async def test_failed_broadcast_is_retried_with_the_recorded_refund(db_session, 
     assert (txid, err) == ("ff" * 32, None)
     assert len(calls) == 1
     assert boltz.broadcast_submarine_refund.await_args_list[1].args[1] == "02signed"
+
+
+# ── one item, and one refund, per lockup output ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_second_deposit_is_its_own_item_and_refund(db_session, chain, monkeypatch):
+    """A refund spends one lockup transaction. Two deposits to the same
+    lockup address are two items with their own amounts; refunding the
+    first leaves the second refundable (its button does not fail with
+    "already refunded")."""
+    swap = await _funded_row(db_session, chain)
+    first, second = "aa" * 32, "bb" * 32
+    chain.utxos = {
+        "bcrt1pfunded": [
+            {"txid": first, "vout": 0, "value_sats": 1000},
+            {"txid": second, "vout": 1, "value_sats": 250},
+        ]
+    }
+    items = (await sls.list_funded_lockups(db_session, max_age_s=0))["items"]
+    assert [(i["lockup_txid"], i["lockup_vout"], i["amount_sats"]) for i in items] == [
+        (first, 0, 1000),
+        (second, 1, 250),
+    ]
+    assert not any(i["refund_pending"] for i in items)
+
+    _, calls = _refund_mocks(monkeypatch)
+    txid, err = await sls.refund_lockup(db_session, swap.id, first)
+    assert (txid, err) == ("ff" * 32, None)
+    assert calls[0]["lockup_tx_hex"] == "02" + first
+
+    # The first refund waits in the mempool; a lagging backend still lists
+    # the first output. That one shows its pending refund; the second is
+    # refundable.
+    chain.txs[txid] = False
+    items = (await sls.list_funded_lockups(db_session, max_age_s=0))["items"]
+    by_tx = {i["lockup_txid"]: i for i in items}
+    assert by_tx[first]["refund_pending"] is True and by_tx[first]["refund_txid"] == txid
+    assert by_tx[second]["refund_pending"] is False
+    again, err = await sls.refund_lockup(db_session, swap.id, first)
+    assert again is None and "already waiting to confirm" in err
+
+    _, calls = _refund_mocks(monkeypatch, coop=("dd" * 32, "hex", None))
+    txid2, err = await sls.refund_lockup(db_session, swap.id, second)
+    assert (txid2, err) == ("dd" * 32, None)
+    assert calls[0]["lockup_tx_hex"] == "02" + second
+
+    # An output already spent is said so.
+    chain.utxos = {"bcrt1pfunded": [{"txid": second, "vout": 1, "value_sats": 250}]}
+    again, err = await sls.refund_lockup(db_session, swap.id, first)
+    assert again is None and "already spent" in err
+
+
+@pytest.mark.asyncio
+async def test_route_and_script_pass_the_lockup_txid(db_session, chain, monkeypatch):
+    from app.dashboard.api import swap_lockup_refund
+
+    swap = await _funded_row(db_session, chain)
+    _, calls = _refund_mocks(monkeypatch)
+    request = MagicMock()
+    request.client.host = "127.0.0.1"
+    body = await swap_lockup_refund(request, swap.id, db=db_session, lockup_txid="aa" * 32)
+    assert body["status"] == "refunded"
+    assert calls[0]["lockup_tx_hex"] == "02" + "aa" * 32
+    script = _script()
+    assert script.main(["x", "refund", str(swap.id), "nothex"]) == 2
