@@ -6240,8 +6240,12 @@ async def dash_anonymize_quote_multi(request: Request) -> Any:
     "amount_sat": N}, ...]}``. Returns a signed quote token covering
     the whole batch + the per-output bin amounts; the SPA passes the
     token back into ``POST /anonymize/sessions/multi``.
+
+    Off (404) unless ``ANONYMIZE_MULTI_OUTPUT_ENABLED`` is set, which the
+    startup gate refuses for now: nothing pays out the extra outputs yet
+    (Q18; the code stays for item E).
     """
-    if not settings.anonymize_enabled:
+    if not settings.anonymize_enabled or not settings.anonymize_multi_output_enabled:
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
     import json as _json
@@ -6327,8 +6331,11 @@ async def dash_anonymize_create_multi_output_session(
     schedule offsets, persists the parent :class:`AnonymizeSession`
     row mirroring output 0 in the singular columns, and writes one
     :class:`AnonymizeSessionOutput` row per destination.
+
+    Off (404) unless ``ANONYMIZE_MULTI_OUTPUT_ENABLED`` is set (see the
+    quote route).
     """
-    if not settings.anonymize_enabled:
+    if not settings.anonymize_enabled or not settings.anonymize_multi_output_enabled:
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
     import json as _json

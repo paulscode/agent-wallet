@@ -536,6 +536,21 @@ def assert_operator_chain_env_resolves() -> None:
         )
 
 
+def assert_multi_output_disabled() -> None:
+    """Refuse ``ANONYMIZE_MULTI_OUTPUT_ENABLED=true``.
+
+    The multi-output API is half-built: sessions can be created, but
+    nothing dispatches or pays out the extra outputs (only the parent row
+    runs). Until that exists (item E), turning it on would take funds for
+    outputs that are never paid, so startup refuses it.
+    """
+    if settings.anonymize_multi_output_enabled:
+        raise AnonymizeStartupError(
+            "ANONYMIZE_MULTI_OUTPUT_ENABLED=true is not supported yet: multi-output sessions "
+            "cannot pay out their extra outputs. Remove the setting (or set it to false)."
+        )
+
+
 def run_anonymize_startup_gates() -> dict[str, bool | int]:
     """Run every startup gate and return a status dict.
 
@@ -546,6 +561,7 @@ def run_anonymize_startup_gates() -> dict[str, bool | int]:
     The return shape mirrors the boolean health summary so the
     same dict is what the dashboard renders.
     """
+    assert_multi_output_disabled()
     assert_onion_only_egress()
     # Signed-registry load; refuses to start when
     # the registry is present but the signature is missing / does

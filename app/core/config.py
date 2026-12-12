@@ -1320,7 +1320,10 @@ class Settings(BaseSettings):
     anonymize_stepup_cookie_hmac_key_fernet: str = ""
     anonymize_test_deterministic_rng_seed: int = 1
 
-    # Multi-output sessions.
+    # Multi-output sessions. Off: both routes return 404 unless this is
+    # true, and the Anonymize startup gate refuses true while nothing pays
+    # out the extra outputs (only the parent row runs). Kept for item E.
+    anonymize_multi_output_enabled: bool = False
     # Cap on the number of outputs a single session may produce. Above
     # this, the quote builder refuses — operators who want larger
     # fan-out compose multiple sessions instead.

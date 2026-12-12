@@ -40,6 +40,9 @@ _REGTEST_P2WSH = "bcrt1qqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqezzy
 @pytest.fixture(autouse=True)
 def _enable_anonymize_and_keyset(monkeypatch):
     monkeypatch.setattr(settings, "anonymize_enabled", True)
+    # The routes are off by default (Q18); these cases exercise the code
+    # kept for item E.
+    monkeypatch.setattr(settings, "anonymize_multi_output_enabled", True)
     monkeypatch.setattr(settings, "anonymize_min_sat", 50_000)
     monkeypatch.setattr(settings, "anonymize_max_sat", 10_000_000)
     monkeypatch.setattr(
@@ -310,3 +313,45 @@ async def test_mirror_index_zero_in_singular_columns(db_session) -> None:
     # quote_hmac mirrors the cookie HMAC the token was bound to.
     assert len(sess.quote_hmac) == 32
     assert sess.quote_hmac != b"\x00" * 32
+
+
+@pytest.mark.asyncio
+async def test_both_routes_404_unless_multi_output_enabled(db_session, monkeypatch) -> None:
+    """Q18: the half-built multi-output API is off by default."""
+    monkeypatch.setattr(settings, "anonymize_multi_output_enabled", False)
+    quote = await dash_anonymize_quote_multi(
+        _mock_request(
+            body={
+                "source_kind": "lightning-self",
+                "destinations": [{"address": _REGTEST_P2TR_A, "amount_sat": 250_000}],
+            }
+        )
+    )
+    assert quote.status_code == 404
+    created = await dash_anonymize_create_multi_output_session(
+        _mock_request(body={"quote_token": "x"}),
+        db=db_session,
+    )
+    assert created.status_code == 404
+
+
+def test_default_multi_output_setting_is_off() -> None:
+    from app.core.config import Settings
+
+    assert Settings().anonymize_multi_output_enabled is False
+
+
+def test_startup_gate_refuses_multi_output_enabled(monkeypatch) -> None:
+    from app.services.anonymize.startup import (
+        AnonymizeStartupError,
+        assert_multi_output_disabled,
+        run_anonymize_startup_gates,
+    )
+
+    monkeypatch.setattr(settings, "anonymize_multi_output_enabled", True)
+    with pytest.raises(AnonymizeStartupError, match="ANONYMIZE_MULTI_OUTPUT_ENABLED"):
+        assert_multi_output_disabled()
+    with pytest.raises(AnonymizeStartupError, match="ANONYMIZE_MULTI_OUTPUT_ENABLED"):
+        run_anonymize_startup_gates()
+    monkeypatch.setattr(settings, "anonymize_multi_output_enabled", False)
+    assert_multi_output_disabled()

@@ -93,6 +93,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer the fixed reverse operator. With two operators, on-chain
   sessions stay capped at `moderate` (the cap now counts enabled operators,
   not registry entries).
+- **The multi-output Anonymize API is off.** `/anonymize/quote/multi` and
+  `/anonymize/sessions/multi` return 404 unless
+  `ANONYMIZE_MULTI_OUTPUT_ENABLED` is set, and Anonymize refuses to start
+  with it set: nothing pays out the extra outputs yet. The dashboard never
+  used these routes.
 
 ## [0.4.20] - 2026-12-12
 
