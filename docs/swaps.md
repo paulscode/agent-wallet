@@ -24,6 +24,14 @@ A reverse swap (Lightning to on-chain) goes like this:
    lockup to be in a block: an unconfirmed lockup could be replaced
    (RBF) after the payment settles. Reverse swaps are only accepted with at
    least 24 blocks to their timeout, so there is room for that wait.
+   The service sees the preimage before it co-signs, so it could take the
+   payment and refuse. The wallet therefore asks for the cooperative claim
+   only with at least `BOLTZ_CLAIM_MIN_BLOCKS_LEFT` blocks (default 12)
+   left before the timeout; closer than that it claims by the script path.
+   After a cooperative attempt that did not give it its claim, the wallet
+   claims by the script path straight away, and keeps trying while the
+   lockup is unspent. At or past the timeout with the preimage never sent,
+   it does not claim: the service can refund, and the payment comes back.
 
 The wallet can claim the lockup with its preimage, without the swap
 service, any time before the swap's timeout block. After the timeout
@@ -75,18 +83,27 @@ ceilings. Two rules keep the fee within what you agreed to:
   on-chain amount), or the swap is refused before anything is paid.
   Every number a service sends must be a finite, non-negative number.
 - **No higher fee than shown.** The dashboard asks for a quote for the
-  amount (`GET /dashboard/api/cold-storage/fees?amount_sats=N`), shows
-  that service's name and total fee, and sends that total with the swap
-  (`max_total_fee_sats`). The wallet then skips any service whose total
-  fee for the amount is above it (failover goes on to the next service
-  only within that bound), and refuses a created swap whose invoice less
-  on-chain amount is above it, before paying. When no service qualifies,
-  the swap is refused with the reason (the limits, or the fee shown).
-  Swaps nobody sees a fee for (the channel bootstrap's drains and seed
-  swaps) carry a bound too: 1.5 times the planner's estimate for the
-  amount (the highest percentage fee among the services that answer,
-  plus both on-chain legs at the high feerate, at least 1,500 sats for
-  those), never above the ceilings.
+  amount (`GET /dashboard/api/cold-storage/fees?amount_sats=N`) and shows
+  that service's name, its fee (percentage fee plus its lockup miner
+  fee, `provider_fee_sats`) and, separately, the wallet's own estimate of
+  its claim transaction (`claim_fee_estimate_sats`), which is paid from
+  the locked-up coins. The total shown (`total_fee_sats`) is the two
+  together. The dashboard sends that total (`max_total_fee_sats`) and the
+  claim estimate (`claim_fee_estimate_sats`) with the swap. The wallet
+  then skips any service whose own fee for the amount is above the total
+  less the claim estimate (failover goes on to the next service only
+  within that bound), and refuses a created swap whose invoice less
+  on-chain amount is above it, before paying. The service's declared
+  claim fee is not part of what it may keep: the claim is the wallet's
+  own transaction. A client that sends no claim estimate gets the
+  wallet's current one taken off. When no service qualifies, the swap is
+  refused with the reason (the limits, or the fee shown). Swaps nobody
+  sees a fee for (the channel bootstrap's drains and seed swaps) carry a
+  bound too: 1.5 times an estimate for the amount (the percentage fee of
+  the service quoted for it, at most `SWAP_MAX_FEE_PERCENT`, plus both
+  on-chain legs at the chain backend's fastest feerate, clamped, at
+  least 1,500 sats, with that miner part at most
+  `SWAP_MAX_MINER_FEE_SATS`), never above the ceilings.
 
 The dashboard reads the limits from `GET /dashboard/api/cold-storage/fees`:
 `min` is the smallest minimum and `max` the largest maximum across the
@@ -240,7 +257,19 @@ transitions through these states. Every transition is appended to
 | `completed`      | Claim TX has at least 1 confirmation. Funds are in your destination address. |
 | `failed`         | Unrecoverable error; see `error_message` and the audit chain. |
 | `cancelled`      | Operator cancelled before invoice payment, or the swap service timed out before lockup. |
-| `refunded`       | Hold invoice refund settled (the swap service never paid the lockup). |
+| `refunded`       | The swap service took its lockup back and your LND shows the Lightning payment failed back (or was never made). |
+
+The swap service's own status never ends a swap on its own. When it
+reports the payment settled and no claim of the wallet is on record, the
+wallet checks the lockup on its chain backend: unspent, it claims it by
+the script path; spent by its own claim (found at the destination
+address), it records that claim and completes; spent by anything else,
+the swap fails with "The swap service took your Lightning payment ..."
+and a `swap_provider_kept_payment` alert. When the service reports a
+refund, the wallet asks LND about its payment (by hash): failed means
+`refunded`; succeeded means the service had the preimage, and the swap
+fails with the same message and alert unless the lockup can still be
+claimed.
 
 Funds are never lost in any of these terminal states: a Lightning
 HTLC that doesn't settle is automatically refunded by LND, and a
@@ -277,6 +306,7 @@ API process.
 | `SWAP_PROVIDERS_OVERRIDE` | JSON list that replaces the signed registry (see above). The only source of services on testnet, signet and regtest. | `""` (use the signed registry) |
 | `SWAP_MAX_FEE_PERCENT`    | Fee ceiling for new swaps, in percent (above 0, at most 10). A service whose percentage fee is above it is not used. | `1.5` |
 | `SWAP_MAX_MINER_FEE_SATS` | Miner fee ceiling for new swaps, in sats (0 to 200,000). A service whose miner fees are above it is not used; a swap's total fee must stay within `SWAP_MAX_FEE_PERCENT` of the amount plus this. | `25000` |
+| `BOLTZ_CLAIM_MIN_BLOCKS_LEFT` | Reverse swaps: with fewer blocks than this left before the timeout, the claim skips the swap service and uses the script path (1 to 144). | `12` |
 | `BOLTZ_USE_TOR`           | Route swap service calls through `LND_TOR_PROXY`, to each service's onion. Strongly recommended: swap traffic reveals swap intent. | `true` |
 | `BOLTZ_FALLBACK_CLEARNET` | If Tor is unreachable, retry against the service's clearnet URL. Less private but more reliable. | `false` |
 | `LND_TOR_PROXY`           | SOCKS5 proxy used when `BOLTZ_USE_TOR=true`. Shared with LND and Mempool egress. | `""` |
@@ -364,6 +394,7 @@ setup.
 | **A swap service acts maliciously** | Funds are locked in a Taproot output the wallet can spend by the script path without the service. The cooperative path is an optimization, not a trust assumption. |
 | **A swap service disappears** | The swap row has what the script-path claim or refund needs, and the lockup transaction can be read from the chain (see "Recovery without the swap service"). |
 | **Tampered provider list** | `operators.json` is used for new swaps only when its signature verifies against the pinned release key; otherwise the wallet makes no new swaps unless you set `SWAP_PROVIDERS_OVERRIDE` yourself. |
+| **Service takes the preimage and refuses to co-sign** | The cooperative claim request carries the preimage. It is recorded before it is sent; if it does not give the wallet its claim, the script-path claim runs at once and on every later tick while the lockup is unspent, also when the service stops answering. No cooperative claim with fewer than `BOLTZ_CLAIM_MIN_BLOCKS_LEFT` blocks to the timeout. |
 | **Lockup replaced after the preimage is out** | The cooperative claim (which reveals the preimage to the service) runs only when the wallet's own chain backend shows the lockup output, in full, with at least 1 confirmation. Until then the swap waits in `claiming`, without an error. Anonymize's claim waits the same way. |
 | **Lockup TX paid the wrong address** | Before claiming, the wallet verifies via the chain backend that a vout in the lockup TX actually pays the address the service committed to during swap creation (`_tx_pays_address`). |
 | **Sensitive material on disk** | `preimage_hex` and `claim_private_key_hex` are encrypted at rest with Fernet (key derived from `SECRET_KEY`). Loss of `SECRET_KEY` means in-flight swaps cannot be claimed cooperatively, but the script path still works. |

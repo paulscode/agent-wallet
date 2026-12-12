@@ -37,8 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removes leftover ones), the Liquid banners and recovery buttons, and
   the `liquid=9052` Tor listener. `start.sh` removes `liquid=9052` from an
   existing `.env`, and the wallet ignores it (with one log line) if it is
-  still listed. An `ANONYMIZE_LIQUID_SEED_FERNET` you already have is left
-  in place; nothing uses it. The database upgrade moves any session left in
+  still listed. On Docker, an `ANONYMIZE_LIQUID_SEED_FERNET` already in
+  your `.env` is left there; nothing uses it. On StartOS, the update to
+  0.5.0:0 deletes the stored Liquid seed, which nothing used (the wallet
+  never held any L-BTC). The database upgrade moves any session left in
   the Liquid step to failed (none are expected) and drops the Liquid
   columns and table; `scripts/check_liquid_sessions.py` lists what it would
   touch, so you can check before upgrading.
@@ -65,7 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rather than a different one.
   A lockup the chain backend once reported empty is checked again after
   six hours. The refund without the provider is refused when your LND
-  shows the swap's invoice paid, since the lockup is then the provider's.
+  shows the swap's invoice paid, since the lockup is then the provider's,
+  and when LND cannot say. An invoice your LND no longer has whose expiry
+  has passed counts as never paid (LND never deletes a paid invoice), so
+  that refund is no longer refused for good. A refund recorded by 0.4.x
+  (which did not record the lockup transaction it spent) counts only for
+  the swap's own lockup, so a second deposit to the same address can
+  still be refunded.
 
 ### Changed
 
@@ -103,10 +111,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (testnet, regtest, your own backend) is kept as `LEGACY_BOLTZ_API_URL`,
   and so are your own `BOLTZ_ONION_URL`, `BOLTZ_REVERSE_ONION_URL` and
   `BOLTZ_SUBMARINE_ONION_URL` (as `LEGACY_BOLTZ_*`), so the database
-  upgrade records those addresses on the swaps made with them. Your old
-  onion is recorded on the wallet's own swaps only if they went through
-  Tor (`BOLTZ_USE_TOR` not false and `LND_TOR_PROXY` set, as 0.4.21
-  needed both); otherwise they get the clearnet address. Reconfigure
+  upgrade records those addresses on the swaps made with them. The
+  wallet's own swaps get the address 0.4.21 really sent them to: when it
+  used Tor for swaps (`BOLTZ_USE_TOR` not false and `LND_TOR_PROXY` set),
+  your old onion, else Boltz's onion, whatever `BOLTZ_API_URL` said;
+  without Tor, your old `BOLTZ_API_URL`, else Boltz's clearnet address.
+  The Docker `migrate` service now gets `LND_TOR_PROXY` so it can tell.
+  Reconfigure
   in `start.sh` keeps `SWAP_PROVIDERS_OVERRIDE`, the fee ceilings and these
   `LEGACY_BOLTZ_*` lines. An override that contains a `'` is written back
   double-quoted (with `\` and `"` escaped) instead of unquoted, where a
@@ -124,17 +135,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finite, non-negative number. The provider for an amount is the first
   enabled one whose live limits fit it and whose fees pass the ceilings.
   The swap dialogs (Cold Storage, Add receive capacity, Open inbound) ask
-  for a quote for the amount typed, show that provider and its total fee,
-  and send that total with the swap: the wallet then fails over only to a
-  provider charging no more, and refuses, before paying, a created swap
-  whose charge is above it. The charge is what the swap service keeps:
-  its percentage fee plus the lockup miner fee (the invoice less what it
-  locks up on-chain). The fee of our own claim transaction, paid from the
-  locked-up coins, is separate and not bound by it (the total shown
-  includes the service's estimate of it), and so are Lightning routing
-  fees. The REST API has the same quote
-  (`GET /v1/cold-storage/fees?amount_sats=N`) and bound
-  (`max_total_fee_sats`). A quote that fails is asked for again every
+  for a quote for the amount typed, show that provider, its fee (the
+  percentage fee and its lockup miner fee) and, as a separate line, the
+  wallet's own estimate of its claim transaction ("Your claim transaction
+  (estimate)"), which is paid from the locked-up coins. The total shown
+  is the two together. The dialog sends that total and the claim estimate
+  with the swap: the wallet then fails over only to a provider charging
+  no more, and refuses, before paying, a created swap whose charge is
+  above the total less the claim estimate. The charge is what the swap
+  service keeps: the invoice less what it locks up on-chain. Before, the
+  total shown included the service's declared claim fee, so a service
+  could deduct that too while the wallet paid its real claim fee on top.
+  Lightning routing fees are not bound by it. The REST API has the same
+  quote (`GET /v1/cold-storage/fees?amount_sats=N`, now with
+  `provider_fee_sats` and `claim_fee_estimate_sats`) and bound
+  (`max_total_fee_sats`, with an optional `claim_fee_estimate_sats`;
+  without it the wallet's current estimate is taken off). A quote that fails is asked for again every
   15 seconds while the dialog is open, and a "retry" link next to the
   error asks at once. When no provider qualifies, the swap is refused
   with the reason (the limits, or the fee shown). A swap refused because
@@ -143,11 +159,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asks for a fresh quote), and one refused because the chain tip could
   not be read says so, instead of "Swap service error". The channel
   bootstrap and seed swaps, which nobody sees a fee for, are bound to
-  1.5 times the planner's own estimate for the amount (the highest
-  percentage fee among the providers plus both on-chain legs at the high
-  feerate, at least 1,500 sats for those), never above the ceilings, so
-  a provider declaring a large miner fee cannot take a big share of a
-  small drain. When the swap limits cannot be loaded, the swap dialogs
+  1.5 times an estimate for the amount: the percentage fee of the
+  provider quoted for it, at most `SWAP_MAX_FEE_PERCENT`, plus both
+  on-chain legs at the chain backend's fastest feerate (clamped to the
+  wallet's feerate bounds, at least 1,500 sats), that miner part on its
+  own at most `SWAP_MAX_MINER_FEE_SATS`, so a provider declaring a large
+  miner fee cannot take a big share of a small drain. When the swap limits cannot be loaded, the swap dialogs
   ask again every 15 seconds (with a "retry" link) instead of staying
   blocked until reopened, and no fee quote is asked for an amount outside
   the limits. `SWAP_MAX_FEE_PERCENT`
@@ -228,9 +245,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then replace (RBF) its lockup. The wallet's claim (withdrawals, "Add
   receive capacity", channel bootstrap) and Anonymize's now wait until the
   wallet's chain backend shows the lockup output in a block. The swap
-  stays in its claiming step meanwhile, without an error. The fallback
-  claim without the provider does not wait. Reverse swaps are accepted
-  only with at least 24 blocks to their timeout, which leaves room for it.
+  stays in its claiming step meanwhile, without an error. The claim
+  without the provider (script path) waits the same way, for the full
+  amount with a confirmation, unless your LND shows the swap's payment
+  succeeded: the provider then has the preimage, and whatever is in the
+  lockup is claimed at once. Reverse swaps are accepted only with at least
+  24 blocks to their timeout, which leaves room for it.
 - **Channel bootstrap: "no swap service is answering".** While no swap
   service answers, a bootstrap round (or the next round) says so after a
   while, instead of saying the wait can happen when fees are low.
@@ -244,6 +264,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A swap service that takes the preimage and will not co-sign can no
+  longer keep your swap's sats.** A reverse swap (withdrawal to cold
+  storage, "Add receive capacity", channel bootstrap) is claimed with a
+  request that hands the swap service the preimage before it co-signs.
+  A service could then refuse, settle your Lightning payment with the
+  preimage, and wait to take its lockup back at the timeout; the wallet
+  kept asking it to co-sign, and then believed its status. Now:
+  - The cooperative claim is asked for only with at least
+    `BOLTZ_CLAIM_MIN_BLOCKS_LEFT` blocks (new setting, default 12, 1 to
+    144) left before the swap's timeout. Closer than that the wallet
+    claims by the script path (preimage and its own key, no service).
+    At or past the timeout with the preimage never sent, it does not
+    claim, and the payment comes back.
+  - The wallet records the cooperative claim request before sending it.
+    If that does not give it its claim, the script-path claim runs at
+    once and on every later check while the lockup is unspent, also when
+    the service stops answering, and the manual "Retry cooperative
+    claim" does the same.
+  - "Settled" from the service completes a swap only when the wallet's
+    own claim spent the lockup (a claim whose txid was not saved is found
+    at the destination address). An unspent lockup is claimed; one spent
+    by anything else fails the swap with "The swap service took your
+    Lightning payment ..." and a new `swap_provider_kept_payment` alert
+    (in the default `ALERT_WEBHOOK_EVENTS`; add it to yours).
+  - "Refunded" from the service is checked against your LND (the payment
+    by its hash): failed means the swap is refunded and says your payment
+    came back; succeeded means the service had the preimage and took the
+    payment, and the swap fails with the same message and alert unless
+    the lockup can still be claimed; still pending, the wallet waits.
+  - The recovery panel says "Claiming without the swap service" while
+    that claim runs, "The swap service kept your payment" for the
+    failure, and no longer says the funds were delivered for a swap
+    completed on the service's word alone.
+- **Anonymize swaps obey the swap fee ceilings.** `SWAP_MAX_FEE_PERCENT`
+  and `SWAP_MAX_MINER_FEE_SATS` now bound both Anonymize legs, as they
+  bound every other swap: a provider whose fees are above them is not
+  picked, and a created swap that charges more is refused before it is
+  paid or funded (a submarine invoice whose amount cannot be read is
+  refused too). `ANONYMIZE_REVERSE_MAX_TOTAL_FEE_PCT` still applies on
+  top.
+- **Anonymize on-chain amounts need a random leg assignment.** An
+  on-chain amount size is offered only when two enabled providers can
+  each take either leg for it, and which of them sees the destination is
+  picked at random. Before, a provider whose submarine limits left out
+  an amount always got the reverse leg for it, the one that sees the
+  destination.
+- **Anonymize refunds while Anonymize is unavailable.** The refund sweep
+  then also refunds sessions still in progress whose submarine lockup
+  has timed out with our invoice unpaid, with the same checks.
+  `scripts/recover_submarine_swap.py` lists Anonymize submarine swaps
+  and refunds them through the same checks and the provider recorded for
+  the session. The Anonymize refund address is recorded before signing,
+  so a retry pays the same address instead of a new one each time.
 - **A timed-out Anonymize swap lockup can be refunded.** Since 0.4.20 the
   wallet recorded only the txid of the on-chain transaction that funds an
   Anonymize submarine swap, and every refund needs the whole transaction,

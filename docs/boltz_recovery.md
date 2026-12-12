@@ -109,6 +109,21 @@ stuck for more than 30 minutes the banner offers
   also fails repeatedly, see §4.
 - **Funds:** Safe.
 
+### `claiming_without_provider`
+
+A cooperative claim request went to the provider (it carries the
+preimage) and did not give the wallet its claim, or, for a swap from
+before 0.5.0, a claim attempt failed. The provider may hold the
+preimage and could take your Lightning payment, so the wallet now claims
+the lockup by the script path, without the provider, on every tick while
+the lockup is unspent, also when the provider stops answering.
+
+- **What you do:** Nothing, or click **Unilateral claim** to try at
+  once. The banner shows the last attempt's error.
+- **Funds:** Claimed to your destination once the claim confirms. If the
+  provider refunds the lockup first, the swap ends as
+  `provider_kept_payment` below.
+
 ### `timeout_warning` / `timeout_imminent` / `timeout_passed`
 
 The on-chain timeout block is approaching or has passed.
@@ -137,18 +152,35 @@ count; the recovery surface only flags this as actionable if
 ### `refunded`
 
 The provider reclaimed the on-chain lockup via the timeout-script path.
-For reverse swaps this means the on-chain leg never completed and
-your Lightning HTLC will be cancelled, and your Lightning sats stay
-in your channel balance. For submarine swaps this is the
-expected terminal state of the unilateral refund flow.
+For a reverse swap the wallet marks it refunded only once your LND shows
+the Lightning payment failed back (or was never made), and the banner
+says which. While the payment is still pending the swap stays open and
+the wallet keeps checking. For submarine swaps this is the expected
+terminal state of the unilateral refund flow.
 
 - **What you do:** Nothing. The banner is purely informational.
-- **Funds:** Safe.
+- **Funds:** Back in your channel balance.
+
+### `provider_kept_payment`
+
+Reverse swap only. Your LND shows the Lightning payment succeeded (the
+provider had the preimage), but the lockup was spent by something that
+is not the wallet's claim: the provider refunded it to itself, or
+reported the payment settled while the lockup went elsewhere. The
+wallet raises a `swap_provider_kept_payment` alert.
+
+- **What you do:** Check the lockup transaction on a block explorer. If
+  a transaction paying your destination for this swap does show up, the
+  funds arrived. Otherwise the provider took the swap's sats; stop using
+  it.
+- **Funds:** Lost to the provider, unless the check above finds them.
 
 ### `failed` / `cancelled` / `completed`
 
 Terminal states. No banner is shown (other than the standard swap
-row status).
+row status). A reverse swap completes only when the wallet's own claim
+spent the lockup; the provider reporting the payment settled is not
+enough.
 
 ---
 
