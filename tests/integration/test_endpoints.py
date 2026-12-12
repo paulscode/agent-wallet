@@ -1494,8 +1494,11 @@ class TestSecurityHeaders:
         assert resp.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_no_hsts_by_default(self, client: AsyncClient):
-        """HSTS header absent when enable_hsts is False (default)."""
+    async def test_no_hsts_when_disabled(self, client: AsyncClient, monkeypatch):
+        """HSTS header absent when enable_hsts is False (it is on by default)."""
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "enable_hsts", False)
         resp = await client.get("/health")
         assert "Strict-Transport-Security" not in resp.headers
 

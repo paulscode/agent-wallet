@@ -186,6 +186,10 @@ def test_anonymize_tor_distinct_returns_false_on_listener_collision(monkeypatch)
 
 
 def test_run_anonymize_startup_gates_returns_status(monkeypatch) -> None:
+    # Startup refuses to run without a quote-cache signing key.
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setattr(settings, "anonymize_quote_cache_signing_key_fernet", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "anonymize_require_tor", True)
     monkeypatch.setattr(settings, "anonymize_enforce_onion_only_egress", True)
     monkeypatch.setattr(settings, "boltz_submarine_api_url", "")

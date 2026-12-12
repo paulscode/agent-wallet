@@ -44,6 +44,15 @@ def _force_mempool_only(monkeypatch):
     monkeypatch.setattr(settings, "chain_backend", "mempool")
 
 
+@pytest.fixture
+def _no_dns(monkeypatch):
+    """The client's host guard and IP pinning resolve mempool.space; tests do
+    not reach the network, so answer both with a fixed public address. (The
+    SSRF guard tests keep the real resolver path.)"""
+    monkeypatch.setattr("app.core.net_guard.host_resolves_to_blocked", lambda host: False)
+    monkeypatch.setattr("app.core.net_guard.resolve_pinned_ip", lambda host, port=None, **_: "203.0.113.7")
+
+
 def _make_response(status_code: int, json_data: dict) -> httpx.Response:
     """Create an httpx.Response with a fake request set (needed for raise_for_status)."""
     request = httpx.Request("GET", "https://mempool.space/api/v1/fees/recommended")
@@ -51,6 +60,7 @@ def _make_response(status_code: int, json_data: dict) -> httpx.Response:
     return response
 
 
+@pytest.mark.usefixtures("_no_dns")
 class TestMempoolFeeService:
     """Tests for MempoolFeeService."""
 
@@ -492,6 +502,7 @@ class TestMempoolStats:
         assert result is None
 
 
+@pytest.mark.usefixtures("_no_dns")
 class TestBlockHeight:
     """Tests for block height and block lookup."""
 

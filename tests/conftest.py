@@ -13,6 +13,57 @@ import warnings
 from typing import AsyncGenerator
 from uuid import uuid4
 
+# Tests run against code defaults plus what each test sets, never a
+# developer's .env: set before anything imports app.core.config.
+os.environ["AGENT_WALLET_NO_DOTENV"] = "1"
+
+# No test reaches the internet: name lookups and connections to anything but
+# this machine fail at once. (A test that did reach out stalled on DNS, or
+# left a socket that failed a later test with an unraisable ResourceWarning.)
+import ipaddress as _ipaddress  # noqa: E402
+import socket as _socket  # noqa: E402
+
+_real_getaddrinfo = _socket.getaddrinfo
+_real_connect = _socket.socket.connect
+_real_connect_ex = _socket.socket.connect_ex
+
+
+def _is_local_host(host: object) -> bool:
+    if host in (None, "", "localhost") or (isinstance(host, str) and host.endswith(".localhost")):
+        return True
+    try:
+        addr = _ipaddress.ip_address(str(host).split("%")[0])
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_unspecified
+
+
+def _local_only_getaddrinfo(host, *args, **kwargs):  # type: ignore[no-untyped-def]
+    if not _is_local_host(host):
+        raise _socket.gaierror(_socket.EAI_NONAME, f"tests do not reach the network ({host!r})")
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+def _check_address(sock: _socket.socket, address: object) -> None:
+    if sock.family in (_socket.AF_INET, _socket.AF_INET6) and isinstance(address, tuple):
+        if not _is_local_host(address[0]):
+            raise ConnectionRefusedError(f"tests do not reach the network ({address[0]!r})")
+
+
+def _local_only_connect(self, address):  # type: ignore[no-untyped-def]
+    _check_address(self, address)
+    return _real_connect(self, address)
+
+
+def _local_only_connect_ex(self, address):  # type: ignore[no-untyped-def]
+    _check_address(self, address)
+    return _real_connect_ex(self, address)
+
+
+_socket.getaddrinfo = _local_only_getaddrinfo
+_socket.socket.connect = _local_only_connect  # type: ignore[method-assign]
+_socket.socket.connect_ex = _local_only_connect_ex  # type: ignore[method-assign]
+
 # ─── Warning filters that survive into interpreter shutdown ──────────
 #
 # wallycore (SWIG-wrapped libwally) emits this at Python 3.12+

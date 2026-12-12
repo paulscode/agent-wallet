@@ -9,6 +9,7 @@ The .env file is loaded by pydantic-settings and must never be committed.
 import base64
 import json
 import logging
+import os
 import warnings
 from typing import Literal
 
@@ -1203,7 +1204,10 @@ class Settings(BaseSettings):
     anonymize_circuit_rebuild_burst: int = 3
     anonymize_circuit_rebuild_aggregate_tokens_per_hour: int = 18
     anonymize_operator_degrade_autoclear_s: int = 7 * 24 * 3600
-    anonymize_registry_release_key_fingerprints: str = ""
+    # Paul's release key, which signs operators.json and clock_skew_sources.json.
+    # Every deployment sets it too; the default keeps a run without that env
+    # (tests, a hand-run container) from failing the registry check.
+    anonymize_registry_release_key_fingerprints: str = "FF76D4843EBD7FA06D92DC0CB8AB7B8E7E280E1A"
     anonymize_claim_feerate_probe_retry_delay_s: int = 5
     anonymize_feerate_probe_failure_health_threshold: float = 0.05
     anonymize_reuse_check_allow_coarse_identity: bool = False
@@ -1890,7 +1894,9 @@ class Settings(BaseSettings):
         return host.endswith(".onion")
 
     model_config = {
-        "env_file": ".env",
+        # AGENT_WALLET_NO_DOTENV=1 skips .env (the test suite sets it, so tests
+        # see code defaults plus what they set, not a developer's .env).
+        "env_file": None if os.environ.get("AGENT_WALLET_NO_DOTENV") == "1" else ".env",
         "env_file_encoding": "utf-8",
         "case_sensitive": False,
         "extra": "ignore",

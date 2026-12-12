@@ -22,6 +22,16 @@ from app.services.tor_prewarm import (
     prewarm_known_onions,
 )
 
+
+@pytest.fixture(autouse=True)
+def _tor_proxy_configured(monkeypatch):
+    """Prewarming only runs with a Tor proxy configured; set one, rather than
+    depend on a developer's .env. Tests of the no-proxy case override it."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "lnd_tor_proxy", "socks5://127.0.0.1:9050")
+
+
 # ── URL collection ────────────────────────────────────────────────
 
 

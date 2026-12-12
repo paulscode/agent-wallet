@@ -430,6 +430,10 @@ def test_startup_gates_call_liquid_asserts(monkeypatch) -> None:
 def test_startup_gates_noop_when_liquid_disabled(monkeypatch) -> None:
     """When Liquid is disabled, the Liquid gates pass silently even
     with no seed / no asset-id config."""
+    # Startup refuses to run without a quote-cache signing key.
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setattr(settings, "anonymize_quote_cache_signing_key_fernet", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "anonymize_liquid_enabled", False)
     monkeypatch.setattr(settings, "anonymize_liquid_seed_fernet", "")
     monkeypatch.setattr(settings, "anonymize_liquid_btc_asset_id", "")
