@@ -573,17 +573,12 @@ async def _step_refund(
     broadcast_result, broadcast_err = await deps.chain_broadcast_tx(
         refund_tx_hex,
     )
-    if broadcast_err is not None:
+    if broadcast_err is not None and not refund_already_broadcast(str(broadcast_err)):
         return SubmarineHopOutcome(
             kind="error",
             detail=f"refund_broadcast:{broadcast_err}",
         )
 
-    # Label the refund-tx output as
-    # ``auto:anonymize-refund`` so the wallet's coin selector
-    # excludes it from non-anonymize flows. The refund tx has a
-    # single output sending back to the wallet's change address;
-    # outpoint format ``<refund_txid>:0``.
     refund_txid: str | None = None
     if isinstance(broadcast_result, str):
         refund_txid = broadcast_result
@@ -593,43 +588,8 @@ async def _step_refund(
     if refund_txid and not (session.pipeline_json or {}).get("submarine_refund_txid"):
         # So the refund sweep can follow it to confirmation.
         session.pipeline_json = {**(session.pipeline_json or {}), "submarine_refund_txid": refund_txid}
-
-    from ..coin_control import (
-        apply_refund_lockdown_label,
-        refund_lockdown_enabled,
-    )
-
-    if refund_txid and refund_lockdown_enabled():
-        try:
-            await apply_refund_lockdown_label(
-                db,
-                outpoint=f"{refund_txid}:0",
-                reason="timeout",
-                spent_txid=None,
-            )
-            # Emit the ``anonymize_refund_locked`` event.
-            from app.models.anonymize_session import (
-                AnonymizeSessionEvent,
-            )
-
-            db.add(
-                AnonymizeSessionEvent(
-                    session_id=session.id,
-                    ts=datetime.now(timezone.utc),
-                    kind="anonymize_refund_locked",
-                    detail_json={
-                        "outpoint": f"{refund_txid}:0",
-                        "reason": "timeout",
-                    },
-                )
-            )
-            await db.flush()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "submarine hop %s: refund lockdown label write failed: %s",
-                session.id,
-                exc,
-            )
+    if refund_txid:
+        await label_refund_output(db, session, refund_txid)
 
     await record_hop_attempt_completed(
         db,
@@ -637,6 +597,61 @@ async def _step_refund(
         detail={"refund_broadcast": True, "refund_txid": refund_txid or ""},
     )
     return SubmarineHopOutcome(kind="refund_broadcast", detail=str(swap_id))
+
+
+def refund_already_broadcast(error: str) -> bool:
+    """A re-send the node turned down because it already has the tx (the
+    first broadcast went out but its answer was lost)."""
+    lowered = error.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "txn-already-in-mempool",
+            "txn-already-known",
+            "already in block chain",
+            "already have transaction",
+        )
+    )
+
+
+def refund_inputs_gone(error: str) -> bool:
+    """A refund that can never confirm: its lockup input is spent or unknown."""
+    lowered = error.lower()
+    return any(
+        marker in lowered for marker in ("missingorspent", "missing-inputs", "missing inputs", "txn-mempool-conflict")
+    )
+
+
+async def label_refund_output(db: AsyncSession, session: AnonymizeSession, refund_txid: str) -> None:
+    """Label the refund's output ``auto:anonymize-refund`` (once), so the
+    wallet's coin selector keeps it out of non-Anonymize spends. The refund
+    pays a single output back to the wallet: ``<refund_txid>:0``."""
+    from app.models.utxo_label import UtxoLabel
+
+    from ..coin_control import apply_refund_lockdown_label, refund_lockdown_enabled
+
+    if not refund_lockdown_enabled():
+        return
+    try:
+        existing = (
+            await db.execute(
+                select(UtxoLabel.id).where(UtxoLabel.txid == refund_txid.lower()).where(UtxoLabel.vout == 0)
+            )
+        ).first()
+        if existing is not None:
+            return
+        await apply_refund_lockdown_label(db, outpoint=f"{refund_txid}:0", reason="timeout", spent_txid=None)
+        db.add(
+            AnonymizeSessionEvent(
+                session_id=session.id,
+                ts=datetime.now(timezone.utc),
+                kind="anonymize_refund_locked",
+                detail_json={"outpoint": f"{refund_txid}:0", "reason": "timeout"},
+            )
+        )
+        await db.flush()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("submarine hop %s: refund lockdown label write failed: %s", session.id, exc)
 
 
 __all__ = [

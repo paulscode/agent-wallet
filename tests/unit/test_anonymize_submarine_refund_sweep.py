@@ -16,6 +16,7 @@ from app.services.anonymize import service as anon_service
 from app.services.anonymize.hops.submarine import SubmarineHopDeps
 
 TIMEOUT = 900_100
+FUNDING_TXID = "fa" * 32
 
 
 def _row(status: str, *, swap_status: str = "transaction.mempool") -> AnonymizeSession:
@@ -31,6 +32,7 @@ def _row(status: str, *, swap_status: str = "transaction.mempool") -> AnonymizeS
             "submarine_invoice": "lnbcrt1invoice",
             "submarine_timeout_block_height": TIMEOUT,
             "submarine_funding_tx_hex": "0200funding",
+            "submarine_funding_txid": FUNDING_TXID,
             "submarine_swap_status": swap_status,
         },
         quote_hmac=b"x" * 32,
@@ -46,7 +48,15 @@ def _row(status: str, *, swap_status: str = "transaction.mempool") -> AnonymizeS
 def harness(db_engine, monkeypatch):
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     monkeypatch.setattr("app.core.database.get_session_maker", lambda: factory)
-    state = {"tip": TIMEOUT, "invoice_state": "OPEN", "refund_seen": True, "refund_confs": 0, "resent": []}
+    state = {
+        "tip": TIMEOUT,
+        "invoice_state": "OPEN",
+        "refund_seen": True,
+        "refund_confs": 0,
+        "funding_seen": True,
+        "resent": [],
+        "resend_error": None,
+    }
     refund = AsyncMock(return_value=("0200refund", None))
     broadcast = AsyncMock(return_value=("ab" * 32, None))
     deps = SubmarineHopDeps(
@@ -65,6 +75,8 @@ def harness(db_engine, monkeypatch):
     monkeypatch.setattr(chain_egress, "get_anonymize_tip_height", _tip)
 
     async def _confs(txid, **_):
+        if txid == FUNDING_TXID:
+            return {"txid": txid, "seen": state["funding_seen"], "confirmed": True, "confirmations": 6}, None
         return {
             "txid": txid,
             "seen": state["refund_seen"],
@@ -75,6 +87,8 @@ def harness(db_engine, monkeypatch):
 
     async def _resend(tx_hex, **_):
         state["resent"].append(tx_hex)
+        if state["resend_error"]:
+            return None, state["resend_error"]
         return "cd" * 32, None
 
     monkeypatch.setattr(chain_egress, "get_anonymize_tx_confirmations", _confs)
@@ -197,3 +211,94 @@ async def test_a_confirmed_refund_is_marked_and_left_alone(harness, db_engine) -
         got = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == row.id))).scalar_one()
     assert got.pipeline_json["submarine_refund_confirmed"] is True
     assert got.pipeline_json["submarine_refund_tx_hex"] == "0200refund"
+
+
+@pytest.mark.asyncio
+async def test_no_refund_when_the_funding_never_reached_the_chain(harness) -> None:
+    state, refund, _broadcast, add = harness
+    state["funding_seen"] = False
+    await add(_row(AnonymizeStatus.FAILED.value))
+
+    await anon_service._submarine_refund_sweep_run()
+
+    refund.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refund_the_hop_completed_before_refunds_were_stored_is_not_repeated(harness, db_engine) -> None:
+    """Sessions refunded by an older version have no stored refund; their
+    completed refund attempt keeps them out of the sweep."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    _state, refund, _broadcast, add = harness
+    row = _row(AnonymizeStatus.FAILED.value)
+    await add(row)
+    await anon_service._submarine_refund_sweep_run()
+    async with async_sessionmaker(db_engine)() as db:
+        got = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == row.id))).scalar_one()
+        got.pipeline_json = {
+            k: v for k, v in got.pipeline_json.items() if k not in ("submarine_refund_tx_hex", "submarine_refund_txid")
+        }
+        await db.commit()
+
+    await anon_service._submarine_refund_sweep_run()
+
+    refund.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_refund_that_can_never_confirm_stops_being_resent(harness, db_engine) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    state, _refund, _broadcast, add = harness
+    row = _row(AnonymizeStatus.FAILED.value)
+    await add(row)
+    await anon_service._submarine_refund_sweep_run()
+    state["refund_seen"] = False
+    state["resend_error"] = "sendrawtransaction RPC error: bad-txns-inputs-missingorspent"
+    await anon_service._submarine_refund_sweep_run()
+    await anon_service._submarine_refund_sweep_run()
+
+    assert state["resent"] == ["0200refund"]
+    async with async_sessionmaker(db_engine)() as db:
+        got = (await db.execute(select(AnonymizeSession).where(AnonymizeSession.id == row.id))).scalar_one()
+    assert "missingorspent" in got.pipeline_json["submarine_refund_abandoned"]
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_refund_output_is_kept_out_of_normal_spends(harness, db_engine, monkeypatch) -> None:
+    """The hop labels the refund output only after a broadcast it saw
+    succeed; the sweep labels it on confirmation as well (once)."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.models.utxo_label import UtxoLabel
+
+    monkeypatch.setattr("app.services.anonymize.coin_control.refund_lockdown_enabled", lambda: True)
+    state, refund, broadcast, add = harness
+    signed = (
+        "02000000" + "01" + "11" * 32 + "00000000" + "00" + "fdffffff" + "01" + "e803000000000000" + "0151" + "00000000"
+    )
+    refund.return_value = (signed, None)
+    broadcast.return_value = (None, "tor timeout")  # the answer is lost
+    await add(_row(AnonymizeStatus.FAILED.value))
+    await anon_service._submarine_refund_sweep_run()
+    state["refund_confs"] = 3
+    for _ in range(2):
+        await anon_service._submarine_refund_sweep_run()
+
+    async with async_sessionmaker(db_engine)() as db:
+        labels = (await db.execute(select(UtxoLabel))).scalars().all()
+    assert len(labels) == 1 and labels[0].vout == 0
+
+
+def test_resend_answers_are_read_correctly() -> None:
+    from app.services.anonymize.hops.submarine import refund_already_broadcast, refund_inputs_gone
+
+    assert refund_already_broadcast('{"code":-27,"message":"Transaction already in block chain"}')
+    assert refund_already_broadcast("txn-already-in-mempool")
+    assert not refund_already_broadcast("bad-txns-inputs-missingorspent")
+    assert refund_inputs_gone("bad-txns-inputs-missingorspent")
+    assert not refund_inputs_gone("connection reset")

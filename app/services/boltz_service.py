@@ -1603,7 +1603,7 @@ class BoltzSwapService:
         # is gone (Boltz refunded it), that would show Boltz our preimage
         # for nothing while our payment may still be in flight. If the chain
         # cannot be asked, go ahead: this is the last-resort path.
-        lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex)
+        lockup_problem = await self._reverse_lockup_problem(swap, lockup_hex, require_full_amount=False)
         if lockup_problem and not lockup_problem.startswith(_LOCKUP_UNCHECKED):
             return None, lockup_problem
 
@@ -1695,7 +1695,9 @@ class BoltzSwapService:
             return chain_hex, None
         return None, f"lockup tx unavailable from Boltz ({err}) and from the chain ({chain_err})"
 
-    async def _reverse_lockup_problem(self, swap: BoltzSwap, lockup_hex: Optional[str]) -> Optional[str]:
+    async def _reverse_lockup_problem(
+        self, swap: BoltzSwap, lockup_hex: Optional[str], *, require_full_amount: bool = True
+    ) -> Optional[str]:
         """Why the wallet must not reveal this swap's preimage yet, or ``None``.
 
         A cooperative claim hands Boltz our preimage, which lets it settle
@@ -1706,7 +1708,9 @@ class BoltzSwapService:
         already-spent lockup fails here, and the swap waits; if Boltz never
         locks up properly, our payment fails back at the timeout. A result
         starting with ``_LOCKUP_UNCHECKED`` means the chain could not be
-        asked.
+        asked. ``require_full_amount=False`` (the fallback claim) accepts any
+        unspent value: by then our payment may already be settled, and what
+        is in the lockup is better claimed than left.
         """
         address = swap.boltz_lockup_address
         if not address:
@@ -1724,7 +1728,7 @@ class BoltzSwapService:
                 txid = compute_txid_from_hex(lockup_hex)
             except Exception as exc:  # noqa: BLE001
                 return f"lockup transaction does not parse: {exc}"
-        expected = max(1, int(swap.onchain_amount_sats or 0))
+        expected = max(1, int(swap.onchain_amount_sats or 0)) if require_full_amount else 1
         for utxo in utxos:
             if txid is not None and str(utxo.get("txid") or "") != txid:
                 continue

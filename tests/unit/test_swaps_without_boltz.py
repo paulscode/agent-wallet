@@ -565,3 +565,19 @@ def test_a_skipped_swap_is_not_retried(monkeypatch):
     retry = MagicMock(side_effect=AssertionError("a skipped swap must not be retried"))
     monkeypatch.setattr(task, "retry", retry)
     assert task.run("00000000-0000-0000-0000-000000000001") == {"status": "skipped"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_chain_lookups
+async def test_the_fallback_claim_takes_a_short_lockup_but_not_a_spent_one():
+    """By the fallback claim our payment may be settled already: what is in
+    the lockup is better claimed than left. A spent lockup is still refused."""
+    svc = BoltzSwapService()
+    swap = _row(boltz_lockup_address="bcrt1plockup", onchain_amount_sats=99_000)
+    fee_svc = MagicMock()
+    with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
+        fee_svc.get_address_utxos = AsyncMock(return_value=([{"txid": _lockup_txid(), "value_sats": 70_000}], None))
+        assert await svc._reverse_lockup_problem(swap, _LOCKUP_HEX, require_full_amount=False) is None
+        assert await svc._reverse_lockup_problem(swap, _LOCKUP_HEX) is not None
+        fee_svc.get_address_utxos = AsyncMock(return_value=([], None))
+        assert "no unspent lockup" in await svc._reverse_lockup_problem(swap, _LOCKUP_HEX, require_full_amount=False)

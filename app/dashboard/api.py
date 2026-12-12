@@ -2982,12 +2982,20 @@ async def cold_storage_swaps(
     db: AsyncSession = Depends(get_db),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> list[dict[str, Any]]:
+    from sqlalchemy import or_
+
     from app.models.boltz_swap import BoltzSwap
+    from app.services.boltz_service import MANAGED_BY_EXTERNAL_PAYER
 
     # Swaps another feature drives (Anonymize, submarine swaps) have their own
-    # views; listed here they would sit at "created" forever.
+    # views; listed here they would sit at "created" forever. Swaps someone
+    # else pays (Braiins external Lightning) stay listed: their manual claim
+    # recovery is reached from here.
     result = await db.execute(
-        select(BoltzSwap).where(BoltzSwap.managed_by.is_(None)).order_by(BoltzSwap.created_at.desc()).limit(limit)
+        select(BoltzSwap)
+        .where(or_(BoltzSwap.managed_by.is_(None), BoltzSwap.managed_by == MANAGED_BY_EXTERNAL_PAYER))
+        .order_by(BoltzSwap.created_at.desc())
+        .limit(limit)
     )
     swaps = result.scalars().all()
     return [

@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passes, and a session that was given up on while its funds sat in the
   lockup is refunded once the timeout passes too, unless the operator had
   already paid you. A refund is signed once and that same transaction is
-  sent again until it confirms.
+  sent again until it confirms (or until its lockup is spent elsewhere), and
+  its output is kept out of ordinary spends like any Anonymize refund.
 - **Anonymize's claims stay on Anonymize's own connections.** The claim used the
   wallet's Boltz address and Tor circuit instead of the session's operator,
   and the claim script broadcast it at once, before the hop's checks and
@@ -75,12 +76,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its word: a service could report a lockup that pays less than agreed, or
   one that never reached the chain, and be paid for it. Now the wallet's
   own chain backend must show the lockup unspent, at the swap's address,
-  for at least the agreed amount, before any cooperative claim (Anonymize
-  checks the same through its own chain connection, by transaction id, and
-  also requires enough blocks left before the timeout). If the lockup never
-  checks out, nothing is revealed and your payment fails back at the
-  timeout. The fallback claim also no longer runs once the chain shows the
-  lockup already spent.
+  for at least the agreed amount, before any cooperative claim. Anonymize
+  checks, through its own chain connection and by transaction id only, that
+  the lockup pays the agreed amount and that the chain knows it, and it
+  requires enough blocks left before the timeout. If the lockup never checks
+  out, nothing is revealed and your payment fails back at the timeout. The
+  fallback claim no longer runs once the chain shows the lockup already
+  spent; a short lockup it still claims, since by then your payment may be
+  settled.
 - **A swap's timeout is checked when it is created, before the wallet pays
   or funds it.** A reverse swap must leave at least
   `BOLTZ_REVERSE_MIN_TIMEOUT_BLOCKS` (24) blocks to claim in; a submarine
