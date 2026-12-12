@@ -86,6 +86,31 @@ def sample_jittered_poll_sleep_s(
 
 HopStepFn = Callable[[AsyncSession, AnonymizeSession], Awaitable[Any]]
 
+# Reconciliation reason when a hop step returns the same error tick after
+# tick (see ``make_per_session_loop_run_fn``).
+HOP_ERROR_REPEATED_REASON = "hop_error_repeated"
+
+# Hop errors that are not counted toward the bounded-retry limit: the steps
+# that watch, claim or refund a swap whose funds are already committed.
+# Parking such a session in reconciliation (where no hop runs) could let a
+# claim or refund deadline pass, so they keep polling as before.
+_FUNDS_COMMITTED_ERROR_PREFIXES = (
+    "poll_status:",
+    "claim_",
+    "self_broadcast:",
+    "refund_",
+    "envelope_policy_violation:",
+    "feerate_outlier:",
+    "submarine_funding_in_doubt",
+    "pay_invoice_will_retry",
+)
+
+
+def counts_toward_retry_limit(detail: str) -> bool:
+    """Whether a repeated hop error ``detail`` counts toward the bounded
+    retry limit (everything except the funds-committed steps)."""
+    return not detail.startswith(_FUNDS_COMMITTED_ERROR_PREFIXES)
+
 
 async def _noop_hop_step(_db: AsyncSession, _session: AnonymizeSession) -> None:
     """Default hop-step fn — does nothing. Production wires the
@@ -132,9 +157,16 @@ def make_per_session_loop_run_fn(
         2,
         int(settings.anonymize_health_flip_threshold) * 3,
     )
+    # The same hop error on consecutive ticks. A tick whose hop step
+    # returns an error still commits, so it does not count as a failure
+    # above; without this a persistent error (a swap create the provider
+    # always refuses) was retried every tick forever. Reaching the
+    # threshold routes the session to reconciliation.
+    last_hop_error: str | None = None
+    repeated_hop_errors = 0
 
     async def _run() -> None:
-        nonlocal consecutive_failures
+        nonlocal consecutive_failures, last_hop_error, repeated_hop_errors
         while True:
             try:
                 async with session_factory() as db:
@@ -176,8 +208,15 @@ def make_per_session_loop_run_fn(
                             _detail,
                         )
                         sess.last_error = _detail
+                        if not counts_toward_retry_limit(str(_detail)):
+                            last_hop_error, repeated_hop_errors = None, 0
+                        elif _detail == last_hop_error:
+                            repeated_hop_errors += 1
+                        else:
+                            last_hop_error, repeated_hop_errors = _detail, 1
                     elif _out_kind not in (None, "noop"):
                         sess.last_error = None
+                        last_hop_error, repeated_hop_errors = None, 0
                     obs = await observation_fn(db, sess)
                     action = await service.tick_session(db, sess, obs)
                     await db.commit()
@@ -186,6 +225,27 @@ def make_per_session_loop_run_fn(
                         return
                     if service.is_session_terminal(sess):
                         return
+                    if repeated_hop_errors >= bounded_retry_threshold:
+                        from app.models.anonymize_session import AnonymizeStatus
+
+                        from .state_machine import is_legal_transition
+
+                        target = AnonymizeStatus.AWAITING_RECONCILIATION.value
+                        if sess.status != target and is_legal_transition(from_status=sess.status, to_status=target):
+                            logger.warning(
+                                "per-session loop %s: the same hop error %d times (%s); routing to reconciliation",
+                                sid,
+                                repeated_hop_errors,
+                                last_hop_error,
+                            )
+                            await service.transition_to_awaiting_reconciliation(
+                                db,
+                                sess,
+                                reason=HOP_ERROR_REPEATED_REASON,
+                            )
+                            await db.commit()
+                            return
+                        last_hop_error, repeated_hop_errors = None, 0
             except asyncio.CancelledError:
                 logger.info("per-session loop %s: cancelled", sid)
                 raise
@@ -253,6 +313,7 @@ async def _load(db: AsyncSession, sid: UUID, *, for_update: bool = False) -> Ano
 
 
 __all__ = [
+    "HOP_ERROR_REPEATED_REASON",
     "ObservationFn",
     "PerSessionLoopConfig",
     "default_loop_config",

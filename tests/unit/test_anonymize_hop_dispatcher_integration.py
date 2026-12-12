@@ -254,13 +254,18 @@ async def test_submarine_adapter_forwards_operator_id_from_pipeline_json(
 
 
 @pytest.mark.asyncio
-async def test_reverse_adapter_takes_first_enabled_operator_when_unset(
+async def test_reverse_adapter_takes_fitting_enabled_operator_when_unset(
     monkeypatch,
+    _limits_cache,
 ) -> None:
     """A session without a bound reverse operator (made before operators
-    were recorded) creates its swap at the first operator enabled for
-    reverse swaps, and the client is told which (the row records it)."""
+    were recorded) creates its swap at an operator enabled for reverse
+    swaps whose live limits fit its bin, and the client is told which (the
+    row records it)."""
     from unittest.mock import MagicMock, patch
+
+    _put_limits("satsrouting", "reverse", 2_000, 2_000_000)
+    _put_limits("middleway", "reverse", 2_000_000, 10_000_000)
 
     from app.services.anonymize import boltz_egress as _be
     from app.services.anonymize.hop_dispatcher import (
@@ -282,6 +287,7 @@ async def test_reverse_adapter_takes_first_enabled_operator_when_unset(
         sess = MagicMock()
         sess.reverse_operator_id = None  # column unset
         sess.pipeline_json = {}  # and no fallback in pipeline_json
+        sess.bin_amount_sat = 250_000
         await deps.boltz_create_reverse_swap(
             db=None,
             request_body={
@@ -294,6 +300,41 @@ async def test_reverse_adapter_takes_first_enabled_operator_when_unset(
     assert captured["operator_id"] == "satsrouting"
 
 
+def _put_limits(op_id: str, direction: str, lo: int, hi: int) -> None:
+    import time
+
+    from app.services.anonymize.quote_cache import CacheEntry, CacheKey, get_quote_cache
+
+    asset = "BTC" if direction == "reverse" else "BTC-submarine"
+    get_quote_cache().put(
+        CacheEntry(
+            key=CacheKey(operator_id=op_id, pair="BTC/BTC", asset=asset),
+            payload={"BTC": {"BTC": {"limits": {"minimal": lo, "maximal": hi}}}},
+            fetched_at_unix_s=time.time(),
+        )
+    )
+
+
+@pytest.fixture
+def _limits_cache():
+    """An empty quote cache, and no live fetch (only what a test puts)."""
+    from unittest.mock import AsyncMock
+
+    from app.services.anonymize.quote_cache import get_quote_cache
+
+    cache = get_quote_cache()
+    saved = dict(cache.entries)
+    cache.entries.clear()
+    with patch(
+        "app.services.anonymize.service.refresh_operator_pair_cache",
+        new_callable=AsyncMock,
+        return_value="no network in tests",
+    ):
+        yield
+    cache.entries.clear()
+    cache.entries.update(saved)
+
+
 def uuid4_mock():
     """Helper: a deterministic UUID-like for the submarine session."""
     from uuid import UUID
@@ -301,12 +342,17 @@ def uuid4_mock():
     return UUID(int=0)
 
 
-def test_hop_clients_use_first_enabled_operator_when_unbound(
+def test_hop_clients_use_enabled_operator_when_unbound(
     monkeypatch,
+    _limits_cache,
 ) -> None:
-    """With no operator bound, each leg goes to the first operator enabled
-    for its direction. A disabled operator (Boltz) is never used."""
+    """With no operator bound, each leg goes to an operator enabled for
+    its direction whose live limits fit. A disabled operator (Boltz) is
+    never used."""
     from unittest.mock import patch
+
+    _put_limits("rev-only", "reverse", 1, 1_000_000)
+    _put_limits("sub-only", "submarine", 1, 1_000_000)
 
     from app.core.config import settings
     from app.services.anonymize.hop_dispatcher import (
@@ -368,6 +414,7 @@ def test_hop_clients_use_first_enabled_operator_when_unbound(
         sess.submarine_operator_id = None
         sess.pipeline_json = {}
         sess.id = uuid4_mock()
+        sess.bin_amount_sat = 1
         asyncio.run(
             rev_deps.boltz_create_reverse_swap(
                 db=None,

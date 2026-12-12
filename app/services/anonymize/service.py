@@ -1408,17 +1408,10 @@ async def _quote_cache_refresh_run() -> None:
     handles persistent failures via).
     """
     import logging as _logging
-    import time as _time
 
-    from .boltz_egress import fetch_reverse_pair_info_for_cache
     from .metadata import ANONYMIZE_LOGGER_NAME
     from .operators import load_registry_state
-    from .quote_cache import (
-        CacheEntry,
-        CacheKey,
-        get_quote_cache,
-        sign_cache_entry,
-    )
+    from .quote_cache import get_quote_cache
     from .tor import sample_first_egress_jitter_s
 
     log = _logging.getLogger(ANONYMIZE_LOGGER_NAME)
@@ -1459,15 +1452,10 @@ async def _quote_cache_refresh_run() -> None:
     # Each operator's own limits, from its own URL: the reverse pair under
     # the ``BTC`` asset key (as before) and the submarine pair under
     # ``BTC-submarine``. Operator selection and the bin check read both.
-    for direction, asset in (("reverse", "BTC"), ("submarine", "BTC-submarine")):
+    for direction in ("reverse", "submarine"):
         if not entry.supports(direction):
             continue
-        key = CacheKey(operator_id=entry.operator_id, pair="BTC/BTC", asset=asset)
-        payload, error = await fetch_reverse_pair_info_for_cache(
-            entry.operator_id,
-            base_url=entry.onion,
-            direction=direction,
-        )
+        error = await refresh_operator_pair_cache(entry, direction)
         if error is not None:
             log.warning(
                 "anonymize quote-cache refresh: operator=%s %s egress failed: %s",
@@ -1475,27 +1463,52 @@ async def _quote_cache_refresh_run() -> None:
                 direction,
                 error,
             )
-            # Preserve the existing entry on failure; the staleness
+            # The existing entry is kept on failure; the staleness
             # path handles a persistent outage.
-            continue
 
-        fetched_at = float(_time.time())
-        generation = 0
-        signature = sign_cache_entry(
+
+async def refresh_operator_pair_cache(entry: Any, direction: str) -> str | None:
+    """Fetch ``entry``'s live pair info for ``direction`` from its onion and
+    store it, signed, in the quote cache (the entry operator selection reads
+    limits from). Returns the error, or ``None``. A failure keeps the
+    existing cache entry."""
+    import time as _time
+
+    from .boltz_egress import fetch_reverse_pair_info_for_cache
+    from .quote_cache import (
+        CacheEntry,
+        CacheKey,
+        get_quote_cache,
+        sign_cache_entry,
+    )
+
+    asset = {"reverse": "BTC", "submarine": "BTC-submarine"}[direction]
+    key = CacheKey(operator_id=entry.operator_id, pair="BTC/BTC", asset=asset)
+    payload, error = await fetch_reverse_pair_info_for_cache(
+        entry.operator_id,
+        base_url=entry.onion,
+        direction=direction,
+    )
+    if error is not None:
+        return str(error)
+    fetched_at = float(_time.time())
+    generation = 0
+    signature = sign_cache_entry(
+        key=key,
+        payload=payload or {},
+        fetched_at_unix_s=fetched_at,
+        signing_key_generation=generation,
+    )
+    get_quote_cache().put(
+        CacheEntry(
             key=key,
             payload=payload or {},
             fetched_at_unix_s=fetched_at,
+            operator_signature=signature,
             signing_key_generation=generation,
         )
-        cache.put(
-            CacheEntry(
-                key=key,
-                payload=payload or {},
-                fetched_at_unix_s=fetched_at,
-                operator_signature=signature,
-                signing_key_generation=generation,
-            )
-        )
+    )
+    return None
 
 
 async def _rotation_tick_run() -> None:

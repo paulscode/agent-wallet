@@ -434,6 +434,42 @@ behaviour `bounded_retry_exhausted` exhibits when it fires from
 **Escalate when.** You believe the node has ample inbound — verify the
 channels are active and not depleted on the receive side, then retry.
 
+<a id="trouble-no-operator-fits-bin"></a>
+
+### No swap service fits this amount (`no_operator_fits_bin`)
+
+**What it means.** The session was made before 0.5.0 with a swap
+service that no longer takes new swaps (or with none recorded), so its
+next swap had to go to another enabled service, and none of them takes
+the session's amount by its live limits right now (or the limits could
+not be read). The wallet never re-binds the session to a service whose
+limits it does not know or that does not fit.
+
+**Funds.** The swap for this step was not created. Funds of earlier
+steps are where those steps left them.
+
+**Wallet does.** Class A: retries with backoff, and goes ahead as soon as
+an enabled service takes the amount.
+
+**You can.** **Try again** later, or **Stop trying**.
+
+<a id="trouble-hop-error-repeated"></a>
+
+### Same error again and again (`hop_error_repeated`)
+
+**What it means.** A step of the session (creating a swap, an invoice,
+a channel) returned the same error on every tick for as many ticks as
+the bounded-retry limit. Steps that watch, claim or refund a swap that
+is already funded are not counted: they keep retrying so a claim or
+refund deadline is not missed.
+
+**Funds.** The failing step did not complete; `last_error` has the
+error.
+
+**Wallet does.** Class A: retries with backoff in case the cause clears.
+
+**You can.** **Try again** once the cause is fixed, or **Stop trying**.
+
 <a id="trouble-unknown"></a>
 
 ### Unknown reason

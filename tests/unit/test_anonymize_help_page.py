@@ -38,6 +38,8 @@ _KNOWN_REASONS = (
     "clock_skew_exceeds_deadline_margin",
     "pipeline_schema_below_min_supported",
     "inbound_insufficient_at_lockup",
+    "no_operator_fits_bin",
+    "hop_error_repeated",
 )
 
 

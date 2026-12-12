@@ -78,47 +78,84 @@ def _leg_swap_recorded(session: AnonymizeSession, leg: str) -> bool:
     return isinstance(pj, dict) and bool(pj.get(f"{leg}_swap_id"))
 
 
-def _leg_operator_for_new_swap(session: AnonymizeSession, leg: str) -> tuple[str | None, str | None]:
-    """``(operator_id, base_url)`` for a session's new ``leg`` swap: the
-    operator its quote bound, when that operator is still enabled for new
-    swaps in that direction.
+# Reconciliation reason (and the marker in the hop error) when no enabled
+# operator for a leg fits the session's bin under live limits.
+NO_OPERATOR_FITS_REASON = "no_operator_fits_bin"
+
+
+def _fits_live_limits(entry: Any, leg: str, amount: int) -> bool:
+    """``entry`` supports ``leg`` and its cached live limits are known and
+    admit ``amount``. Unlike :func:`operator_selection.operator_fits`, no
+    cached limits means no fit."""
+    from .operator_selection import _cached_pair_limits, _capacity_supports_bin
+
+    if not entry.supports(leg):
+        return False
+    if _cached_pair_limits(entry.operator_id, leg) is None:
+        return False
+    return _capacity_supports_bin(entry.operator_id, amount, leg)
+
+
+async def _leg_operator_for_new_swap(session: AnonymizeSession, leg: str) -> tuple[str | None, str | None, str | None]:
+    """``(operator_id, base_url, problem)`` for a session's new ``leg``
+    swap: the operator its quote bound, when that operator is still enabled
+    for new swaps in that direction.
 
     Sessions created under 0.4.x may be bound to an operator that is now
     disabled or gone (``boltz-canonical`` on the reverse leg, ``eldamar``
     on the submarine leg), and sessions from before operators were recorded
     are bound to none. When no swap exists yet for the leg, such a session
-    is re-bound to an enabled operator for that direction (whose live
-    limits fit the bin, in registry order), never the operator of its other
-    leg; the new binding is recorded on the session and logged. A leg whose
-    swap exists keeps its operator (calls on it use the row's URL).
+    is re-bound to an enabled operator for that direction whose live limits
+    are known and fit the bin (fetched first for candidates with none
+    cached), never the operator of its other leg, picked at random among
+    those that fit; the new binding is recorded on the session and logged.
+    When none fits, nothing is recorded and ``problem`` (starting with
+    :data:`NO_OPERATOR_FITS_REASON`) says why. A leg whose swap exists
+    keeps its operator (calls on it use the row's URL).
     """
-    from .operator_selection import operator_fits
+    import secrets
+
+    from .operator_selection import _cached_pair_limits
     from .operators import load_registry_state
 
     op_id = _session_operator_id(session, leg)
     if op_id and _leg_swap_recorded(session, leg):
-        return op_id, _operator_onion(op_id)
+        return op_id, _operator_onion(op_id), None
     enabled = load_registry_state().enabled(leg)
     for entry in enabled:
         if op_id and entry.operator_id == op_id:
-            return op_id, entry.onion or None
+            return op_id, entry.onion or None, None
 
     other_leg = "submarine" if leg == "reverse" else "reverse"
     other_id = _session_operator_id(session, other_leg)
-    candidates = [e for e in enabled if e.operator_id != other_id]
+    candidates = [e for e in enabled if e.operator_id != other_id and e.supports(leg)]
     amount = int(getattr(session, "bin_amount_sat", 0) or 0)
-    if amount:
-        candidates = [e for e in candidates if operator_fits(e, leg, amount)] or candidates
-    if not candidates:
-        logger.error(
-            "anonymize: session %s has no enabled %s operator to use (bound to %s; other leg at %s)",
-            getattr(session, "id", None),
-            leg,
-            op_id,
-            other_id,
+
+    # Re-pick only on live limits: ask the candidates that have none cached.
+    if amount > 0:
+        from .service import refresh_operator_pair_cache
+
+        for entry in candidates:
+            if _cached_pair_limits(entry.operator_id, leg) is None:
+                err = await refresh_operator_pair_cache(entry, leg)
+                if err is not None:
+                    logger.warning(
+                        "anonymize: session %s: live %s limits of %s unavailable: %s",
+                        getattr(session, "id", None),
+                        leg,
+                        entry.operator_id,
+                        err,
+                    )
+    fitting = [e for e in candidates if amount > 0 and _fits_live_limits(e, leg, amount)]
+    if not fitting:
+        problem = (
+            f"{NO_OPERATOR_FITS_REASON}: no enabled {leg} swap operator with known live limits fits "
+            f"{amount:,} sats (bound to {op_id or 'no operator'}; candidates: "
+            f"{', '.join(e.operator_id for e in candidates) or 'none'})"
         )
-        return None, None
-    chosen = candidates[0]
+        logger.error("anonymize: session %s: %s", getattr(session, "id", None), problem)
+        return None, None, problem
+    chosen = secrets.choice(fitting)
     setattr(session, f"{leg}_operator_id", chosen.operator_id)
     logger.warning(
         "anonymize: session %s %s leg was bound to %s, which is not enabled for new swaps; re-bound to %s",
@@ -127,7 +164,20 @@ def _leg_operator_for_new_swap(session: AnonymizeSession, leg: str) -> tuple[str
         op_id or "no operator",
         chosen.operator_id,
     )
-    return chosen.operator_id, chosen.onion or None
+    return chosen.operator_id, chosen.onion or None, None
+
+
+async def _no_operator_fits(db: AsyncSession, session: AnonymizeSession, problem: str) -> None:
+    """Move a session whose leg no operator fits to reconciliation, with
+    the reason, instead of retrying the hop forever."""
+    from .service import get_anonymize_service
+
+    session.last_error = problem
+    await get_anonymize_service().transition_to_awaiting_reconciliation(
+        db,
+        session,
+        reason=NO_OPERATOR_FITS_REASON,
+    )
 
 
 async def _swap_row_base_url(boltz_swap_id: str | None) -> str | None:
@@ -194,7 +244,10 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
     ) -> tuple[Any, Any]:
         from app.dashboard import DASHBOARD_KEY_ID
 
-        op_id, base_url = _leg_operator_for_new_swap(session, "reverse")
+        op_id, base_url, problem = await _leg_operator_for_new_swap(session, "reverse")
+        if problem is not None:
+            await _no_operator_fits(db, session, problem)
+            return None, problem
         if not base_url:
             return None, "no swap operator URL for the reverse leg"
         # Construct a per-session client so the base URL
@@ -414,7 +467,10 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
     ) -> tuple[Any, Any]:
         from app.dashboard import DASHBOARD_KEY_ID
 
-        op_id, base_url = _leg_operator_for_new_swap(session, "submarine")
+        op_id, base_url, problem = await _leg_operator_for_new_swap(session, "submarine")
+        if problem is not None:
+            await _no_operator_fits(db, session, problem)
+            return None, problem
         if not base_url:
             return None, "no swap operator URL for the submarine leg"
         # Per-session client so the base URL tracks the

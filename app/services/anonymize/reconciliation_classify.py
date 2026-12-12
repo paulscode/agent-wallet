@@ -79,6 +79,13 @@ _TRANSIENT_REASONS = frozenset(
         # resuming. Clean terminal, no funds at risk; the user re-creates
         # once inbound is back.
         "inbound_insufficient_at_lockup",
+        # No enabled operator's live limits fit the bin for a leg with no
+        # swap yet (a 0.4.x session whose operator is gone). Limits change,
+        # so it is retried; nothing is created until one fits.
+        "no_operator_fits_bin",
+        # A hop step returned the same error tick after tick (see
+        # ``per_session_loop``); retried in case the cause clears.
+        "hop_error_repeated",
     }
 )
 

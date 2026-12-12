@@ -603,6 +603,55 @@
   </dl>
 </div>
 
+<h3 id="trouble-no-operator-fits-bin">No swap service fits this amount
+  <span class="tag a">A</span>
+  <span class="reason">no_operator_fits_bin</span></h3>
+<div class="panel class-a">
+  <dl>
+    <dt>What it means</dt>
+    <dd>The session was made before 0.5.0 with a swap service that no
+      longer takes new swaps (or with none recorded), and its next swap
+      had to go to another enabled service. None of them, by their live
+      limits, takes this session's amount right now (or their limits
+      could not be read).</dd>
+
+    <dt>Funds</dt>
+    <dd>The swap for this step was <b>not created</b>. Funds of earlier
+      steps (if any) are where those steps left them.</dd>
+
+    <dt>Wallet does</dt>
+    <dd>Retries with backoff; the step goes ahead as soon as an enabled
+      swap service takes the amount.</dd>
+
+    <dt>You can</dt>
+    <dd><b>Try again</b> later, or <b>Stop trying</b>.</dd>
+  </dl>
+</div>
+
+<h3 id="trouble-hop-error-repeated">Same error again and again
+  <span class="tag a">A</span>
+  <span class="reason">hop_error_repeated</span></h3>
+<div class="panel class-a">
+  <dl>
+    <dt>What it means</dt>
+    <dd>A step of the session (creating a swap, an invoice, a channel)
+      returned the same error on every attempt for several minutes. The
+      wallet stops repeating it and routes the session here. Steps that
+      watch, claim or refund a swap that is already funded keep retrying
+      instead, so their deadlines are not missed.</dd>
+
+    <dt>Funds</dt>
+    <dd>The failing step did not complete. The Details panel shows the
+      error (<code>last_error</code>).</dd>
+
+    <dt>Wallet does</dt>
+    <dd>Retries with backoff in case the cause clears.</dd>
+
+    <dt>You can</dt>
+    <dd><b>Try again</b> once the cause is fixed, or <b>Stop trying</b>.</dd>
+  </dl>
+</div>
+
 <h3 id="trouble-unknown">Unknown reason
   <span class="tag c">C</span>
   <span class="reason">unrecognised</span></h3>

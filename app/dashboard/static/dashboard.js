@@ -3833,6 +3833,16 @@ document.addEventListener('alpine:init', () => {
                     description:
                         'Your node can’t currently receive this amount over Lightning, so the swap can’t complete. No funds were moved — cancel and try again once you have more inbound capacity.',
                 },
+                no_operator_fits_bin: {
+                    label: 'No swap service fits this amount',
+                    description:
+                        'The swap service this session used no longer takes new swaps, and no other enabled service takes this amount right now. Will retry.',
+                },
+                hop_error_repeated: {
+                    label: 'Same error again and again',
+                    description:
+                        'A step of this session failed the same way many times in a row. Will retry; see Details for the error.',
+                },
             };
             if (!reason) {
                 return {
@@ -4121,6 +4131,8 @@ document.addEventListener('alpine:init', () => {
                 clock_skew_exceeds_deadline_margin: true,
                 pipeline_schema_below_min_supported: true,
                 inbound_insufficient_at_lockup: true,
+                no_operator_fits_bin: true,
+                hop_error_repeated: true,
             };
             return !!known[reason];
         },
