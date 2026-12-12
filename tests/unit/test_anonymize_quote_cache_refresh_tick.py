@@ -203,9 +203,9 @@ async def test_refresh_tick_round_robins_across_registry(
     monkeypatch.setattr(
         settings,
         "swap_providers_override",
-        '[{"operator_id": "alpha", "onion": "abc.onion", "public_key_hex": "11"},'
-        '{"operator_id": "off", "onion": "off.onion", "public_key_hex": "33", "enabled_for_new_swaps": false},'
-        '{"operator_id": "beta", "onion": "def.onion", "public_key_hex": "22", "directions": ["reverse"]}]',
+        '[{"operator_id": "alpha", "onion": "http://abc.onion/v2", "public_key_hex": "11"},'
+        '{"operator_id": "off", "onion": "http://off.onion/v2", "public_key_hex": "33", "enabled_for_new_swaps": false},'
+        '{"operator_id": "beta", "onion": "http://def.onion/v2", "public_key_hex": "22", "directions": ["reverse"]}]',
     )
 
     captured: list[str] = []

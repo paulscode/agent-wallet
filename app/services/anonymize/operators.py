@@ -198,8 +198,8 @@ def _parse_registry_entry(item: dict[str, Any], *, require_onion: bool) -> Opera
     # The signed registry's operators must publish a v3 onion (Anonymize
     # only ever egresses to it). ``SWAP_PROVIDERS_OVERRIDE`` may list a
     # provider with only a clearnet URL (a self-hosted regtest backend, no
-    # Tor). The field accepts a raw hostname or a full URL with the API
-    # path (``/api/v2`` for Boltz, ``/v2`` for the community operators).
+    # Tor). Values are full URLs with the API path (``/api/v2`` for Boltz,
+    # ``/v2`` for the community operators); the override must give them so.
     if onion is not None and not _host_of(onion).endswith(".onion"):
         raise ValueError("`onion` is not a v3 .onion hostname")
     if onion is None and require_onion:
@@ -208,6 +208,13 @@ def _parse_registry_entry(item: dict[str, Any], *, require_onion: bool) -> Opera
         raise ValueError("an entry needs an onion or a clearnet_fallback URL")
     if clearnet is not None and not _host_of(clearnet):
         raise ValueError("clearnet_fallback is not a URL")
+    if not require_onion:
+        # The override is used as given to reach the provider, so each URL
+        # must be complete (scheme and API path); a bare hostname would only
+        # fail later, on every request.
+        for name, url in (("onion", onion), ("clearnet_fallback", clearnet)):
+            if url is not None and not url.startswith(("http://", "https://")):
+                raise ValueError(f"`{name}` must be a full http(s):// URL with the API path")
 
     return OperatorEntry(
         operator_id=operator_id.strip(),

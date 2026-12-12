@@ -974,3 +974,21 @@ async def test_created_swap_above_the_fee_shown_and_unknown_tip_get_public_messa
     err = "Swap creation failed at every swap service (A: A reverse lockup address failed verification: timeout_unchecked_tip_unknown)"
     assert public_swap_error(err) == PUBLIC_TIP_UNKNOWN
     assert public_swap_error("Swap creation failed at every swap service (A: boom)") is None
+
+
+@pytest.mark.parametrize("field", ["onion", "clearnet_fallback"])
+def test_override_needs_full_urls(field):
+    """A bare hostname in the override would only fail later, on every
+    request; it is refused when the override is loaded."""
+    from app.services.anonymize.operators import _parse_registry_entry
+
+    entry = {
+        "operator_id": "local",
+        "onion": "http://" + "a" * 56 + ".onion/v2",
+        "clearnet_fallback": "http://boltz.local:9001/v2",
+    }
+    entry[field] = "a" * 56 + ".onion" if field == "onion" else "boltz.local:9001"
+    with pytest.raises(ValueError, match="full http"):
+        _parse_registry_entry(entry, require_onion=False)
+    entry[field] = ("http://" + "a" * 56 + ".onion/v2") if field == "onion" else "https://boltz.local/v2"
+    assert _parse_registry_entry(entry, require_onion=False).operator_id == "local"
