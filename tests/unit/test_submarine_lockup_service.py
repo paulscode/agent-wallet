@@ -600,3 +600,80 @@ def test_startup_check_does_not_hold_up_startup() -> None:
     assert "_run_check_submarine_lockups()" in body
     # The only await of the check is inside the background coroutine.
     assert src.count("_run_check_submarine_lockups()") == 1
+
+
+_BANNER_HARNESS = r"""
+const fs = require('fs');
+const vm = require('vm');
+let initCb = null, factory = null;
+const ctx = {
+  document: { addEventListener: (ev, cb) => { if (ev === 'alpine:init') initCb = cb; } },
+  Alpine: { data: (name, f) => { if (name === 'dashboard') factory = f; } },
+  window: {}, console, setTimeout: () => 0, clearTimeout: () => {},
+  Date, Math, Number, Boolean, Set, Map, Object, Promise, JSON, Array, String, Error,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
+initCb();
+const d = factory();
+d.initIcons = () => {};
+d.$nextTick = (fn) => fn();
+d.mempoolTxUrl = (txid) => 'https://m/tx/' + txid;
+(async () => {
+  const out = {};
+  const posted = [];
+  d.api = async (method, path) => {
+    if (method === 'GET') {
+      return {
+        items: [
+          { swap_id: 's', lockup_txid: 'a'.repeat(64), amount_sats: 1, timeout_block_height: 900000,
+            refund_pending: true, refund_txid: 'f'.repeat(64) },
+          { swap_id: 's', lockup_txid: 'b'.repeat(64), amount_sats: 250, timeout_block_height: null,
+            refund_pending: false, refund_txid: null },
+        ],
+        error: 'could not check the lockup of sub-2: timeout',
+      };
+    }
+    posted.push(path);
+    return { refund_txid: 'e'.repeat(64) };
+  };
+  await d.fetchSwapLockups();
+  const [pendingItem, other] = d.swapLockups;
+  out.errorText = d.swapLockupsErrorText;
+  out.text1 = d.swapLockupText(pendingItem);
+  out.text250 = d.swapLockupText(other);
+  out.keysDiffer = d.swapLockupKey(pendingItem) !== d.swapLockupKey(other);
+  out.pendingCanRefund = d.swapLockupCanRefund(pendingItem);
+  out.pendingShown = d.swapLockupIsRefunded(pendingItem);
+  out.pendingUrl = d.swapLockupRefundTxUrl(pendingItem);
+  out.otherCanRefund = d.swapLockupCanRefund(other);
+  await d.refundSwapLockup(other);
+  out.posted = posted;
+  out.otherAfter = d.swapLockupCanRefund(other);
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None, reason="node is not installed")
+def test_banner_shows_error_pending_refund_and_plural(tmp_path) -> None:
+    """R12: the check's error is shown; after a reload a recorded refund
+    still waiting shows as pending (no button); "1 sat is" / "N sats are";
+    each lockup output is its own banner and refund."""
+    import json
+    import subprocess
+
+    harness = tmp_path / "banner.js"
+    harness.write_text(_BANNER_HARNESS)
+    js = _REPO / "app/dashboard/static/dashboard.js"
+    proc = subprocess.run(["node", str(harness), str(js)], capture_output=True, text=True, check=True, timeout=60)
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert "sub-2: timeout" in out["errorText"]
+    assert out["text1"] == "1 sat is in a swap lockup, refundable from block 900,000."
+    assert out["text250"] == "250 sats are in a swap lockup."
+    assert out["keysDiffer"] is True
+    assert out["pendingCanRefund"] is False and out["pendingShown"] is True
+    assert out["pendingUrl"] == "https://m/tx/" + "f" * 64
+    assert out["otherCanRefund"] is True
+    assert out["posted"] == ["/swap-lockups/s/refund?lockup_txid=" + "b" * 64]
+    assert out["otherAfter"] is False

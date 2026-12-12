@@ -1029,11 +1029,14 @@ document.addEventListener('alpine:init', () => {
         // Submarine swap lockups that still hold funds (GET
         // /swap-lockups); one banner each with a refund action.
         swapLockups: [],
-        // swap_id -> true while its refund request runs.
+        // What the last check could not ask the chain backend about.
+        swapLockupsError: '',
+        // Keyed by ``swapLockupKey(item)`` (one item per lockup output):
+        // true while its refund request runs.
         swapLockupBusy: {},
-        // swap_id -> result or error text shown under its banner.
+        // Result or error text shown under its banner.
         swapLockupNotes: {},
-        // swap_id -> refund txid once a refund went out.
+        // Refund txid once a refund went out from this page.
         swapLockupRefundTxids: {},
 
         // ── Onboarding wizard ──
@@ -9629,19 +9632,34 @@ document.addEventListener('alpine:init', () => {
                 const data = await this.api('GET', '/swap-lockups');
                 const items = (data && Array.isArray(data.items)) ? data.items : [];
                 this.swapLockups = items;
+                this.swapLockupsError = (data && data.error) || '';
                 if (items.length) this.$nextTick(() => this.initIcons());
             } catch (_e) {
                 // Leave the last list in place; the next poll retries.
             }
         },
 
+        /** One banner per lockup output: a second deposit to the same
+         *  address is its own item. */
+        swapLockupKey(item) {
+            return item.swap_id + ':' + (item.lockup_txid || '');
+        },
+
         swapLockupText(item) {
-            const amount = this.formatSats(item.amount_sats) + ' sats';
+            const n = Number(item.amount_sats) || 0;
+            const amount = n === 1 ? '1 sat is' : this.formatSats(n) + ' sats are';
             if (item.timeout_block_height === null || item.timeout_block_height === undefined) {
-                return amount + ' are in a swap lockup.';
+                return amount + ' in a swap lockup.';
             }
-            return amount + ' are in a swap lockup, refundable from block '
+            return amount + ' in a swap lockup, refundable from block '
                 + Number(item.timeout_block_height).toLocaleString() + '.';
+        },
+
+        /** Shown when the last check could not ask the chain backend about
+         *  every lockup (those are left out until the next check). */
+        get swapLockupsErrorText() {
+            if (!this.swapLockupsError) return '';
+            return 'Some swap lockups could not be checked: ' + this.swapLockupsError + '. The next check asks again.';
         },
 
         swapLockupDetail(item) {
@@ -9653,23 +9671,31 @@ document.addEventListener('alpine:init', () => {
         },
 
         swapLockupIsBusy(item) {
-            return !!this.swapLockupBusy[item.swap_id];
+            return !!this.swapLockupBusy[this.swapLockupKey(item)];
         },
 
         swapLockupNote(item) {
-            return this.swapLockupNotes[item.swap_id] || '';
+            return this.swapLockupNotes[this.swapLockupKey(item)] || '';
+        },
+
+        /** The refund txid of this output: sent from this page, or
+         *  recorded on the server and still waiting to confirm (after a
+         *  reload). */
+        _swapLockupRefundTxid(item) {
+            return this.swapLockupRefundTxids[this.swapLockupKey(item)]
+                || (item.refund_pending ? (item.refund_txid || '') : '');
         },
 
         swapLockupIsRefunded(item) {
-            return !!this.swapLockupRefundTxids[item.swap_id];
+            return !!this.swapLockupRefundTxids[this.swapLockupKey(item)] || !!item.refund_pending;
         },
 
         swapLockupCanRefund(item) {
-            return !this.swapLockupBusy[item.swap_id] && !this.swapLockupRefundTxids[item.swap_id];
+            return !this.swapLockupIsBusy(item) && !this.swapLockupIsRefunded(item);
         },
 
         swapLockupRefundTxUrl(item) {
-            return this.mempoolTxUrl(this.swapLockupRefundTxids[item.swap_id] || '');
+            return this.mempoolTxUrl(this._swapLockupRefundTxid(item));
         },
 
         /** Refund one lockup to a new wallet address. The banner stays,
@@ -9677,21 +9703,23 @@ document.addEventListener('alpine:init', () => {
          *  spent. */
         async refundSwapLockup(item) {
             const id = item.swap_id;
+            const key = this.swapLockupKey(item);
             if (!this.swapLockupCanRefund(item)) return;
-            this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [id]: true });
-            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [id]: '' });
+            this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [key]: true });
+            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [key]: '' });
             let note = '';
             try {
-                const data = await this.api('POST', '/swap-lockups/' + encodeURIComponent(id) + '/refund');
+                const query = item.lockup_txid ? '?lockup_txid=' + encodeURIComponent(item.lockup_txid) : '';
+                const data = await this.api('POST', '/swap-lockups/' + encodeURIComponent(id) + '/refund' + query);
                 const txid = (data && data.refund_txid) || '';
-                this.swapLockupRefundTxids = Object.assign({}, this.swapLockupRefundTxids, { [id]: txid });
+                this.swapLockupRefundTxids = Object.assign({}, this.swapLockupRefundTxids, { [key]: txid });
                 note = 'Refund sent to a new wallet address. It shows in your on-chain balance once it confirms.';
             } catch (e) {
                 note = (e && e.message) || 'The refund failed.';
             } finally {
-                this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [id]: false });
+                this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [key]: false });
             }
-            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [id]: note });
+            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [key]: note });
             this.$nextTick(() => this.initIcons());
         },
 
