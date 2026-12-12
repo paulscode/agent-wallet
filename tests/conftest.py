@@ -148,11 +148,6 @@ from app.models.bolt12_invoice import (  # noqa: F401
 )
 from app.models.bolt12_offer import Bolt12Offer  # noqa: F401
 from app.models.boltz_swap import BoltzSwap  # noqa: F401
-from app.models.braiins_deposit_session import (  # noqa: F401
-    BraiinsDepositSession,
-    BraiinsDepositSourceKind,
-    BraiinsDepositStatus,
-)
 from app.models.channel_mix_run import ChannelMixRun  # noqa: F401
 from app.models.dashboard_setting import DashboardSetting  # noqa: F401
 from app.models.utxo_label import AddressPurpose, UtxoLabel  # noqa: F401
@@ -361,8 +356,8 @@ def _configure_celery_for_tests():
     whole test session.
 
     Without this, every test that triggers a code path which calls
-    ``some_task.delay(...)`` (e.g. ``process_boltz_swap.delay`` in
-    the braiins deposit service) blocks for ~20 s while Celery
+    ``some_task.delay(...)`` (e.g. ``recover_boltz_swaps.delay`` at
+    app startup) blocks for ~20 s while Celery
     retries to reach the real Redis broker that the application
     container would normally provide. The retry budget is hardcoded
     inside kombu/celery's connection logic; the only way to skip it

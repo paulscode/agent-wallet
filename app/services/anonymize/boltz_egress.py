@@ -194,10 +194,9 @@ def _generate_keypair() -> tuple[str, str]:
     return parsed["privateKey"], parsed["publicKey"]
 
 
-# The submarine lockup-address verifier now lives in a shared module so
-# the mainline / Braiins-deposit submarine path can call the same
-# implementation (follow-up H1). Re-exported here for the existing call
-# site + any importers of this symbol.
+# The lockup-address verifiers live in a shared module so the wallet's own
+# swap code calls the same implementation (follow-up H1). Re-exported here
+# for the existing call site + any importers of this symbol.
 from app.services.boltz_lockup_verify import (  # noqa: E402
     verify_reverse_lockup_address as verify_reverse_lockup_address,
 )

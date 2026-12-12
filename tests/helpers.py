@@ -43,7 +43,6 @@ __all__ = [
     "lnd_invoice",
     "lnd_wallet_balance",
     "boltz_reverse_pair_info",
-    "boltz_submarine_pair_info",
 ]
 
 
@@ -213,19 +212,6 @@ def boltz_reverse_pair_info(**overrides: Any) -> dict[str, Any]:
         "fees_miner_lockup": 200,
         "min": 25_000,
         "max": 25_000_000,
-    }
-    info.update(overrides)
-    return info
-
-
-def boltz_submarine_pair_info(**overrides: Any) -> dict[str, Any]:
-    """A ``get_submarine_pair_info`` dict (on-chain → LN)."""
-    info = {
-        "fees_percentage": 0.1,
-        "fees_miner_lockup": 462,
-        "min": 25_000,
-        "max": 25_000_000,
-        "hash": "pairhash",
     }
     info.update(overrides)
     return info

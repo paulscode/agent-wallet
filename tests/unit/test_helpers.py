@@ -69,11 +69,9 @@ class TestResponseBuilders:
         assert {"r_hash", "payment_request", "add_index"} <= helpers.lnd_invoice().keys()
         assert helpers.lnd_wallet_balance(total_balance=5)["total_balance"] == 5
 
-    def test_boltz_pair_info_builders(self):
+    def test_boltz_pair_info_builder(self):
         rev = helpers.boltz_reverse_pair_info(min=1)
         assert rev["min"] == 1 and {"fees_percentage", "max"} <= rev.keys()
-        sub = helpers.boltz_submarine_pair_info()
-        assert {"fees_percentage", "fees_miner_lockup", "hash"} <= sub.keys()
 
     def test_make_boltz_swap_crypto_round_trips(self):
         from app.core.encryption import decrypt_field

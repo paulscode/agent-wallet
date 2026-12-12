@@ -302,13 +302,11 @@ class TestTransactionsShape:
 #   field the dashboard JS reads off each peer.
 
 
-import re as _re  # noqa: E402 — module-level imports stay above the class
 from pathlib import Path as _Path  # noqa: E402
 
 _REPO_ROOT = _Path(__file__).resolve().parents[2]
 _DASHBOARD_JS_PATH = _REPO_ROOT / "app" / "dashboard" / "static" / "dashboard.js"
 _DASHBOARD_HTML_PATH = _REPO_ROOT / "app" / "dashboard" / "templates" / "dashboard.html"
-_BRAIINS_MODEL_PATH = _REPO_ROOT / "app" / "models" / "braiins_deposit_session.py"
 
 
 @pytest.fixture(scope="module")
@@ -319,11 +317,6 @@ def dashboard_js_text() -> str:
 @pytest.fixture(scope="module")
 def dashboard_html_text() -> str:
     return _DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
-
-
-@pytest.fixture(scope="module")
-def braiins_model_text() -> str:
-    return _BRAIINS_MODEL_PATH.read_text(encoding="utf-8")
 
 
 class TestPickerJSSurface:
@@ -421,33 +414,6 @@ class TestPickerHTMLTemplate:
 
     def test_amount_too_small_reason_rendered(self, dashboard_html_text: str) -> None:
         assert "onboardingAmountTooSmallReason" in dashboard_html_text
-
-
-class TestUserFacingCopyUsesCatalogNeutralLanguage:
-    """Every user-facing surface — the glossary, the Braiins channel-open
-    advisory, the wizard copy — describes the chosen peer in
-    catalog-neutral language. Code-comments and other non-user-facing
-    surfaces are out of scope here."""
-
-    def test_glossary_open_a_channel_uses_neutral_copy(self, dashboard_js_text: str) -> None:
-        # Find the glossary entry and verify the body doesn't surface
-        # "Megalithic" by name.
-        m = _re.search(r"'open-a-channel':\s*{[^}]*?body:\s*'([^']*?)'", dashboard_js_text, _re.DOTALL)
-        assert m, "glossary 'open-a-channel' entry not found"
-        body = m.group(1)
-        assert "Megalithic" not in body, body
-
-    def test_braiins_channel_open_advisory_uses_neutral_copy(self, dashboard_html_text: str) -> None:
-        # The "If a swap can't be routed to your node..." paragraph in
-        # the Braiins deposit wizard.
-        assert "to Megalithic" not in dashboard_html_text
-        # Sanity: the replacement copy is present.
-        assert "recommended routing peer" in dashboard_html_text
-
-    def test_braiins_deposit_session_docstrings_use_neutral_copy(self, braiins_model_text: str) -> None:
-        # Docstrings + column comments referenced "Megalithic" by name —
-        # generalised to "the recommended routing peer."
-        assert "Megalithic" not in braiins_model_text
 
 
 class TestCatalogShapeMatchesJSPickerExpectations:

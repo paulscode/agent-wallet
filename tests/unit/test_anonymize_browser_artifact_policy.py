@@ -175,14 +175,14 @@ def test_wizard_deposit_method_radio_present() -> None:
     assert "anonymizeWizardSourceKind === 'ext-lightning'" in block
 
 
-def test_step1_form_is_merged_braiins_style() -> None:
+def test_step1_form_is_merged() -> None:
     """The merged-form rework collapses the historical 3-input-step
     wizard into a single Step 1 with source + amount-chips +
     destination + inline quote review. Pins the structural anchors
     so a future refactor that accidentally splits these back into
     separate steps trips this guard."""
     block = _anonymize_tab_block()
-    # The "Where should the sats come from?" header (Braiins-style).
+    # The "Where should the sats come from?" header.
     assert "Where should the sats come from?" in block
     # The bin-chip selector is rendered by iterating anonymizeBinPresets.
     assert "anonymizeBinPresets" in block
@@ -305,9 +305,7 @@ def test_wizard_close_and_reset_cancel_debounce_timer() -> None:
 
 def test_step1_source_radios_have_info_icons() -> None:
     """Each Step-1 source radio carries an ⓘ info-icon that opens a
-    plain-language popover explaining the source. Mirrors the
-    Braiins-Deposit external-source picker so the two wizards feel
-    consistent."""
+    plain-language popover explaining the source."""
     block = _anonymize_tab_block()
     for tip_key in (
         "'src-lightning-self'",

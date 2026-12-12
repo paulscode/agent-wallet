@@ -524,29 +524,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
     except Exception as e:
         logger.warning("Could not schedule swap recovery (Celery may not be running): %s", e)
 
-    # Braiins Deposit recovery — drive any non-terminal session
-    # forward one step. Bounded budget; periodic Celery task picks
-    # up anything we couldn't finish. Only runs when the feature is
-    # enabled.
-    if settings.braiins_deposit_enabled:
-        try:
-            import asyncio as _asyncio
-
-            from app.tasks.braiins_deposit_tasks import (
-                _run_recover_braiins_deposits,
-            )
-
-            try:
-                await _asyncio.wait_for(_run_recover_braiins_deposits(), timeout=30.0)
-                logger.info("Braiins Deposit recovery completed at startup.")
-            except _asyncio.TimeoutError:
-                logger.warning(
-                    "Braiins Deposit recovery exceeded 30s startup budget — "
-                    "remaining sessions will be picked up by the periodic task."
-                )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Synchronous Braiins Deposit recovery failed: %s", e)
-
     # BOLT 12 runtime — best-effort start (no-op if disabled).
     from app.services.bolt12.runtime import (
         start_bolt12_runtime,

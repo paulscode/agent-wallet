@@ -1,9 +1,8 @@
 """Shared Boltz submarine lockup-address verifier.
 
-This lives outside the anonymize package so BOTH the anonymize submarine
-path (``app.services.anonymize.boltz_egress``) and the mainline /
-Braiins-deposit submarine path (``app.services.boltz_service``) can call
-a single implementation.
+This lives outside the anonymize package so the anonymize swap paths
+(``app.services.anonymize.boltz_egress``) and the wallet's own reverse
+swaps (``app.services.boltz_service``) call a single implementation.
 
 Every verifier rebuilds the whole swap tree from values the wallet knows (the
 payment hash, our key, the operator's key and the agreed timeout) and requires

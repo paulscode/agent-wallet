@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 """On-chain inbound pre-flight for anonymize session creation.
 
-Mirrors the Braiins on-chain deposit inbound gate
-(``braiins_deposit_service._inbound_preflight``). An on-chain-sourced
+An on-chain-sourced
 anonymize session's mandated first hop is a **submarine swap** (the
 pipeline-normalization invariant in ``pipelines.py`` forces it), which
 requires THIS node to **receive** the bin amount over Lightning from
@@ -16,10 +15,10 @@ This is a purely **local** check: it reads our own node's channel
 balances via ``lnd_service.inbound_capacity`` and never makes a
 third-party request, so it does NOT touch the egress-isolation
 invariant the anonymize Boltz hops depend on
-(``test_anonymize_boltz_egress``). The companion **Tier-2 routability
-probe** from the Braiins feature is deliberately *omitted* here: it
-fetches Boltz node pubkeys over the shared, non-isolated Boltz
-transport, which would breach that invariant for a privacy session.
+(``test_anonymize_boltz_egress``). There is deliberately no routability
+probe: it would fetch the provider's node pubkeys over the shared,
+non-isolated swap transport, which would breach that invariant for a
+privacy session.
 
 The caller maps a non-None ``refusal`` to the byte-pinned
 ``creation_unavailable`` (429) response so the reason never leaks into

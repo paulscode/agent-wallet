@@ -87,8 +87,9 @@ async def test_manual_claim_retries_refuse_managed_rows():
 
 @pytest.mark.asyncio
 async def test_an_externally_paid_swap_is_still_driven_and_claimable():
-    """Braiins' external-Lightning deposit: the processor must not pay it,
-    but advance_swap (which Braiins calls) and the manual claims still work."""
+    """An externally paid swap (the old pool deposit's external-Lightning
+    rows): the processor must not pay it, but advance_swap and the manual
+    claims still work."""
     from app.services.boltz_service import MANAGED_BY_EXTERNAL_PAYER
 
     svc = BoltzSwapService()
@@ -508,7 +509,7 @@ async def test_no_cooperative_claim_until_the_lockup_checks_out(db_session):
 
 @pytest.mark.asyncio
 async def test_recovery_drives_externally_paid_swaps_without_paying_them(db_session):
-    """Braiins' external-Lightning deposit: nothing pays it from our node,
+    """An externally paid swap: nothing pays it from our node,
     but recovery keeps driving it (to the claim, and to completed)."""
     from app.services.boltz_service import MANAGED_BY_EXTERNAL_PAYER
 

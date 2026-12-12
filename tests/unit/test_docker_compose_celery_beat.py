@@ -3,10 +3,10 @@
 must run Celery Beat embedded (``-B`` flag).
 
 Background: ``app/tasks/boltz_tasks.py`` defines a ``beat_schedule``
-with five periodic tasks (recover_boltz_swaps every 5 min,
-advance_braiins_deposit_sessions every 30 s, cleanup_audit_logs
-daily, bolt12_reconcile_invoices every minute,
-reconcile_utxo_labels every 5 min). Without Beat running, that
+with periodic tasks (recover_boltz_swaps every 5 min,
+check_submarine_lockups every 10 min, cleanup_audit_logs daily,
+bolt12_reconcile_invoices every minute, reconcile_utxo_labels every
+5 min). Without Beat running, that
 schedule is dead code — the periodic recovery the rest of the
 codebase counts on never fires.
 
@@ -45,7 +45,7 @@ def test_celery_worker_runs_embedded_beat() -> None:
         "celery-worker command must include ``-B`` (or ``--beat``) so "
         "the embedded scheduler fires the beat_schedule defined in "
         "app/tasks/boltz_tasks.py. Without this, periodic tasks "
-        "(recover-boltz-swaps, advance-braiins-deposit-sessions, "
+        "(recover-boltz-swaps, check-submarine-lockups, "
         "cleanup-audit-logs, bolt12-reconcile-invoices, "
         "reconcile-utxo-labels) are dead code. See the 2026-05-21 "
         "incident in the recovery notes."

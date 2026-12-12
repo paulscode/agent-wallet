@@ -256,7 +256,6 @@ async def dashboard_page(request: Request) -> Response:
             "csp_nonce": _nonce(request),
             "csrf_token": await get_csrf_token(request) or "",
             "mempool_public_url": _resolve_mempool_public_url(),
-            "braiins_deposit_enabled": settings.braiins_deposit_enabled,
             "anonymize_enabled": settings.anonymize_enabled,
             "tip_lightning_address": settings.dashboard_tip_lightning_address,
         },

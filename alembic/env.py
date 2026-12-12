@@ -22,11 +22,6 @@ from app.models.bolt12_invoice import (  # noqa: F401
 )
 from app.models.bolt12_offer import Bolt12Offer  # noqa: F401
 from app.models.boltz_swap import BoltzSwap  # noqa: F401
-from app.models.braiins_deposit_session import (  # noqa: F401
-    BraiinsDepositSession,
-    BraiinsDepositSourceKind,
-    BraiinsDepositStatus,
-)
 from app.models.utxo_label import AddressPurpose, UtxoLabel  # noqa: F401
 
 config = context.config

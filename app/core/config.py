@@ -767,9 +767,8 @@ class Settings(BaseSettings):
 
     # ── Small-channel peer catalog ──────────────────────────────────
     # A bundled list of LN peers empirically confirmed to accept ~150k
-    # sat channel opens. Powers the onboarding wizard's peer picker,
-    # the Braiins channel-mode swap-bypass, and the channel-card
-    # enrichment surface. The data lives in
+    # sat channel opens. Powers the onboarding wizard's peer picker
+    # and the channel-card enrichment surface. The data lives in
     # ``app/services/small_channel_peers.json``; the user-facing guide
     # is at ``docs/small-channel-peers.md``.
     small_channel_peer_catalog_enabled: bool = True
@@ -787,142 +786,6 @@ class Settings(BaseSettings):
     # skipped with a logged warning, so the override is robust to
     # typos.
     small_channel_peer_recommended_defaults: str = ""
-
-    # ── Braiins Deposit ────────────────────────────────────────────
-    # The feature ships enabled but never triggers any swap or
-    # payment activity until the user opens the wizard and clicks
-    # "Start", so the master kill-switch is here only as an
-    # operator-side opt-out of the UI button.
-    braiins_deposit_enabled: bool = True
-    # How many confirmations the fresh UTXO from Boltz must reach
-    # before we send to the destination. 1 is reasonable on mainnet
-    # (Boltz cooperative claim is a vanilla taproot key-spend); raise
-    # to 2-3 for paranoid operators or noisy chains.
-    braiins_deposit_confirmations_before_send: int = 1
-    # Confirmation threshold for the BROADCAST -> COMPLETED transition
-    # of the final send-to-Braiins tx.
-    braiins_deposit_confirmations_for_completion: int = 1
-    # Blocks after the send tx is broadcast before we surface a
-    # non-fatal "tx hasn't confirmed yet" warning. 144 ≈ 1 day.
-    braiins_deposit_broadcast_stuck_blocks: int = 144
-    # Safety buffer added to the Boltz invoice amount above the round
-    # deposit + estimated send fee, to absorb fee drift between quote
-    # and send time.
-    braiins_deposit_safety_buffer_sats: int = 1000
-    # Re-quote tolerance — percentage drift between the quote shown
-    # to the user and the server-side re-quote at session create
-    # time before we require explicit re-confirmation.
-    braiins_deposit_quote_staleness_pct: int = 10
-    # Continuous LND-unavailability window before a session detail
-    # surfaces a warning. Sessions never auto-FAIL on LND outages —
-    # the funds are recoverable as soon as LND comes back.
-    braiins_deposit_lnd_transient_max_age_s: int = 3600
-    # Dwell-time in CREATED before a non-fatal "started but not yet
-    # advanced" warning is surfaced. Most CREATED rows
-    # advance to SWAPPING within seconds.
-    braiins_deposit_created_ttl_s: int = 300
-    # Default on-chain fee priority for the final send-to-Braiins tx
-    # . Operators may override per-session via the wizard's
-    # Advanced disclosure.
-    braiins_deposit_send_fee_priority: str = "medium"
-    # Dust prevention.
-    # When True (default), the send-to-Braiins tx is built with NO
-    # change output — the entire fresh UTXO is spent to Braiins minus
-    # the network fee. Eliminates dust UTXOs at the wallet at the
-    # cost of slightly variable arrival amount (the bin amount is the
-    # FLOOR, not exact). When False, the legacy send path is used
-    # (LND coin-selection produces change). Feature flag for fast
-    # rollback; remove after one stable release.
-    braiins_deposit_dust_prevention_enabled: bool = True
-    # Layer 4 — when the dust-prevention check fails at send time,
-    # the session enters AWAITING_FEE_REDUCTION and a periodic
-    # re-checker promotes back to FUNDED once fees fall below the
-    # feasibility line. This cadence is how often (seconds) the
-    # advance loop reconsiders a parked session.
-    braiins_deposit_fee_reduction_recheck_s: int = 300
-    # ── External sources ──
-    # Independent kill switch for the External Source radios in the
-    # wizard. When false, ``ext_lightning`` and ``ext_onchain`` source
-    # kinds are rejected at the API layer; self-sourced
-    # flows are unaffected.
-    braiins_deposit_ext_enabled: bool = True
-    # Boltz reverse-swap invoice expiry surfaced to the user on the
-    # await_funds screen for ext-LN sessions. The actual
-    # invoice expiry is set by Boltz; this knob is also used as the
-    # frontend countdown's display ceiling.
-    braiins_deposit_ext_ln_invoice_ttl_s: int = 3600
-    # Confirmations required on a deposit to ``ext_intake_address``
-    # before we count it (ext-OC only). Matches the spirit of
-    # ``braiins_deposit_confirmations_before_send``.
-    braiins_deposit_ext_oc_confirmations: int = 1
-    # Soft TTL on AWAITING_ONCHAIN_FUNDS — after this we surface a
-    # non-fatal warning, but never auto-cancel. The user's funds may
-    # still arrive after this window and we will pick them up.
-    braiins_deposit_ext_oc_funds_ttl_s: int = 86400
-    # Fee priority for ext-OC refund sends (.c).
-    braiins_deposit_ext_oc_refund_fee_priority: str = "medium"
-    # Tier 2 inbound routability probe (on-chain deposits). Before
-    # locking funds, ask LND whether a route exists from Boltz's LN
-    # node → our node for the submarine receive amount. ADVISORY by
-    # default: a "no route" result only records a warning (the local
-    # graph view can't model Boltz's fees/htlc-limits/live-liquidity/
-    # MPP, so it's non-authoritative). Set
-    # ``braiins_deposit_routability_probe_enforce=True`` to hard-refuse
-    # on a confident "no route" result.
-    braiins_deposit_routability_probe_enabled: bool = True
-    braiins_deposit_routability_probe_enforce: bool = False
-    # Dashboard request-resilience: the session-detail endpoint
-    # drives a best-effort ``advance()`` on every poll as a "works
-    # without Celery" fallback, but the Celery beat ticker also advances
-    # sessions. Skip the detail-read advance when this session was
-    # advanced via a detail read within this many seconds, so a tight
-    # poll can't issue redundant get_channels / confirmation calls over
-    # Tor. 0 disables the throttle (advance on every read).
-    braiins_deposit_detail_advance_min_interval_s: int = 3
-    # Observability: log a warning when a slow dashboard-side
-    # backend call (e.g. the detail-read advance, which fans out to LND
-    # get_channels + mempool confirmation lookups over Tor) exceeds this
-    # many seconds, so slow-backend episodes surface in ops rather than
-    # only as user reports.
-    dashboard_slow_call_warn_s: float = 5.0
-    # Channel-open alternative for on-chain deposits (swap-bypass). When
-    # enabled, on-chain sources can fund the deposit by OPENING a channel
-    # to a preset peer instead of a submarine swap — bypassing the inbound
-    # routing the submarine leg needs. Enabled by default: this only makes
-    # the per-deposit "Open a channel instead" toggle AVAILABLE — the user
-    # still opts in per deposit, and a deposit only proceeds with a
-    # reachable peer + an eligible amount. Peer config is pre-populated
-    # from the onboarding presets; set this False to hide the option
-    # entirely.
-    braiins_deposit_channel_open_enabled: bool = True
-    # Primary preset peer — the large-amount default. Chosen when the channel
-    # capacity is ≥ ``..._peer_min_sats`` (that min IS the primary-vs-small
-    # discriminator). Values mirror the onboarding wizard's preset nodes.
-    # These are the upstream project's recommended public LN peers; forks /
-    # operators can repoint them (here and in the dashboard onboarding presets)
-    # to any node they prefer.
-    braiins_deposit_channel_peer_pubkey: str = "0322d0e43b3d92d30ed187f4e101a9a9605c3ee5fc9721e6dac3ce3d7732fbb13e"
-    braiins_deposit_channel_peer_host: str = "164.92.106.32:9735"
-    braiins_deposit_channel_peer_min_sats: int = 1_000_000
-    braiins_deposit_channel_peer_max_sats: int = 0  # 0 = no cap
-    # Secondary small-channels preset — the otherwise default (capacity below
-    # the primary node's min, down to this node's own min).
-    braiins_deposit_channel_peer_small_pubkey: str = (
-        "02a98c86ef366ce226aad6e7706959456e1701058915c3cbf527b37da143bb1441"
-    )
-    braiins_deposit_channel_peer_small_host: str = "146.190.169.210:9735"
-    braiins_deposit_channel_peer_small_min_sats: int = 150_000
-    braiins_deposit_channel_peer_small_max_sats: int = 0
-    # Confs before the freshly-opened channel is considered usable.
-    braiins_deposit_channel_activation_confs: int = 3
-    # Soft TTL on OPENING_CHANNEL before we surface a "stuck" warning
-    # (never auto-FAIL / never auto-move funds).
-    braiins_deposit_channel_open_timeout_s: int = 7200
-    # Fee priority for the channel funding tx.
-    braiins_deposit_channel_fee_priority: str = "medium"
-    # Extra capacity headroom (fraction) above the bare reserve+safety
-    # sizing, to absorb Boltz/miner fee drift between open and reverse-swap.
-    braiins_deposit_channel_capacity_headroom_pct: float = 0.01
 
     # ── Anonymize ──────────────────────────────────────────────────
     # Opt-in (OFF by default). This subsystem handles wallet seeds and
@@ -1065,9 +928,8 @@ class Settings(BaseSettings):
     anonymize_prohibit_gossip_at_routing: bool = True
     anonymize_coop_sig_timeout_s: int = 120
     anonymize_coop_sig_max_attempts: int = 3
-    # On-chain inbound pre-flight (mirrors the Braiins on-chain deposit
-    # inbound gate). An on-chain-sourced session's mandated first hop is
-    # a submarine swap, which requires THIS node to RECEIVE the bin
+    # On-chain inbound pre-flight. An on-chain-sourced session's mandated
+    # first hop is a submarine swap, which requires THIS node to RECEIVE the bin
     # amount over Lightning from the swap provider (Boltz pays our
     # invoice = inbound routing into us). If our inbound capacity can't
     # plausibly cover it, the session is structurally un-completable: it
@@ -1076,9 +938,9 @@ class Settings(BaseSettings):
     # such a session up front (byte-pinned ``creation_unavailable``).
     # This is a purely LOCAL check (reads our own channels) — no
     # third-party egress, so it does not touch the egress-isolation
-    # invariant. (The Braiins Tier-2 routability probe is deliberately
-    # NOT ported: it fetches Boltz node pubkeys over the shared,
-    # non-isolated Boltz transport, which would breach that invariant.)
+    # invariant. (A routability probe would have to fetch the provider's
+    # node pubkeys over the shared, non-isolated swap transport, which
+    # would breach that invariant, so there is none.)
     anonymize_inbound_preflight_enabled: bool = True
 
     # Robustness / recovery.

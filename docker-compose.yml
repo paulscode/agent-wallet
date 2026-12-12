@@ -275,7 +275,7 @@ services:
     # ``beat_schedule`` defined in ``app/tasks/boltz_tasks.py``
     # actually fires. Without this the periodic tasks
     # (``recover-boltz-swaps`` every 5 min,
-    # ``advance-braiins-deposit-sessions`` every 30 s,
+    # ``check-submarine-lockups`` every 10 min,
     # ``cleanup-audit-logs`` daily, etc.) are dead code — the bug
     # this caught on 2026-05-21: a wedged swap had no scheduled
     # reconciliation, so manual recovery was the only path.

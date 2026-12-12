@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: MIT
 """On-chain inbound pre-flight gate for anonymize session creation.
 
-Mirrors the Braiins on-chain deposit inbound gate
-(``test_braiins_deposit_service.TestInboundPreflightGate``). An
-on-chain anonymize source funds via a submarine swap, which needs THIS
+An on-chain anonymize source funds via a submarine swap, which needs THIS
 node to RECEIVE the bin amount over Lightning from the provider — so an
 inbound-starved node can't complete it. The gate catches that at create
-time, before any funds move. Tier 2 (routability probe) is intentionally
-NOT ported (its Boltz egress would breach the isolation invariant), so
-there is nothing here that mirrors ``TestRoutabilityProbe``.
+time, before any funds move. There is intentionally no routability
+probe (its provider egress would breach the isolation invariant).
 """
 
 from __future__ import annotations

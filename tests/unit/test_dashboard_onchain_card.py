@@ -6,7 +6,7 @@ When a wallet's only UTXO is mid-spend, LND reports
 The card must headline the real total (confirmed + pending) rather than
 "0 sats", with a small note clarifying the pending portion. Crucially,
 the *spendable* figure (``confirmedBalance``, used by send / cold-
-storage / Braiins gates) must stay confirmed-only — display only.
+storage gates) must stay confirmed-only — display only.
 
 Regex-against-source guards (the SPA isn't headless-testable here).
 """
@@ -60,5 +60,5 @@ def test_spendable_balance_stays_confirmed_only() -> None:
     )
     assert m, "confirmedBalance getter missing"
     assert "unconfirmed" not in m.group("b"), (
-        "confirmedBalance must remain confirmed-only — send / cold-storage / Braiins spendability gates depend on it"
+        "confirmedBalance must remain confirmed-only — send / cold-storage spendability gates depend on it"
     )

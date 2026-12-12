@@ -549,9 +549,7 @@ async def _audit_channel_open(
 # via a Boltz reverse swap, waits for the claim to CONFIRM, then recycles
 # the returned capital into the next open. Unlike the parallel path it is
 # strictly sequential and settle-aware. See
-# ``internal_docs/inbound_bootstrap_plan.md`` and
-# ``braiins_deposit_service`` (whose open→swap→settle state machine this
-# mirrors).
+# ``internal_docs/inbound_bootstrap_plan.md``.
 
 
 def _set_bootstrap_param(run: ChannelMixRun, key: str, value: Any) -> None:
@@ -967,8 +965,7 @@ async def _advance_bootstrap_round(db: AsyncSession, run: ChannelMixRun, idx: in
         # Persist the funding txid immediately — the open-idempotency guard
         # (top of this branch) is only durable once committed, so a crash
         # before the tick's final commit must not lose it and re-broadcast
-        # a second funding tx (mirrors Braiins ``channel_open_txid``;
-        # double-opening would double-spend the recyclable capital). Safe
+        # a second funding tx (double-opening would double-spend the recyclable capital). Safe
         # to commit mid-tick: sessions are ``expire_on_commit=False`` and a
         # concurrent tick that grabs the row now just sees ``open_pending``.
         await db.commit()

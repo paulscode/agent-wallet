@@ -31,13 +31,9 @@ celery_app = Celery(
     # startup so their ``@celery_app.task`` decorators actually
     # register. Without this, only tasks defined directly in
     # ``boltz_tasks`` (the ``-A`` target) are known to the worker
-    # — beat tries to enqueue ``advance_braiins_deposit_sessions``
-    # every 30 s and the worker rejects it with
-    # ``KeyError: 'advance_braiins_deposit_sessions'`` because the
-    # decorator in :mod:`app.tasks.braiins_deposit_tasks` never
-    # ran. Caught 2026-06-05 alongside the bolt12-telemetry
-    # rollout. Add future task modules here.
-    include=["app.tasks.braiins_deposit_tasks", "app.tasks.channel_mix_tasks"],
+    # and beat's entries for the others fail with ``KeyError`` in the
+    # worker. Add future task modules here.
+    include=["app.tasks.channel_mix_tasks"],
 )
 
 celery_app.conf.update(
@@ -110,14 +106,6 @@ celery_app.conf.update(
         "reconcile-utxo-labels": {
             "task": "reconcile_utxo_labels",
             "schedule": 300.0,  # Every 5 minutes
-        },
-        # Braiins Deposit periodic ticker. The dashboard's 5 s
-        # poller drives forward progress when the user is watching;
-        # this Celery task is the safety net for sessions where
-        # the operator closed the browser before COMPLETED.
-        "advance-braiins-deposits": {
-            "task": "advance_braiins_deposit_sessions",
-            "schedule": 30.0,  # Every 30 seconds
         },
         # Preventive Tor age rotation. Issues SIGNAL HUP at
         # ``TOR_ROTATION_INTERVAL_DAYS`` cadence so accumulated guard-
@@ -293,15 +281,14 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
                 pin_chan_id = getattr(swap, "outgoing_chan_id", None) or None
                 # MPP and a first-hop pin are mutually exclusive: LND drops the
                 # pin when max_parts>1 (parts may need different first hops), so
-                # a pinned drain (bootstrap round / Braiins channel-open) MUST
+                # a pinned drain (a bootstrap round) MUST
                 # go single-path or it would drain the wrong channels. Only
                 # enable MPP when we are NOT pinning.
                 max_parts = 1 if pin_chan_id else int(settings.boltz_payment_max_parts)
                 pay_result, pay_error = await lnd.send_payment_v2(
                     payment_request=swap.boltz_invoice,
-                    # Pin the first hop when set (bootstrap drain / Braiins
-                    # channel-open flow drains its freshly-opened channel);
-                    # None = LND routes.
+                    # Pin the first hop when set (the bootstrap drain empties
+                    # its freshly-opened channel); None = LND routes.
                     outgoing_chan_id=pin_chan_id,
                     fee_limit_sats=fee_limit_sats,
                     timeout_seconds=120,
@@ -1033,7 +1020,7 @@ async def _run_rotate_tor_age() -> dict[str, Any]:
 
     Behaviour:
       - In-flight gated. If anything looks live (LN HTLCs, Boltz
-        swaps, Braiins deposits, anonymize sessions, step-up,
+        swaps, anonymize sessions, step-up,
         BOLT 12), defer to next tick. Identical safety guarantee
         to the watchdog's NEWNYM gate.
       - Issues SIGNAL HUP (NOT NEWNYM) — HUP is the gentler reload

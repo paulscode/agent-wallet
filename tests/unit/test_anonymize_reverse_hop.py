@@ -386,7 +386,7 @@ async def test_exiting_lnd_pay_failure_decrements_k_when_room(
 # ticks and routes the session to ``AWAITING_RECONCILIATION`` with
 # ``mpp_k_floor_exhausted`` even when the original HTLC is alive at
 # the destination. This was the same bug class as the 2026-05-21
-# Braiins Deposit incident. The fix broadens the transient check to
+# incident. The fix broadens the transient check to
 # the same set ``send_payment_v2`` surfaces.
 
 

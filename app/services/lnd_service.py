@@ -660,10 +660,9 @@ class LNDService:
         channel exists yet (e.g. funding still pending). ``(None, err)`` on
         an LND error.
 
-        Used by the Braiins channel-open flow to detect activation
-        (callers check the returned dict's ``active`` flag) and to resolve
-        the channel's short ``chan_id`` for pinning the reverse-swap
-        payment's outgoing channel.
+        Callers check the returned dict's ``active`` flag to detect
+        activation and resolve the channel's short ``chan_id`` for pinning
+        a reverse-swap payment's outgoing channel.
         """
         channels, error = await self.get_channels()
         if error is not None:
@@ -1418,8 +1417,8 @@ class LNDService:
             # routerrpc and dropped from LND's REST gateway on recent versions,
             # which then reject the whole request with
             # ``unknown field "outgoing_chan_id"`` (HTTP 400) — no payment is
-            # ever created, so a pinned send (bootstrap drain, Braiins
-            # channel-open drain) loops forever as a "transient" error.
+            # ever created, so a pinned send (the bootstrap drain) loops
+            # forever as a "transient" error.
             # Repeated uint64 marshals as an array of decimal strings.
             body["outgoing_chan_ids"] = [str(outgoing_chan_id)]
             # A first-hop pin and MPP are mutually exclusive: LND silently
@@ -2003,35 +2002,6 @@ class LNDService:
                 }
             )
         return out, None
-
-    async def get_transactions(
-        self,
-        *,
-        start_height: int = 0,
-        end_height: int = -1,
-        account: str = "",
-    ) -> tuple[Optional[list[dict]], Optional[str]]:
-        """Return the wallet's on-chain transaction history (LND
-        ``GetTransactions``).
-
-        Each entry surfaces ``tx_hash``, ``num_confirmations``,
-        ``output_details`` (outputs the wallet sees, including
-        ``address`` + ``amount``), and ``previous_outpoints`` (input
-        outpoints in ``txid:vout`` form). Used by the Braiins-Deposit
-        crash-recovery path to reconcile a
-        send tx that landed on chain just before the process died.
-        """
-        params: dict[str, str] = {
-            "start_height": str(int(start_height)),
-            "end_height": str(int(end_height)),
-        }
-        if account:
-            params["account"] = account
-        data, error = await self._request("GET", "/v1/transactions", params=params, idempotent=True)
-        if error:
-            return None, error
-        assert data is not None
-        return list(data.get("transactions") or []), None
 
     # ─── Channel Management ──────────────────────────────────────────
 

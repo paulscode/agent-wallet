@@ -704,16 +704,6 @@ run_config() {
     anonymize_enabled_initial="$(get_env ANONYMIZE_ENABLED "true")"
     prompt_bool anonymize_enabled_initial "Enable anonymize feature?" "$anonymize_enabled_initial"
 
-    # ── Braiins Deposit (offered to all users; defaults are good) ──
-    echo ""
-    echo -e "  ${DIM}Braiins Deposit: guided round-amount deposit flow for Braiins Hashpower${RESET}"
-    echo -e "  ${DIM}(and similar services). Converts Lightning balance to a fresh Taproot${RESET}"
-    echo -e "  ${DIM}UTXO via Boltz, then sends a clean round amount on-chain — bypassing${RESET}"
-    echo -e "  ${DIM}Braiins' anti-fraud manual-review delay. See docs/braiins_deposit.md.${RESET}"
-    local braiins_deposit_enabled_initial
-    braiins_deposit_enabled_initial="$(get_env BRAIINS_DEPOSIT_ENABLED "true")"
-    prompt_bool braiins_deposit_enabled_initial "Enable Braiins Deposit?" "$braiins_deposit_enabled_initial"
-
     # ── Generate / preserve at-rest encryption keys ──
     # The anonymize feature requires several Fernet bundles + an HMAC
     # account key. Generate any that are unset; preserve existing keys
@@ -909,16 +899,6 @@ ANONYMIZE_LIQUID_SEED_FERNET=${anonymize_liquid_seed_fernet}
     lnd_velocity_window="$(get_env LND_VELOCITY_WINDOW_SECONDS "900")"
     boltz_use_tor="$(get_env BOLTZ_USE_TOR "true")"
     boltz_fallback_clearnet="$(get_env BOLTZ_FALLBACK_CLEARNET "false")"
-    # ── Braiins Deposit defaults ──
-    braiins_deposit_enabled="$braiins_deposit_enabled_initial"
-    braiins_deposit_confirmations_before_send="$(get_env BRAIINS_DEPOSIT_CONFIRMATIONS_BEFORE_SEND "1")"
-    braiins_deposit_confirmations_for_completion="$(get_env BRAIINS_DEPOSIT_CONFIRMATIONS_FOR_COMPLETION "1")"
-    braiins_deposit_broadcast_stuck_blocks="$(get_env BRAIINS_DEPOSIT_BROADCAST_STUCK_BLOCKS "144")"
-    braiins_deposit_safety_buffer_sats="$(get_env BRAIINS_DEPOSIT_SAFETY_BUFFER_SATS "1000")"
-    braiins_deposit_quote_staleness_pct="$(get_env BRAIINS_DEPOSIT_QUOTE_STALENESS_PCT "10")"
-    braiins_deposit_lnd_transient_max_age_s="$(get_env BRAIINS_DEPOSIT_LND_TRANSIENT_MAX_AGE_S "3600")"
-    braiins_deposit_created_ttl_s="$(get_env BRAIINS_DEPOSIT_CREATED_TTL_S "300")"
-    braiins_deposit_send_fee_priority="$(get_env BRAIINS_DEPOSIT_SEND_FEE_PRIORITY "medium")"
     cors_origins="$(get_env CORS_ORIGINS "")"
     enable_sign_address_api="$(get_env ENABLE_SIGN_ADDRESS_API "true")"
     enable_sign_node_api="$(get_env ENABLE_SIGN_NODE_API "true")"
@@ -1395,37 +1375,6 @@ BOLTZ_API_URL=https://api.boltz.exchange/v2
 BOLTZ_ONION_URL=http://boltzzzbnus4m7mta3cxmflnps4fp7dueu2tgurstbvrbt6xswzcocyd.onion/api/v2
 BOLTZ_USE_TOR=${boltz_use_tor}
 BOLTZ_FALLBACK_CLEARNET=${boltz_fallback_clearnet}
-
-# ── Braiins Deposit (round-amount Hashpower deposit flow) ──
-# See docs/braiins_deposit.md.
-# Master kill-switch; hides the On-chain-tab button and 404s the API
-# when false.
-BRAIINS_DEPOSIT_ENABLED=${braiins_deposit_enabled}
-# Confirmations required on the fresh Boltz claim UTXO before we send
-# to the destination. 1 is reasonable on mainnet; raise for noisy
-# chains or paranoid setups.
-BRAIINS_DEPOSIT_CONFIRMATIONS_BEFORE_SEND=${braiins_deposit_confirmations_before_send}
-# Confirmation threshold for the BROADCAST -> COMPLETED transition of
-# the final send-to-Braiins tx.
-BRAIINS_DEPOSIT_CONFIRMATIONS_FOR_COMPLETION=${braiins_deposit_confirmations_for_completion}
-# Blocks-since-broadcast before we surface a non-fatal "tx hasn't
-# confirmed" warning on the session detail. ~144 ≈ 1 day.
-BRAIINS_DEPOSIT_BROADCAST_STUCK_BLOCKS=${braiins_deposit_broadcast_stuck_blocks}
-# Extra headroom on the Boltz invoice amount above the round deposit
-# + estimated send fee, to absorb fee drift between quote and send.
-BRAIINS_DEPOSIT_SAFETY_BUFFER_SATS=${braiins_deposit_safety_buffer_sats}
-# Percent drift between the wizard's submitted quote and a fresh
-# server-side re-quote before we 409 and force re-confirmation.
-BRAIINS_DEPOSIT_QUOTE_STALENESS_PCT=${braiins_deposit_quote_staleness_pct}
-# Continuous LND-unavailability window before a "stuck for Ns" warning
-# is appended to the session's error_message (never auto-FAIL).
-BRAIINS_DEPOSIT_LND_TRANSIENT_MAX_AGE_S=${braiins_deposit_lnd_transient_max_age_s}
-# Max dwell time in CREATED before a non-fatal warning is surfaced on
-# the session detail.
-BRAIINS_DEPOSIT_CREATED_TTL_S=${braiins_deposit_created_ttl_s}
-# Default on-chain fee priority for the final send (low|medium|high).
-# Operators can override per-session via the wizard's Advanced disclosure.
-BRAIINS_DEPOSIT_SEND_FEE_PRIORITY=${braiins_deposit_send_fee_priority}
 
 # ── Network ──
 BITCOIN_NETWORK=${bitcoin_network}

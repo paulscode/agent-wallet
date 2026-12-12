@@ -108,7 +108,7 @@ class BoltzSwap(Base):
         nullable=True,
     )
     # Optional outgoing short-channel-id to pin the LN payment's first hop
-    # (reverse swaps only). Set by the Braiins channel-open flow so the
+    # (reverse swaps only). Set by the inbound bootstrap drain so the
     # reverse-swap payment drains the freshly-opened channel; NULL = let
     # LND choose the route (the default for every other caller).
     outgoing_chan_id: Mapped[Optional[str]] = mapped_column(

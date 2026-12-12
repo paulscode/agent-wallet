@@ -15,7 +15,6 @@ The surfaces queried, in priority order:
 |------------------------------------|----------------------------------------------|
 | LN HTLCs                           | LND ``/v1/payments?include_incomplete=true`` |
 | BoltzSwaps non-terminal            | DB: PAYING_INVOICE/INVOICE_PAID/CLAIMING/CLAIMED |
-| Braiins Deposit sessions           | DB: non-terminal status                      |
 | Anonymize sessions                 | DB: ``AnonymizeService.in_flight_count()``   |
 | Anonymize step-up nonce in-flight  | DB: ``anonymize_stepup_state`` (kind='nonce', unexpired) |
 | BOLT12 invoice request in-flight   | DB: status in (PENDING, INVOICE_RECEIVED)    |
@@ -57,7 +56,6 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 # longer than to interrupt something genuinely in-flight.
 _LND_PROBE_TIMEOUT_S = 5.0
 _BOLTZ_STUCK_AFTER_S = 60 * 60  # 1 hour
-_BRAIINS_STUCK_AFTER_S = 2 * 60 * 60  # 2 hours
 _STEPUP_NONCE_MAX_AGE_S = 10 * 60  # 10 minutes
 _BOLT12_STUCK_AFTER_S = 30 * 60  # 30 minutes
 # NOTE: cold-storage swaps and inbound-liquidity swaps are stored
@@ -176,24 +174,6 @@ async def _boltz_swap_non_terminal_count(db: AsyncSession) -> int:
     return 1 if result.first() is not None else 0
 
 
-async def _braiins_session_non_terminal_count(db: AsyncSession) -> int:
-    from app.models.braiins_deposit_session import (
-        NON_TERMINAL_STATUSES,
-        BraiinsDepositSession,
-    )
-
-    cutoff = _now() - timedelta(seconds=_BRAIINS_STUCK_AFTER_S)
-    result = await db.execute(
-        select(BraiinsDepositSession.id)
-        .where(
-            BraiinsDepositSession.status.in_(list(NON_TERMINAL_STATUSES)),
-            BraiinsDepositSession.updated_at > cutoff,
-        )
-        .limit(1)
-    )
-    return 1 if result.first() is not None else 0
-
-
 async def _anonymize_session_in_flight_count() -> int:
     """Reuses the existing ``AnonymizeService.in_flight_count()``
     helper at app/services/anonymize/service.py:340. Failure is
@@ -302,10 +282,6 @@ async def check_in_flight(session_factory: SessionFactory) -> InFlightResult:
     probes: list[tuple[str, asyncio.Task]] = [
         ("lnd_htlc", asyncio.create_task(_lnd_htlc_in_flight())),
         ("boltz_swap", asyncio.create_task(_scoped_db_probe(session_factory, _boltz_swap_non_terminal_count))),
-        (
-            "braiins_deposit",
-            asyncio.create_task(_scoped_db_probe(session_factory, _braiins_session_non_terminal_count)),
-        ),
         ("anonymize_session", asyncio.create_task(_anonymize_session_in_flight_count())),
         ("anonymize_stepup", asyncio.create_task(_scoped_db_probe(session_factory, _stepup_nonce_pending_count))),
         (

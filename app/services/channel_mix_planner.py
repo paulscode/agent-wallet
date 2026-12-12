@@ -122,7 +122,7 @@ BOOTSTRAP_BOLTZ_FEE_PCT = 0.0025
 BOOTSTRAP_SWAP_VBYTES = 300
 
 # Routing-fee budget for paying Boltz's hold invoice out the freshly
-# opened channel (mirrors the Braiins-deposit 3% headroom). The
+# opened channel (3% headroom). The
 # channel's drainable outbound must cover the drain amount PLUS this
 # budget, else the LN payment can't route and the round produces no
 # inbound (plan §7.1).
@@ -170,7 +170,7 @@ BOOTSTRAP_DEFAULT_BOLTZ_MIN_SATS = 25_000
 BOOTSTRAP_DEFAULT_BOLTZ_MAX_SATS = 25_000_000
 
 # Slack the executor leaves between the recyclable balance and a new
-# channel open, so a small concurrent spend (Anonymize / Braiins / manual
+# channel open, so a small concurrent spend (Anonymize / manual
 # send draw from the same UTXO set) doesn't push an in-flight open into a
 # insufficient-funds failure (plan §6, §7.4).
 BOOTSTRAP_HEADROOM_SATS = 10_000

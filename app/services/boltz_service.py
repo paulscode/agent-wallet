@@ -46,7 +46,6 @@ from app.core.utils import force_remote_dns_socks
 from app.models.boltz_swap import BoltzSwap, SwapStatus
 from app.services.boltz_lockup_verify import (
     verify_reverse_lockup_address,
-    verify_submarine_lockup_address,
 )
 from app.services.health import register_health
 
@@ -60,9 +59,10 @@ BOLTZ_MAX_AMOUNT_SATS = 25_000_000
 WALLET_SWAP_TX_MAX_FEE_SATS = 20_000
 
 # ``boltz_swaps.managed_by`` for a reverse swap whose invoice someone else
-# pays (Braiins' external-Lightning deposit). The wallet's processor and
-# startup recovery must never pay it from our LND; ``advance_swap`` and the
-# manual claim retries still drive and claim it. Any other ``managed_by``
+# pays (the external-Lightning deposits of the removed pool deposit feature;
+# nothing writes it any more, but old rows must stay drivable). The wallet's
+# processor and startup recovery must never pay it from our LND;
+# ``advance_swap`` and the manual claim retries still drive and claim it. Any other ``managed_by``
 # value means another feature drives the swap entirely.
 MANAGED_BY_EXTERNAL_PAYER = "external_payer"
 
@@ -294,16 +294,6 @@ class BoltzSwapService:
         self._pair_info_cache: Optional[dict] = None
         self._pair_info_cached_at: Optional[datetime] = None
         self._pair_info_stale: Optional[dict] = None
-        # Submarine-side pair-info cache (on-chain → LN).
-        self._submarine_pair_info_cache: Optional[dict] = None
-        self._submarine_pair_info_cached_at: Optional[datetime] = None
-        self._submarine_pair_info_stale: Optional[dict] = None
-        # Boltz LN node pubkeys (``/v2/nodes``). Used by the on-chain
-        # deposit routability probe (Tier 2). Long TTL — node pubkeys
-        # change very rarely. Same two-slot fresh/stale shape.
-        self._nodes_cache: Optional[list] = None
-        self._nodes_cached_at: Optional[datetime] = None
-        self._nodes_stale: Optional[list] = None
         # Tor circuit-skip backoff. If Tor connection attempts
         # have been failing we exponentially extend the window in
         # which we skip the Tor attempt entirely and go straight to
@@ -576,312 +566,6 @@ class BoltzSwapService:
         except Exception as e:
             return None, f"Failed to parse pair info: {e}"
 
-    async def get_submarine_pair_info(self) -> tuple[Optional[dict], Optional[str]]:
-        """Fetch current BTC/BTC submarine swap fees and limits
-        (on-chain → Lightning). Same caching shape as the reverse
-        pair-info helper.
-
-        Submarine swaps go ``/swap/submarine`` (the inverse direction
-        of reverse swaps): the user funds an on-chain lockup, Boltz
-        pays the wallet's Lightning invoice. The fee structure mirrors
-        reverse swaps but the miner-fee fields are slightly different
-        (``lockup`` is paid by the user on the funding tx; ``claim``
-        is paid by Boltz to claim the lockup after settlement).
-        """
-        now = _utc_now()
-        if (
-            self._submarine_pair_info_cache
-            and self._submarine_pair_info_cached_at
-            and (now - self._submarine_pair_info_cached_at).total_seconds() < 60
-        ):
-            return self._submarine_pair_info_cache, None
-
-        data, error = await self._request("GET", "/swap/submarine")
-        if error:
-            if self._submarine_pair_info_stale is not None:
-                logger.warning(
-                    "Boltz submarine pair-info fetch failed (%s) — serving stale cache from %s",
-                    error,
-                    self._submarine_pair_info_cached_at,
-                )
-                return {**self._submarine_pair_info_stale, "stale": True}, None
-            return None, error
-        assert data is not None
-
-        try:
-            btc_pair = data.get("BTC", {}).get("BTC", {})
-            if not btc_pair:
-                return None, "BTC/BTC submarine pair not found in Boltz response"
-            info = {
-                "min": btc_pair.get("limits", {}).get("minimal", BOLTZ_MIN_AMOUNT_SATS),
-                "max": btc_pair.get("limits", {}).get("maximal", BOLTZ_MAX_AMOUNT_SATS),
-                "fees_percentage": btc_pair.get("fees", {}).get("percentage", 0.1),
-                "fees_miner_lockup": btc_pair.get("fees", {}).get("minerFees", 462)
-                if isinstance(btc_pair.get("fees", {}).get("minerFees"), int)
-                else btc_pair.get("fees", {}).get("minerFees", {}).get("lockup", 462),
-                "hash": btc_pair.get("hash", ""),
-            }
-            self._submarine_pair_info_cache = info
-            self._submarine_pair_info_cached_at = now
-            self._submarine_pair_info_stale = info
-            return info, None
-        except Exception as e:
-            return None, f"Failed to parse submarine pair info: {e}"
-
-    async def get_ln_node_pubkeys(self) -> tuple[Optional[list], Optional[str]]:
-        """Fetch Boltz's BTC Lightning node public keys (``/v2/nodes``).
-
-        Returns a deduplicated list of lowercase hex pubkeys (Boltz runs
-        more than one implementation — e.g. LND and CLN — so there can be
-        several). Used by the on-chain deposit routability probe to ask
-        LND "is there a route from Boltz → us?".
-
-        Cached for 1 h in the fresh slot (node pubkeys change rarely),
-        with a never-expiring stale slot served when Boltz is briefly
-        unreachable. Best-effort: callers treat a ``(None, err)`` result
-        as "probe unavailable" rather than fatal.
-        """
-        now = _utc_now()
-        if self._nodes_cache and self._nodes_cached_at and (now - self._nodes_cached_at).total_seconds() < 3600:
-            return self._nodes_cache, None
-
-        data, error = await self._request("GET", "/nodes")
-        if error:
-            if self._nodes_stale is not None:
-                logger.warning(
-                    "Boltz nodes fetch failed (%s) — serving stale cache from %s",
-                    error,
-                    self._nodes_cached_at,
-                )
-                return self._nodes_stale, None
-            return None, error
-        assert data is not None
-
-        try:
-            btc = data.get("BTC", {}) or {}
-            pubkeys: list[str] = []
-            for impl in btc.values():
-                if not isinstance(impl, dict):
-                    continue
-                pk = impl.get("publicKey")
-                if isinstance(pk, str) and pk:
-                    pk_l = pk.strip().lower()
-                    if pk_l not in pubkeys:
-                        pubkeys.append(pk_l)
-            if not pubkeys:
-                return None, "No BTC Lightning node pubkeys in Boltz response"
-            self._nodes_cache = pubkeys
-            self._nodes_cached_at = now
-            self._nodes_stale = pubkeys
-            return pubkeys, None
-        except Exception as e:
-            return None, f"Failed to parse Boltz nodes: {e}"
-
-    async def create_submarine_swap(
-        self,
-        db: AsyncSession,
-        *,
-        api_key_id: UUID,
-        invoice: str,
-        invoice_amount_sats: int,
-        pair_hash: Optional[str] = None,
-    ) -> tuple[Optional[BoltzSwap], Optional[str]]:
-        """Create a Boltz submarine swap (on-chain → Lightning).
-
-        The wallet supplies a BOLT11 invoice it wants paid; Boltz
-        returns the on-chain lockup address the wallet then funds.
-        Once Boltz observes the funding tx, it pays the invoice.
-
-        Differs from the reverse swap creation: there is no preimage
-        for the wallet to mint — the BOLT11 invoice already carries
-        the payment hash, and Boltz reveals the preimage by paying.
-        The wallet keeps a refund keypair so a stuck swap can be
-        recovered via Boltz's cooperative-refund endpoint or the
-        script-path spend after timeout.
-
-        Persists a ``BoltzSwap`` row with ``direction=REVERSE`` (we
-        reuse the existing model — the original direction was an
-        over-narrow concept; both swap kinds use the same
-        schema and the reverse/submarine distinction is captured by
-        which fields are populated). Returns ``(swap, None)`` on
-        success or ``(None, error)``.
-        """
-        if invoice_amount_sats <= 0:
-            return None, "invoice_amount_sats must be positive"
-
-        # Bind the fairness bound to the actual obligation Boltz will
-        # settle, not just the caller-supplied amount. The BOLT11
-        # invoice's encoded principal is what Boltz pays; if it diverges
-        # from ``invoice_amount_sats`` the lockup ceiling computed below
-        # would be keyed off the wrong figure. An amountless invoice
-        # (no principal) cannot be priced, so refuse it. Fails closed.
-        from app.core.bolt11 import principal_sats_from_bolt11
-
-        invoice_principal = principal_sats_from_bolt11(invoice)
-        if invoice_principal is None:
-            return None, "invoice does not encode an amount; cannot price the swap"
-        if invoice_principal != invoice_amount_sats:
-            return None, (
-                f"invoice principal ({invoice_principal:,} sats) does not match "
-                f"requested amount ({invoice_amount_sats:,} sats)"
-            )
-
-        pair_info, err = await self.get_submarine_pair_info()
-        if err or pair_info is None:
-            return None, f"Failed to fetch submarine pair info: {err or 'no data'}"
-        min_amt = int(pair_info.get("min", BOLTZ_MIN_AMOUNT_SATS))
-        max_amt = int(pair_info.get("max", BOLTZ_MAX_AMOUNT_SATS))
-        if invoice_amount_sats < min_amt or invoice_amount_sats > max_amt:
-            return None, (f"Amount must be between {min_amt:,} and {max_amt:,} sats")
-
-        try:
-            refund_private_key_hex, refund_public_key_hex = _generate_keypair()
-        except RuntimeError as e:
-            return None, str(e)
-
-        swap_request: dict = {
-            "from": "BTC",
-            "to": "BTC",
-            "invoice": invoice,
-            "refundPublicKey": refund_public_key_hex,
-        }
-        # NOTE: ``pairHash`` is intentionally omitted. Boltz treats
-        # ``pairHash`` as an opt-in freshness assertion — if the
-        # echoed hash doesn't match Boltz's current pair config the
-        # request is rejected with "invalid pair hash". The pair info
-        # is cached for 60s on our side, and Boltz periodically
-        # updates submarine fees, so any cache-vs-live drift turns a
-        # legitimate user submission into a hard failure with no
-        # automatic recovery. Omitting ``pairHash`` makes Boltz
-        # price the swap at current rates instead. The anonymize
-        # submarine path (boltz_egress.create_submarine_swap) takes
-        # the same approach and has been running cleanly in
-        # production.
-
-        data, error = await self._request(
-            "POST",
-            "/swap/submarine",
-            swap_request,
-            allow_clearnet_fallback=False,
-        )
-        if error:
-            return None, f"Boltz submarine-swap creation failed: {error}"
-        assert data is not None
-        if "id" not in data:
-            return None, "Boltz response missing 'id' field"
-
-        # ── Verify the lockup address ──
-        # The on-chain deposit funds ``data["address"]`` directly. Before
-        # we persist (and the deposit flow funds) it, prove the address
-        # commits to the swap tree + OUR refund key, exactly like the
-        # anonymize submarine path does. A malicious
-        # Boltz that returns an address it solely controls — not a real
-        # swap output — is rejected here, so funds are never sent to an
-        # unrecoverable destination. Fails closed on any verifier error.
-        lockup_address = data.get("address")
-        if not lockup_address:
-            return None, "Boltz response missing lockup 'address' field"
-        # The tree must commit to OUR invoice's payment hash: a claim leaf
-        # with a hash whose preimage Boltz already knows would let it take
-        # the lockup without paying the invoice.
-        from app.core.bolt11 import payment_hash_from_bolt11
-
-        submarine_payment_hash = payment_hash_from_bolt11(invoice)
-        if submarine_payment_hash is None:
-            return None, "cannot read the payment hash from the invoice"
-        ok, reason = verify_submarine_lockup_address(
-            swap_tree_json=data.get("swapTree"),
-            refund_public_key_hex=refund_public_key_hex,
-            lockup_address=lockup_address,
-            network=settings.bitcoin_network,
-            preimage_hash_hex=submarine_payment_hash,
-            timeout_block_height=data.get("timeoutBlockHeight"),
-            current_block_height=await self._tip_height_for_check(),
-            claim_public_key_hex=data.get("claimPublicKey"),
-        )
-        if not ok:
-            return None, f"Boltz submarine lockup address failed verification: {reason}"
-
-        # ── Bound the funded amount ──
-        # We fund Boltz's returned ``expectedAmount`` verbatim. Cap it to
-        # the locally-computed fair lockup (invoice + pct fee + lockup
-        # miner fee) plus a small slack so a malicious/compromised Boltz
-        # can't inflate ``expectedAmount`` and make us silently over-fund.
-        expected_amount = int(data.get("expectedAmount", 0) or 0)
-        try:
-            pct_val = float(pair_info.get("fees_percentage", "0.1"))
-        except (TypeError, ValueError):
-            pct_val = 0.1
-        pct_fee_est = int(invoice_amount_sats * pct_val / 100.0 + 0.999)
-        miner_lockup_est = int(pair_info.get("fees_miner_lockup", 0) or 0)
-        fair_lockup = invoice_amount_sats + pct_fee_est + miner_lockup_est
-        lockup_slack = max(1000, int(invoice_amount_sats * 0.01))
-        if expected_amount > fair_lockup + lockup_slack:
-            return None, (
-                "Boltz expectedAmount "
-                f"({expected_amount:,} sats) exceeds the quoted lockup "
-                f"({fair_lockup:,} sats + {lockup_slack:,} slack)"
-            )
-
-        # The submarine flow reuses the BoltzSwap row shape — most
-        # fields map cleanly. ``preimage_hex`` / ``preimage_hash_hex``
-        # are unused (the invoice carries the hash; Boltz reveals the
-        # preimage by paying). Encrypt the refund key the same way
-        # reverse swaps encrypt the claim key.
-        miner_fee_sats = int(pair_info.get("fees_miner_lockup", 0) or 0)
-        try:
-            pct_str = str(pair_info.get("fees_percentage", "0.1"))
-        except Exception:
-            pct_str = "0.1"
-        swap = BoltzSwap(
-            boltz_swap_id=data["id"],
-            api_key_id=api_key_id,
-            invoice_amount_sats=invoice_amount_sats,
-            onchain_amount_sats=int(data.get("expectedAmount", 0) or 0),
-            destination_address=data.get("address") or "",
-            fee_percentage=pct_str,
-            miner_fee_sats=miner_fee_sats,
-            preimage_hex=encrypt_field("00" * 32),  # unused for submarine
-            preimage_hash_hex="00" * 32,
-            claim_private_key_hex=encrypt_field(refund_private_key_hex),
-            claim_public_key_hex=refund_public_key_hex,
-            boltz_invoice=invoice,
-            boltz_lockup_address=data.get("address"),
-            boltz_refund_public_key_hex=refund_public_key_hex,
-            # Boltz's side of the Musig2 key set — persisted now so
-            # we can construct cooperative-refund Musig2 sessions
-            # later without re-fetching swap state from Boltz.
-            boltz_claim_public_key_hex=data.get("claimPublicKey"),
-            boltz_swap_tree_json=data.get("swapTree"),
-            timeout_block_height=data.get("timeoutBlockHeight"),
-            boltz_blinding_key=data.get("blindingKey"),
-            status=SwapStatus.CREATED,
-            # The reverse-swap processor must never pick this up: it would
-            # try to pay our own invoice.
-            managed_by="submarine",
-            boltz_status="swap.created",
-            status_history=[
-                {
-                    "status": "created",
-                    "boltz_status": "swap.created",
-                    "timestamp": _utc_now().isoformat(),
-                    "kind": "submarine",
-                }
-            ],
-        )
-        db.add(swap)
-        await db.commit()
-        await db.refresh(swap)
-
-        logger.info(
-            "Boltz submarine swap created: id=%s, invoice_amount=%d sats, lockup=%s..., expected_onchain=%d sats",
-            swap.boltz_swap_id,
-            invoice_amount_sats,
-            (swap.boltz_lockup_address or "")[:12],
-            swap.onchain_amount_sats or 0,
-        )
-        return swap, None
-
     async def create_reverse_swap(
         self,
         db: AsyncSession,
@@ -925,14 +609,13 @@ class BoltzSwapService:
             "invoiceAmount": invoice_amount_sats,
             "claimAddress": destination_address,
         }
-        # NOTE: ``pairHash`` is intentionally omitted — same rationale as the
-        # submarine path (see ``create_submarine_swap``). Boltz treats
+        # NOTE: ``pairHash`` is intentionally omitted. Boltz treats
         # ``pairHash`` as an opt-in freshness assertion; if the echoed hash
         # doesn't match Boltz's current reverse-pair config the request is
         # rejected with "invalid pair hash". The pair info is cached for 60s
         # on our side and Boltz rotates its fee/limit config frequently, so
         # any cache-vs-live (or even fetch-vs-create) drift turned a
-        # legitimate withdrawal/Braiins-deposit into a hard failure with no
+        # legitimate withdrawal into a hard failure with no
         # recovery. Omitting ``pairHash`` makes Boltz price the swap at
         # current rates. Safety is unaffected: the returned hold-invoice is
         # still bound to OUR preimage hash and amount below before we pay it.
@@ -2041,7 +1724,7 @@ class BoltzSwapService:
         with no recorded claim.
 
         The claim pays ``swap.destination_address``. For wallet-controlled
-        destinations (Braiins deposit, inbound liquidity) that output is in
+        destinations (inbound liquidity) that output is in
         ``list_unspent``, so we can recover the txid. No-op for external
         destinations (cold storage) or an already-spent output — consumers
         tolerate a missing txid. Never raises.
@@ -2151,8 +1834,7 @@ class BoltzSwapService:
             # but then error (Tor/LND blip) before ``claim_txid`` is
             # persisted, and Boltz settles the moment the preimage
             # hits the chain. That leaves a COMPLETED swap with no
-            # ``claim_txid`` — which strands consumers that need it
-            # (Braiins deposit's ``_project_funded_utxo`` raised).
+            # ``claim_txid``, which strands consumers that need it.
             # Best-effort backfill the txid from the wallet's own UTXO
             # set so the record is complete. See incident 2026-06-16.
             if not swap.claim_txid:

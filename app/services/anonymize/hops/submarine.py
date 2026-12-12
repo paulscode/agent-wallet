@@ -322,9 +322,8 @@ async def _step_fund_lockup(
             detail="submarine_funding_in_doubt",
         )
 
-    # Inbound pre-lockup re-check (mirrors the Braiins on-chain deposit
-    # pre-send re-check + the reverse hop's mpp_k_floor reconciliation
-    # routing). The submarine settlement needs THIS node to RECEIVE the
+    # Inbound pre-lockup re-check (mirrors the reverse hop's mpp_k_floor
+    # reconciliation routing). The submarine settlement needs THIS node to RECEIVE the
     # bin amount over Lightning from the provider. Inbound that was
     # sufficient at session creation can drop before the lockup (most
     # relevant for ext-onchain, which dwells waiting for the deposit).

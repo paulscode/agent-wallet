@@ -170,8 +170,8 @@ class TestRunProcessSwap:
 
     @pytest.mark.asyncio
     async def test_pins_outgoing_chan_id_when_set(self):
-        """A swap carrying ``outgoing_chan_id`` (bootstrap drain / Braiins
-        channel-open pinning) must forward it to send_payment_v2 AND disable
+        """A swap carrying ``outgoing_chan_id`` (bootstrap drain
+        pinning) must forward it to send_payment_v2 AND disable
         MPP (max_parts=1) — LND drops the pin when max_parts>1."""
         from app.tasks.boltz_tasks import _run_process_swap
 

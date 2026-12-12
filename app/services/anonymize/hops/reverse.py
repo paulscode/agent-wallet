@@ -443,8 +443,8 @@ async def _poll_and_claim(
             #    falls through to the K-decrement / stuck-HTLC alarm
             #    machinery below.
             #
-            # Without this broadened check the original Braiins
-            # Deposit 2026-05-21 incident pattern would have caused
+            # Without this broadened check the 2026-05-21 incident
+            # pattern would have caused
             # the reverse hop to K-decrement on a connection blip,
             # eventually exhausting the floor and routing the
             # session into ``AWAITING_RECONCILIATION`` with reason

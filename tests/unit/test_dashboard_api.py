@@ -14,7 +14,6 @@ from fastapi import HTTPException, Request
 
 from app.core.config import settings
 from app.dashboard.api import (
-    BraiinsDepositChannelPeerCheckRequest,
     CloseChannelRequest,
     ColdStorageRequest,
     LoginRequest,
@@ -22,7 +21,6 @@ from app.dashboard.api import (
     PayRequest,
     SendOnchainRequest,
     _require_auth_csrf,
-    braiins_deposit_channel_peer_check,
     close_channel,
     cold_storage_cancel,
     cold_storage_fees,
@@ -938,81 +936,6 @@ class TestDashboardPaymentCap:
                 database_url="sqlite+aiosqlite://",
             )
             assert s.dashboard_max_payment_sats == -1
-
-
-class TestChannelPeerCheck:
-    """Connect-peer preflight endpoint (D2/C)."""
-
-    @pytest.mark.asyncio
-    async def test_disabled_returns_unavailable(self, monkeypatch):
-        monkeypatch.setattr("app.core.config.settings.braiins_deposit_channel_open_enabled", False)
-        body = BraiinsDepositChannelPeerCheckRequest(amount_sats=1_000_000)
-        res = await braiins_deposit_channel_peer_check(body)
-        assert res["available"] is False and res["reachable"] is False
-
-    @pytest.mark.asyncio
-    async def test_reachable_when_eligible_and_connect_ok(self, monkeypatch):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr("app.core.config.settings.braiins_deposit_channel_open_enabled", True)
-        q = SimpleNamespace(
-            channel_eligible=True,
-            channel_capacity_sats=1_030_000,
-            channel_ineligible_reason="",
-        )
-        monkeypatch.setattr(
-            "app.services.braiins_deposit_service.braiins_deposit_service.quote",
-            AsyncMock(return_value=(q, None)),
-        )
-        monkeypatch.setattr(
-            "app.dashboard.api.lnd_service.connect_peer",
-            AsyncMock(return_value=({"ok": True}, None)),
-        )
-        res = await braiins_deposit_channel_peer_check(BraiinsDepositChannelPeerCheckRequest(amount_sats=1_000_000))
-        assert res["available"] is True and res["reachable"] is True
-        assert res.get("peer_label")
-
-    @pytest.mark.asyncio
-    async def test_unreachable_when_connect_fails(self, monkeypatch):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr("app.core.config.settings.braiins_deposit_channel_open_enabled", True)
-        q = SimpleNamespace(
-            channel_eligible=True,
-            channel_capacity_sats=1_030_000,
-            channel_ineligible_reason="",
-        )
-        monkeypatch.setattr(
-            "app.services.braiins_deposit_service.braiins_deposit_service.quote",
-            AsyncMock(return_value=(q, None)),
-        )
-        monkeypatch.setattr(
-            "app.dashboard.api.lnd_service.connect_peer",
-            AsyncMock(return_value=(None, "connection refused")),
-        )
-        res = await braiins_deposit_channel_peer_check(BraiinsDepositChannelPeerCheckRequest(amount_sats=1_000_000))
-        assert res["available"] is True and res["reachable"] is False
-
-    @pytest.mark.asyncio
-    async def test_ineligible_amount_not_reachable(self, monkeypatch):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-
-        monkeypatch.setattr("app.core.config.settings.braiins_deposit_channel_open_enabled", True)
-        q = SimpleNamespace(
-            channel_eligible=False,
-            channel_capacity_sats=0,
-            channel_ineligible_reason="this amount is outside the channel-open range",
-        )
-        monkeypatch.setattr(
-            "app.services.braiins_deposit_service.braiins_deposit_service.quote",
-            AsyncMock(return_value=(q, None)),
-        )
-        res = await braiins_deposit_channel_peer_check(BraiinsDepositChannelPeerCheckRequest(amount_sats=10_000))
-        assert res["available"] is True and res["reachable"] is False
-        assert "range" in (res.get("reason") or "")
 
 
 class TestOnboardingSkipState:

@@ -70,8 +70,7 @@ _TRANSIENT_REASONS = frozenset(
         # The submarine hop's pre-lockup inbound re-check aborted BEFORE
         # broadcasting the on-chain funding tx because the node can no
         # longer receive the bin amount over Lightning from the provider
-        # (inbound dropped since session creation — see the Braiins
-        # on-chain deposit gate this mirrors). No funds moved. Classed
+        # (inbound dropped since session creation). No funds moved. Classed
         # transient because inbound can legitimately recover (a pending
         # channel confirms, a rebalance lands); behaviourally this resolves
         # exactly like ``bounded_retry_exhausted`` when it fires from

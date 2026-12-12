@@ -122,7 +122,7 @@ async def test_stepup_nonce_blocks_newnym(monkeypatch) -> None:
     async def _execute(stmt):
         call_count["n"] += 1
         result = MagicMock()
-        # Step-up query is in position ~5 (after lnd_htlc/boltz/braiins/
+        # Step-up query is in position ~5 (after lnd_htlc/boltz/
         # anonymize_session — but check_in_flight runs DB probes in
         # parallel so we can't rely on order). Inspect the statement.
         s = str(stmt).lower()
@@ -188,8 +188,8 @@ async def test_multiple_surfaces_all_reported(monkeypatch) -> None:
     async def _execute(stmt):
         result = MagicMock()
         s = str(stmt).lower()
-        # Match Boltz + Braiins; rest empty.
-        if "boltz_swap" in s or "braiins_deposit" in s:
+        # Match Boltz + step-up; rest empty.
+        if "boltz_swap" in s or "anonymize_stepup_state" in s:
             result.first.return_value = (1,)
         else:
             result.first.return_value = None
@@ -211,7 +211,7 @@ async def test_multiple_surfaces_all_reported(monkeypatch) -> None:
     assert result.in_flight is True
     assert "lnd_htlc" in result.surfaces
     assert "boltz_swap" in result.surfaces
-    assert "braiins_deposit" in result.surfaces
+    assert "anonymize_stepup" in result.surfaces
 
 
 # ── Probe raising an exception → fail-safe ──────────────────────────
@@ -293,9 +293,9 @@ async def test_each_db_probe_gets_its_own_session(monkeypatch) -> None:
         result = await check_in_flight(_factory)
 
     assert result.in_flight is False
-    # Four DB-touching probes: boltz_swap, braiins_deposit,
-    # anonymize_stepup, bolt12_invoice_request.
-    assert len(sessions_handed_out) == 4
+    # Three DB-touching probes: boltz_swap, anonymize_stepup,
+    # bolt12_invoice_request.
+    assert len(sessions_handed_out) == 3
 
 
 # ── LND HTLC probe internals ───────────────────────────────────────

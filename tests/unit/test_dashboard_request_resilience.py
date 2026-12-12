@@ -11,8 +11,6 @@ Pins these contracts:
 * Per-section degradation UX — per-section load-error state + a
   "Retry" affordance for the ``fetchAll`` stragglers (channels /
   payments / transactions).
-* Rate-limited detail advance — the braiins detail-read ``advance()``
-  is rate-limited per session (server-side; tested directly).
 
 The JS guards are regex-against-source (the SPA isn't headless-testable
 here) so a silent refactor that drops a guard is caught.
@@ -91,8 +89,6 @@ _EXPECTED_POLL_KEYS = (
     "coldSwap",
     "onboarding",
     "inboundSwap",
-    "braiinsQuotes",
-    "braiinsDetail",
 )
 
 
@@ -151,56 +147,3 @@ def test_section_has_error_state_and_retry(field: str, fetch_fn: str) -> None:
     assert f"{fetch_fn}()" in html, (
         f"a Retry affordance must call {fetch_fn}() so the user can recover a failed section without a full reload"
     )
-
-
-# ── rate-limited detail advance (server) ──────────────────────────────
-
-
-def test_should_advance_braiins_detail_throttles_within_window(monkeypatch):
-    from app.dashboard import api as dash_api
-
-    monkeypatch.setattr(
-        dash_api.settings,
-        "braiins_deposit_detail_advance_min_interval_s",
-        3,
-    )
-    dash_api._BRAIINS_DETAIL_ADVANCE_LAST.clear()
-    sid = "sess-throttle-1"
-    # First read: advance.
-    assert dash_api._should_advance_braiins_detail(sid, now=100.0) is True
-    # Within the 3 s window: skip.
-    assert dash_api._should_advance_braiins_detail(sid, now=101.0) is False
-    assert dash_api._should_advance_braiins_detail(sid, now=102.9) is False
-    # Past the window: advance again.
-    assert dash_api._should_advance_braiins_detail(sid, now=103.0) is True
-    # ...and the new timestamp re-arms the throttle.
-    assert dash_api._should_advance_braiins_detail(sid, now=104.0) is False
-
-
-def test_should_advance_braiins_detail_is_per_session(monkeypatch):
-    from app.dashboard import api as dash_api
-
-    monkeypatch.setattr(
-        dash_api.settings,
-        "braiins_deposit_detail_advance_min_interval_s",
-        3,
-    )
-    dash_api._BRAIINS_DETAIL_ADVANCE_LAST.clear()
-    # Different sessions don't throttle each other.
-    assert dash_api._should_advance_braiins_detail("a", now=100.0) is True
-    assert dash_api._should_advance_braiins_detail("b", now=100.0) is True
-
-
-def test_should_advance_braiins_detail_disabled_when_interval_zero(monkeypatch):
-    from app.dashboard import api as dash_api
-
-    monkeypatch.setattr(
-        dash_api.settings,
-        "braiins_deposit_detail_advance_min_interval_s",
-        0,
-    )
-    dash_api._BRAIINS_DETAIL_ADVANCE_LAST.clear()
-    sid = "sess-disabled"
-    # interval 0 → never throttle.
-    assert dash_api._should_advance_braiins_detail(sid, now=100.0) is True
-    assert dash_api._should_advance_braiins_detail(sid, now=100.0) is True

@@ -9,7 +9,7 @@ overridden per test via :meth:`set_result` / :meth:`set_error`.
 
 Inject it wherever ``lnd_service`` is consumed:
 
-* constructor-injected services (e.g. ``BraiinsDepositService(lnd_service=fake)``)
+* constructor-injected services (``SomeService(lnd_service=fake)``)
 * module singletons: ``monkeypatch.setattr("app.services.lnd_service.lnd_service", fake)``
 """
 
@@ -91,5 +91,3 @@ class FakeLndService:
     async def list_unspent(self, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
         return self._ret("list_unspent", [], **kwargs)
 
-    async def get_transactions(self, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
-        return self._ret("get_transactions", [])
