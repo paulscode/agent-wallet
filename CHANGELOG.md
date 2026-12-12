@@ -82,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SWAP_PROVIDERS_OVERRIDE` (a JSON list in the same format) replaces it,
   for example to use a provider you run. If the list fails its signature
   check and no override is set, the wallet makes no new swaps (existing
-  swaps are not affected) and Anonymize refuses to start, as before.
+  swaps are not affected) and Anonymize stays off (see below).
   `BOLTZ_API_URL`, `BOLTZ_ONION_URL` and the per-leg
   `BOLTZ_SUBMARINE_*_URL` / `BOLTZ_REVERSE_*_URL` settings are gone;
   `start.sh` removes them from an existing `.env` and says so. A
