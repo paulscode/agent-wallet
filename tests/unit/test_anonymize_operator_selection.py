@@ -1010,9 +1010,11 @@ def test_onchain_bin_needs_two_distinct_operators(_clean_cache) -> None:
     # Only x takes 5M, on both legs: one operator only, not offered on chain.
     assert not bin_is_offered(registry, 5_000_000, onchain=True)
     assert bin_is_offered(registry, 5_000_000, onchain=False)
-    # x only submarine-capable, y only reverse-capable: distinct, offered.
+    # x only submarine-capable, y only reverse-capable: distinct, but the
+    # leg assignment would be fixed (y always sees the destination), so the
+    # bin is not offered (H5).
     registry = [_op("x", directions=("submarine",)), _op("y", directions=("reverse",))]
-    assert bin_is_offered(registry, 1_000_000, onchain=True)
+    assert not bin_is_offered(registry, 1_000_000, onchain=True)
     # Both legs only at x: not offered.
     assert not bin_is_offered([_op("x"), _op("y", enabled=False)], 1_000_000, onchain=True)
 
@@ -1041,7 +1043,10 @@ def test_reverse_pin_on_submarine_only_operator_is_ignored(monkeypatch, _clean_c
     registry = [_op("subonly", directions=("submarine",)), _op("both")]
     chain = _compute_chain(registry, 250_000)
     assert chain.reverse.operator_id == "both"
-    assert chain.primary is not None and chain.primary.operator_id == "subonly"
+    # "subonly" cannot take the reverse leg, so it is not a default
+    # submarine pick either (the leg assignment would be fixed): only the
+    # consented single-operator fallback is left.
+    assert chain.primary is None
 
 
 def test_submarine_pin_on_reverse_only_operator_is_ignored(monkeypatch, _clean_cache) -> None:
@@ -1060,5 +1065,154 @@ def test_default_reverse_never_falls_back_to_one_that_does_not_fit(monkeypatch, 
     monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
     _put_limits("small", "reverse", 2_000, 2_000_000)
     _put_limits("tiny", "reverse", 2_000, 1_000_000)
-    with pytest.raises(RuntimeError, match="fits"):
+    with pytest.raises(RuntimeError, match="either leg"):
         _compute_chain([_op("small"), _op("tiny")], 5_000_000)
+
+
+# ── H5: an on-chain bin only when the leg assignment can be random ──
+
+
+def test_submarine_limits_excluding_bin_do_not_buy_the_reverse_leg(monkeypatch, _clean_cache) -> None:
+    """H5: an operator whose advertised submarine limits exclude a bin used to
+    get the reverse (destination-seeing) leg every time for that bin. Now the
+    bin is not offered on chain, and the default chain never hands that
+    operator the reverse leg: the only pick is the one that fits both legs,
+    with no default submarine operator (consented single-operator only)."""
+    from app.services.anonymize.operator_selection import bin_is_offered
+
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    # "snoop" takes 1M on the reverse leg but advertises a submarine maximum
+    # below it; "honest" takes 1M on both legs.
+    _put_limits("snoop", "reverse", 100_000, 5_000_000)
+    _put_limits("snoop", "submarine", 100_000, 500_000)
+    _put_limits("honest", "reverse", 100_000, 5_000_000)
+    _put_limits("honest", "submarine", 100_000, 5_000_000)
+    registry = [_op("snoop"), _op("honest")]
+
+    assert not bin_is_offered(registry, 1_000_000, onchain=True)
+    assert bin_is_offered(registry, 1_000_000, onchain=False)
+    for _ in range(40):
+        chain = _compute_chain(registry, 1_000_000)
+        assert chain.reverse.operator_id == "honest"
+        assert chain.primary is None and chain.secondary is None
+
+    # Below the snoop's submarine maximum both fit both legs: offered, and
+    # either operator can end up on the reverse leg.
+    assert bin_is_offered(registry, 250_000, onchain=True)
+    seen = {_compute_chain(registry, 250_000).reverse.operator_id for _ in range(64)}
+    assert seen == {"snoop", "honest"}
+    for _ in range(16):
+        chain = _compute_chain(registry, 250_000)
+        assert chain.primary is not None
+        assert chain.primary.operator_id != chain.reverse.operator_id
+
+
+@pytest.mark.asyncio
+async def test_selection_never_splits_legs_for_a_bin_one_operator_fits_on_one_leg(monkeypatch, _clean_cache) -> None:
+    """H5 through the selector: with a bin only one operator fits on both
+    legs, there is no two-operator selection; without consent the submarine
+    chain is exhausted, and the single-operator fallback is what is left."""
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+
+    async def _all_reachable(operator, call_site):
+        return True
+
+    monkeypatch.setattr("app.services.anonymize.operator_selection._probe_operator", _all_reachable)
+    monkeypatch.setattr("app.services.anonymize.operator_health.all_degraded_operator_ids", _fake_degraded)
+    _put_limits("snoop", "reverse", 100_000, 5_000_000)
+    _put_limits("snoop", "submarine", 100_000, 500_000)
+    _put_limits("honest", "reverse", 100_000, 5_000_000)
+    _put_limits("honest", "submarine", 100_000, 5_000_000)
+    registry = [_op("snoop"), _op("honest")]
+
+    for _ in range(10):
+        _PROBE_CACHE.clear()
+        result = await select_operators_for_onchain_session(
+            registry=registry, bin_amount_sat=1_000_000, allow_single_operator_fallback=False, db=MagicMock()
+        )
+        assert isinstance(result, SubmarineChainExhausted)
+        assert result.single_operator_fallback_available
+    result = await select_operators_for_onchain_session(
+        registry=registry, bin_amount_sat=1_000_000, allow_single_operator_fallback=True, db=MagicMock()
+    )
+    assert isinstance(result, OperatorSelectionResult)
+    assert result.reverse.operator_id == result.submarine.operator_id == "honest"
+
+
+# ── H3: the wallet's fee ceilings apply to Anonymize pair info ──────
+
+
+def _put_pair(op_id: str, direction: str, *, pct: float, miner) -> None:
+    import time
+
+    from app.services.anonymize.quote_cache import CacheEntry, CacheKey, get_quote_cache
+
+    asset = "BTC" if direction == "reverse" else "BTC-submarine"
+    get_quote_cache().put(
+        CacheEntry(
+            key=CacheKey(operator_id=op_id, pair="BTC/BTC", asset=asset),
+            payload={
+                "BTC": {
+                    "BTC": {
+                        "limits": {"minimal": 100_000, "maximal": 5_000_000},
+                        "fees": {"percentage": pct, "minerFees": miner},
+                    }
+                }
+            },
+            fetched_at_unix_s=time.time(),
+        )
+    )
+
+
+def test_pair_info_above_swap_max_fee_percent_does_not_fit(monkeypatch, _clean_cache) -> None:
+    """H3: an operator whose cached reverse fee percentage is above
+    SWAP_MAX_FEE_PERCENT (though under the looser Anonymize 5%) is ruled out
+    for the leg, and the bin is not offered with it."""
+    from app.services.anonymize.operator_selection import bin_is_offered, operator_fits
+
+    monkeypatch.setattr(settings, "swap_max_fee_percent", 1.5)
+    monkeypatch.setattr(settings, "swap_max_miner_fee_sats", 25_000)
+    monkeypatch.setattr(settings, "anonymize_reverse_max_total_fee_pct", 5.0)
+    _put_pair("greedy", "reverse", pct=3.0, miner={"lockup": 500, "claim": 400})
+    _put_pair("greedy", "submarine", pct=0.1, miner=500)
+    _put_pair("fair", "reverse", pct=0.5, miner={"lockup": 500, "claim": 400})
+    _put_pair("fair", "submarine", pct=0.1, miner=500)
+    greedy, fair = _op("greedy"), _op("fair")
+
+    assert not operator_fits(greedy, "reverse", 1_000_000)
+    assert operator_fits(greedy, "submarine", 1_000_000)
+    assert operator_fits(fair, "reverse", 1_000_000)
+    assert not bin_is_offered([greedy], 1_000_000, onchain=False)
+    assert bin_is_offered([fair], 1_000_000, onchain=False)
+    # The greedy operator cannot take either leg, so no on-chain bin.
+    assert not bin_is_offered([greedy, fair], 1_000_000, onchain=True)
+
+
+def test_pair_info_miner_fee_above_ceiling_does_not_fit(monkeypatch, _clean_cache) -> None:
+    """H3: submarine miner fees above SWAP_MAX_MINER_FEE_SATS rule the
+    operator out for the submarine leg; unparseable fees rule it out too."""
+    from app.services.anonymize.operator_selection import operator_fits
+
+    monkeypatch.setattr(settings, "swap_max_fee_percent", 1.5)
+    monkeypatch.setattr(settings, "swap_max_miner_fee_sats", 25_000)
+    _put_pair("a", "submarine", pct=0.1, miner=30_000)
+    assert not operator_fits(_op("a"), "submarine", 1_000_000)
+    _put_pair("b", "submarine", pct=0.1, miner=2_000)
+    assert operator_fits(_op("b"), "submarine", 1_000_000)
+    _put_pair("c", "submarine", pct=float("nan"), miner=2_000)
+    assert not operator_fits(_op("c"), "submarine", 1_000_000)
+
+
+def test_pair_info_total_above_anonymize_ceiling_does_not_fit(monkeypatch, _clean_cache) -> None:
+    """H3: ANONYMIZE_REVERSE_MAX_TOTAL_FEE_PCT stays an additional bound on
+    the pair info, below the wallet's ceilings."""
+    from app.services.anonymize.operator_selection import operator_fits
+
+    monkeypatch.setattr(settings, "swap_max_fee_percent", 1.5)
+    monkeypatch.setattr(settings, "swap_max_miner_fee_sats", 25_000)
+    monkeypatch.setattr(settings, "anonymize_reverse_max_total_fee_pct", 1.0)
+    # 0.9% + 2,000 sats = 3,800 sats on 200,000, above 1% (2,000).
+    _put_pair("a", "reverse", pct=0.9, miner={"lockup": 1_000, "claim": 1_000})
+    assert not operator_fits(_op("a"), "reverse", 200_000)
+    monkeypatch.setattr(settings, "anonymize_reverse_max_total_fee_pct", 5.0)
+    assert operator_fits(_op("a"), "reverse", 200_000)

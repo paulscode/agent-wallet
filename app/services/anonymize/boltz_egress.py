@@ -89,6 +89,29 @@ async def _anonymize_tip_for_check() -> int | None:
     return int(tip)
 
 
+def _swap_max_fee_problem(charged_sats: int, amount_sats: int) -> str | None:
+    """Why a created Anonymize swap's fee breaks the wallet's swap fee
+    ceilings, or None.
+
+    ``charged_sats`` is what the operator keeps of ``amount_sats``: invoice
+    minus on-chain amount on the reverse leg, lockup minus invoice on the
+    submarine leg. Every swap the wallet makes is bounded by
+    ``SWAP_MAX_FEE_PERCENT`` of the amount plus ``SWAP_MAX_MINER_FEE_SATS``
+    (:func:`app.services.boltz_service.fee_cap_sats`); Anonymize swaps too,
+    on top of ``ANONYMIZE_REVERSE_MAX_TOTAL_FEE_PCT``.
+    """
+    from app.services.boltz_service import fee_cap_sats
+
+    cap = fee_cap_sats(int(amount_sats))
+    if int(charged_sats) > cap:
+        return (
+            f"fee of {int(charged_sats):,} sats on {int(amount_sats):,} is above the {cap:,}-sat ceiling "
+            f"({settings.swap_max_fee_percent}% plus {int(settings.swap_max_miner_fee_sats):,} sats of miner "
+            "fees, SWAP_MAX_FEE_PERCENT and SWAP_MAX_MINER_FEE_SATS)"
+        )
+    return None
+
+
 def _generate_preimage() -> tuple[str, str]:
     """Generate a 32-byte random preimage + its SHA-256 hash."""
     preimage = secrets.token_bytes(32)
@@ -433,6 +456,11 @@ class AnonymizeBoltzClient:
                 f"{fair_min} (invoice {invoice_amount_sats} − "
                 f"{settings.anonymize_reverse_max_total_fee_pct}% ceiling); refusing"
             )
+        # The wallet's own ceilings apply as well (SWAP_MAX_FEE_PERCENT of
+        # the amount plus SWAP_MAX_MINER_FEE_SATS), whichever is lower.
+        swap_problem = _swap_max_fee_problem(int(invoice_amount_sats) - onchain_amount, int(invoice_amount_sats))
+        if swap_problem is not None:
+            return None, f"Boltz reverse swap refused: {swap_problem}"
 
         # Verify the reverse lockup address commits to the swap tree + OUR claim
         # key BEFORE the hold invoice is paid. The payment-hash binding above
@@ -636,6 +664,13 @@ class AnonymizeBoltzClient:
                     f"Boltz submarine expectedAmount {expected_amount} exceeds fair lockup "
                     f"{fair_lockup} (+{slack} slack); refusing"
                 )
+            # The wallet's own ceilings apply as well, with no slack.
+            swap_problem = _swap_max_fee_problem(expected_amount - invoice_principal, invoice_principal)
+            if swap_problem is not None:
+                return None, f"Boltz submarine swap refused: {swap_problem}"
+        else:
+            # Without the invoice principal there is no fee to bound.
+            return None, "cannot read the amount from the submarine invoice; refusing"
 
         # The wallet must persist a BoltzSwap row with the refund
         # material so the orchestrator's refund-tx path can later

@@ -3,10 +3,10 @@
 
 Only operators enabled for new swaps take part. Default policy: the
 **reverse** leg (where the destination address is visible) goes to an
-operator chosen at random per session among those whose live limits fit
-the bin (preferring one that leaves a different operator for the other
-leg), and the **submarine** leg (where only the funding UTXO is visible)
-to another enabled operator. No operator is a hardcoded default.
+operator chosen at random per session among those that could take either
+leg for the bin (live limits and fees fit both), and the **submarine** leg
+(where only the funding UTXO is visible) to another such operator, so the
+leg assignment is a coin flip. No operator is a hardcoded default.
 
 A pre-funding fallback chain (primary, then secondary submarine
 operator, then user-consented single-operator) lets a single operator
@@ -182,6 +182,8 @@ def _capacity_supports_bin(
     handle the filtering ("When the cache is empty, the selector treats
     every operator as capacity-OK").
     """
+    if _cached_pair_fee_problem(operator_id, direction, bin_amount_sat) is not None:
+        return False
     limits = _cached_pair_limits(operator_id, direction)
     if limits is None:
         return True
@@ -191,6 +193,67 @@ def _capacity_supports_bin(
     if lo is not None and bin_amount_sat < lo:
         return False
     return True
+
+
+def _cached_pair_node(operator_id: str, direction: str) -> dict | None:
+    """``payload['BTC']['BTC']`` of the quote-cache entry for ``operator_id``
+    and ``direction``, or None."""
+    from .quote_cache import CacheKey, get_quote_cache
+
+    entry = get_quote_cache().get(CacheKey(operator_id=operator_id, pair="BTC/BTC", asset=_PAIR_ASSET[direction]))
+    if entry is None:
+        return None
+    payload = entry.payload or {}
+    try:
+        node = payload.get("BTC", {}).get("BTC", {})
+    except AttributeError:
+        return None
+    return node if isinstance(node, dict) else None
+
+
+def _cached_pair_fee_problem(operator_id: str, direction: str, amount_sat: int) -> str | None:
+    """Why the operator's cached pair-info fees for ``direction`` rule it out
+    for ``amount_sat``, or None.
+
+    The wallet's ceilings apply to Anonymize swaps as they do to every other
+    swap: ``SWAP_MAX_FEE_PERCENT`` and ``SWAP_MAX_MINER_FEE_SATS`` (each on
+    its own and as a total for the amount), and on top of them
+    ``ANONYMIZE_REVERSE_MAX_TOTAL_FEE_PCT`` of the amount. Without fees in
+    the cache there is nothing to check here; the created swap is bounded
+    again in :mod:`boltz_egress`. Fee numbers that do not parse (negative,
+    NaN, fractional sats) rule the operator out.
+    """
+    node = _cached_pair_node(operator_id, direction)
+    if node is None:
+        return None
+    fees = node.get("fees")
+    if not isinstance(fees, dict):
+        return None
+    from app.services.boltz_service import _fee_problem_for_amount, _nonneg_number, _nonneg_sats, total_fee_sats
+
+    try:
+        percentage = _nonneg_number(fees.get("percentage", 0), "percentage")
+        miner = fees.get("minerFees", 0)
+        if isinstance(miner, dict):
+            lockup = _nonneg_sats(miner.get("lockup", 0), "lockup miner fee")
+            claim = _nonneg_sats(miner.get("claim", 0), "claim miner fee")
+        else:
+            lockup = _nonneg_sats(miner, "miner fee")
+            claim = 0
+    except ValueError as exc:
+        return f"pair-info fees do not parse: {exc}"
+    info = {"fees_percentage": percentage, "fees_miner_lockup": lockup, "fees_miner_claim": claim}
+    problem = _fee_problem_for_amount(info, int(amount_sat))
+    if problem is not None:
+        return problem
+    total = total_fee_sats(info, int(amount_sat))
+    anonymize_cap = int(int(amount_sat) * float(settings.anonymize_reverse_max_total_fee_pct) / 100.0)
+    if total > anonymize_cap:
+        return (
+            f"total fee {total:,} sats is above the {anonymize_cap:,}-sat Anonymize ceiling "
+            f"({settings.anonymize_reverse_max_total_fee_pct}%, ANONYMIZE_REVERSE_MAX_TOTAL_FEE_PCT)"
+        )
+    return None
 
 
 def _cached_pair_limits(operator_id: str, direction: str) -> tuple[int | None, int | None] | None:
@@ -255,21 +318,28 @@ def bin_is_offered(registry: list[OperatorEntry], bin_amount_sat: int, *, onchai
     """Whether ``bin_amount_sat`` is offered with the enabled operators.
 
     Both legs' invoices are the bin amount. Lightning sources need one
-    reverse operator whose live limits fit. On-chain sources need two
-    DISTINCT operators (plan Q6): a submarine operator and a different
-    reverse operator, each within its live limits for its leg. A bin only
-    one operator can take on both legs is not offered (the single-operator
-    case is a fallback the user consents to at quote time, not a default).
+    reverse operator whose live limits (and fees) fit. On-chain sources
+    need two DISTINCT operators (plan Q6) that can EACH take either leg
+    for the bin, so that which of them sees the destination (the reverse
+    leg) is a coin flip (:func:`_compute_chain`). A bin where one operator
+    fits only one leg is not offered: its leg assignment would be fixed,
+    and an operator could steer itself onto the reverse leg by advertising
+    submarine limits that exclude the bin. A bin only one operator can take
+    on both legs is not offered either (the single-operator case is a
+    fallback the user consents to at quote time, not a default).
 
     An operator without live limits cached fits only bins inside the
     default range (:func:`default_bin_range`).
     """
     enabled = [e for e in registry if e.enabled_for_new_swaps]
-    revs = [e for e in enabled if _fits_for_offer(e, "reverse", bin_amount_sat)]
     if not onchain:
-        return bool(revs)
-    subs = [e for e in enabled if _fits_for_offer(e, "submarine", bin_amount_sat)]
-    return any(s.operator_id != r.operator_id for s in subs for r in revs)
+        return any(_fits_for_offer(e, "reverse", bin_amount_sat) for e in enabled)
+    flexible = [
+        e
+        for e in enabled
+        if _fits_for_offer(e, "reverse", bin_amount_sat) and _fits_for_offer(e, "submarine", bin_amount_sat)
+    ]
+    return len({e.operator_id for e in flexible}) >= 2
 
 
 # ── Probe (fresh network probe) ─────────────────────────────────────
@@ -434,11 +504,17 @@ def _compute_chain(
     for new swaps.
 
     Env vars take precedence; blank values fall through to the default:
-    the reverse operator is picked at random among the enabled reverse
-    operators whose live limits fit the bin, preferring one that leaves a
-    different enabled submarine operator that fits too; the remaining
-    enabled submarine operators, sorted by last_audit_date desc then by
-    attested volume desc, are primary + secondary.
+    the reverse operator is picked at random among the enabled operators
+    that can take EITHER leg for the bin (both directions offered, live
+    limits and fees fit), so the leg assignment between two operators is a
+    coin flip. An operator that fits only the reverse leg is never picked
+    by default: otherwise one advertising submarine limits that exclude a
+    bin would always get the reverse (destination-seeing) leg. Such a bin
+    is not offered (:func:`bin_is_offered`); with fewer than two operators
+    that fit both legs, only one that fits both is picked (the consented
+    single-operator fallback), and with none the chain cannot be computed.
+    The remaining enabled submarine operators, sorted by last_audit_date
+    desc then by attested volume desc, are primary + secondary.
     """
     enabled = [e for e in registry if e.enabled_for_new_swaps]
 
@@ -448,6 +524,15 @@ def _compute_chain(
     cfg_primary = _directional_pin("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", enabled, "submarine")
     cfg_secondary = _directional_pin("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", enabled, "submarine")
 
+    pinned_submarine = {cfg_primary, cfg_secondary} - {""}
+
+    def _fits(e: OperatorEntry, direction: str) -> bool:
+        # Live limits and fees for the bin (cache miss: assumed to fit);
+        # without a bin, the directions the operator offers.
+        if bin_amount_sat is None:
+            return e.supports(direction)
+        return operator_fits(e, direction, bin_amount_sat)
+
     # Step 1 — reverse pick.
     reverse: OperatorEntry | None
     reverse_source: Literal["explicit", "default"]
@@ -455,35 +540,34 @@ def _compute_chain(
         reverse = _resolve_by_id(enabled, cfg_reverse)
         reverse_source = "explicit"
     else:
-        revs = [e for e in enabled if e.supports("reverse")]
-        # An operator pinned to the submarine leg is not a reverse candidate:
-        # the two legs must be at distinct operators.
-        pinned_submarine = {cfg_primary, cfg_secondary} - {""}
         if pinned_submarine:
+            # The user fixed the submarine leg; the reverse leg goes to
+            # another operator that fits it (the pinned one only if no
+            # other does). Never one known not to fit.
+            revs = [e for e in enabled if _fits(e, "reverse")]
             revs = [e for e in revs if e.operator_id not in pinned_submarine] or revs
-        if bin_amount_sat is not None:
-            # Only an operator whose live limits admit the bin (cache miss:
-            # assumed to fit); never fall back to one known not to fit.
-            revs = [e for e in revs if operator_fits(e, "reverse", bin_amount_sat)]
-
-            def _leaves_submarine(rev: OperatorEntry) -> bool:
-                return any(
-                    e.operator_id != rev.operator_id and operator_fits(e, "submarine", bin_amount_sat) for e in enabled
-                )
-
-            preferred = [e for e in revs if _leaves_submarine(e)]
-            revs = preferred or revs
+        else:
+            # Default: only operators that can take either leg, so the leg
+            # assignment is random. Never fall back to one that fits only
+            # the reverse leg.
+            revs = [e for e in enabled if _fits(e, "reverse") and _fits(e, "submarine")]
         reverse = secrets.SystemRandom().choice(revs) if revs else None
         reverse_source = "default"
 
     if reverse is None:
         raise RuntimeError(
-            "operator-selection: cannot compute reverse leg: no enabled reverse operator"
-            + (f" fits {bin_amount_sat} sats" if bin_amount_sat is not None else "")
+            "operator-selection: cannot compute reverse leg: no enabled operator"
+            + (" fits the reverse leg" if cfg_primary or cfg_secondary else " can take either leg")
+            + (f" for {bin_amount_sat} sats" if bin_amount_sat is not None else "")
         )
 
     # Step 2: submarine pick from the other enabled submarine operators.
     non_reverse = [e for e in enabled if e.operator_id != reverse.operator_id and e.supports("submarine")]
+    if reverse_source == "default" and not pinned_submarine:
+        # The submarine leg goes to another operator that could have taken
+        # either leg too; with none, only the consented single-operator
+        # fallback is left (the bin is then not offered).
+        non_reverse = [e for e in non_reverse if _fits(e, "reverse") and _fits(e, "submarine")]
 
     primary: OperatorEntry | None
     primary_source: Literal["explicit", "default"]

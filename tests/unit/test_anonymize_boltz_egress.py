@@ -534,3 +534,109 @@ def test_verify_response_signature_skips_when_no_operator_id(monkeypatch) -> Non
         operator_id=None,
     )
     assert err is None
+
+
+# ── H3: the wallet's SWAP_MAX_* ceilings bound the created swaps ─────
+
+
+def _tight_swap_ceilings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.config import settings
+
+    # 1.5% of 101,920 (1,529) plus 1,000 sats of miner fees: a 2,529-sat
+    # ceiling, tighter than the Anonymize 5% (5,096 sats).
+    monkeypatch.setattr(settings, "swap_max_fee_percent", 1.5)
+    monkeypatch.setattr(settings, "swap_max_miner_fee_sats", 1_000)
+    monkeypatch.setattr(settings, "anonymize_reverse_max_total_fee_pct", 5.0)
+
+
+async def _create_reverse_with_onchain(db_session, monkeypatch, onchain_amount: int):
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": f"swap-{onchain_amount}",
+                "invoice": BIND_INVOICE,
+                "onchainAmount": onchain_amount,
+                "lockupAddress": "bcrt1...",
+                "swapTree": {"claimLeaf": {}, "refundLeaf": {}},
+                "timeoutBlockHeight": 1_000,
+            },
+        )
+
+    _install_mock_anonymize_client(monkeypatch, _handler)
+    _install_mock_keypair(monkeypatch)
+    monkeypatch.setattr(boltz_egress, "_generate_preimage", lambda: ("ab" * 32, BIND_PAYMENT_HASH))
+    monkeypatch.setattr(boltz_egress, "verify_reverse_lockup_address", lambda **_kw: (True, "ok"))
+    client = AnonymizeBoltzClient(base_url="https://boltz.invalid/api", socks_host="127.0.0.1", socks_port=9051)
+    return await client.create_reverse_swap(
+        db_session,
+        api_key_id=uuid4(),
+        invoice_amount_sats=BIND_INVOICE_PRINCIPAL_SATS,
+        destination_address="bcrt1ptest",
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_reverse_swap_refuses_fee_above_swap_max_ceilings(db_session, monkeypatch) -> None:
+    """H3: the reverse leg keeps 3,920 sats of 101,920: inside the Anonymize
+    5% bound, above SWAP_MAX_FEE_PERCENT + SWAP_MAX_MINER_FEE_SATS. Refused
+    before the invoice is paid; at 99,500 (2,420 sats) it goes through."""
+    _tight_swap_ceilings(monkeypatch)
+    swap, err = await _create_reverse_with_onchain(db_session, monkeypatch, 98_000)
+    assert swap is None
+    assert err is not None and "SWAP_MAX_FEE_PERCENT" in err
+    swap, err = await _create_reverse_with_onchain(db_session, monkeypatch, 99_500)
+    assert err is None and swap is not None
+
+
+@pytest.mark.asyncio
+async def test_create_reverse_swap_keeps_anonymize_ceiling_as_extra_bound(db_session, monkeypatch) -> None:
+    """The Anonymize bound still applies when it is the tighter one."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "swap_max_fee_percent", 5.0)
+    monkeypatch.setattr(settings, "swap_max_miner_fee_sats", 25_000)
+    monkeypatch.setattr(settings, "anonymize_reverse_max_total_fee_pct", 1.0)
+    swap, err = await _create_reverse_with_onchain(db_session, monkeypatch, 98_000)
+    assert swap is None and err is not None and "fair minimum" in err
+
+
+async def _create_submarine_expecting(db_session, monkeypatch, expected_amount: int):
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": f"sub-{expected_amount}",
+                "address": "bc1 plockup-addr",
+                "swapTree": {
+                    "claimLeaf": {"version": 196, "output": "ab"},
+                    "refundLeaf": {"version": 196, "output": "cd"},
+                },
+                "expectedAmount": expected_amount,
+                "claimPublicKey": "03" + "bb" * 32,
+                "timeoutBlockHeight": 800_000,
+            },
+        )
+
+    async def _tip():
+        return 800_000 - 144
+
+    _install_mock_anonymize_client(monkeypatch, _handler)
+    _install_mock_keypair(monkeypatch)
+    monkeypatch.setattr(boltz_egress, "_anonymize_tip_for_check", _tip)
+    monkeypatch.setattr(boltz_egress, "verify_submarine_lockup_address", lambda **_: (True, "ok"))
+    client = AnonymizeBoltzClient(base_url="https://boltz.invalid/api", socks_host="127.0.0.1", socks_port=9051)
+    return await client.create_submarine_swap(db_session, api_key_id=uuid4(), invoice=BIND_INVOICE)
+
+
+@pytest.mark.asyncio
+async def test_create_submarine_swap_refuses_fee_above_swap_max_ceilings(db_session, monkeypatch) -> None:
+    """H3: a submarine lockup of 105,000 for a 101,920-sat invoice (3,080
+    sats of fees) is inside the Anonymize bound and its slack, but above the
+    wallet's 2,529-sat ceiling: refused before funding. 104,000 passes."""
+    _tight_swap_ceilings(monkeypatch)
+    swap, err = await _create_submarine_expecting(db_session, monkeypatch, 105_000)
+    assert swap is None
+    assert err is not None and "SWAP_MAX_MINER_FEE_SATS" in err
+    swap, err = await _create_submarine_expecting(db_session, monkeypatch, 104_000)
+    assert err is None and swap is not None
