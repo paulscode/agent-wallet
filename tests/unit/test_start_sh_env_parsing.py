@@ -416,3 +416,20 @@ get_env_unescaped SWAP_PROVIDERS_OVERRIDE
 """
     out = subprocess.run(["bash", "-c", reread], capture_output=True, text=True, check=True, timeout=15).stdout
     assert out.rstrip("\n") == value
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="bash not available")
+@pytest.mark.parametrize("before", ["liquid=9052", "'liquid=9052'", '"liquid=9052"', "liquid=9052,"])
+def test_start_sh_upgrade_removes_a_listener_line_left_empty(before: str, tmp_path: Path) -> None:
+    """An empty ANONYMIZE_TOR_SOCKS_PORTS means "no listeners", not the
+    defaults: when liquid=9052 was the only entry the line goes."""
+    out = _run_upgrade_env(f"X=1\nANONYMIZE_TOR_SOCKS_PORTS={before}\nY=2\n", tmp_path)
+    assert out == "X=1\nY=2\n"
+
+
+def test_start_sh_plain_start_removes_orphan_containers() -> None:
+    """Start (up -d) also stops containers of services the stack no longer
+    has, such as the old Liquid ones."""
+    text = _START_SH.read_text(encoding="utf-8")
+    ups = [ln for ln in text.splitlines() if "docker compose" in ln and " up " in ln and not ln.strip().startswith("info")]
+    assert ups and all("--remove-orphans" in ln for ln in ups)

@@ -503,6 +503,10 @@ for line in lines:
         quote = body[0] if body[:1] in ("'", '"') and body.endswith(body[0]) and len(body) > 1 else ""
         inner = body[1:-1] if quote else body
         parts = [p for p in inner.split(",") if p.strip() and p.strip() != "liquid=9052"]
+        if not parts:
+            # Only liquid=9052 was listed: an empty value would not mean
+            # "the defaults", so drop the line and let the defaults apply.
+            continue
         line = "ANONYMIZE_TOR_SOCKS_PORTS=" + quote + ",".join(parts) + quote + ending
     out.append(line)
 tmp = path + ".tmp"
@@ -1902,9 +1906,11 @@ start_service() {
             header "Starting Docker Compose"
             local -a compose_args
                     mapfile -t compose_args < <(_compose_files)
-            info "Running: docker compose ${compose_args[*]} up --build"
+            info "Running: docker compose ${compose_args[*]} up -d --build --remove-orphans"
             echo ""
-            docker compose "${compose_args[@]}" up -d --build
+            # --remove-orphans stops containers of services this stack no
+            # longer has (the old Liquid elementsd and electrs-liquid).
+            docker compose "${compose_args[@]}" up -d --build --remove-orphans
             echo ""
             echo -e "${DIM}  ─────────────────────────────────────${RESET}"
             echo ""
