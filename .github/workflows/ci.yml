@@ -152,9 +152,12 @@ jobs:
             LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 \
             seeded_upgrade
           # Only the old onion: the wallet's rows get it when the install
-          # used Tor for Boltz, Boltz's clearnet API when it did not.
+          # used Tor for Boltz (BOLTZ_USE_TOR not false and LND_TOR_PROXY
+          # set), Boltz's clearnet API when it did not.
+          LND_TOR_PROXY=socks5://tor-proxy:9050 LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
           LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
-          BOLTZ_USE_TOR=false LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
+          BOLTZ_USE_TOR=false LND_TOR_PROXY=socks5://tor-proxy:9050 \
+            LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
 
   security:
     name: Dependency Audit

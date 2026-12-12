@@ -30,7 +30,8 @@ def _env(name: str) -> str:
 
 def expected_swaps() -> dict[str, tuple[str, str, str | None]]:
     """boltz_swap_id -> (provider_id, provider_base_url, managed_by)."""
-    used_tor = _env("BOLTZ_USE_TOR").lower() not in ("false", "0", "no", "off")
+    # 0.4.21 used the onion only with BOLTZ_USE_TOR not false and LND_TOR_PROXY set.
+    used_tor = _env("BOLTZ_USE_TOR").lower() not in ("false", "0", "no", "off") and bool(_env("LND_TOR_PROXY"))
     wallet = (
         _env("LEGACY_BOLTZ_API_URL")
         or _env("BOLTZ_API_URL")

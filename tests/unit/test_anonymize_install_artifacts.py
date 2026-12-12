@@ -208,11 +208,17 @@ def test_migration_055_uses_legacy_boltz_url(monkeypatch) -> None:
     assert mod.wallet_rows_url() == "https://testnet.boltz.exchange/api/v2"
     monkeypatch.setenv("LEGACY_BOLTZ_API_URL", "http://boltz-regtest:9001/v2")
     assert mod.wallet_rows_url() == "http://boltz-regtest:9001/v2"
-    # The old onion only when the install used Tor for Boltz.
+    # The old onion only when the install used Tor for Boltz: BOLTZ_USE_TOR
+    # not false and LND_TOR_PROXY set (0.4.21 needed both).
     monkeypatch.delenv("LEGACY_BOLTZ_API_URL", raising=False)
     monkeypatch.delenv("BOLTZ_API_URL", raising=False)
     monkeypatch.setenv("LEGACY_BOLTZ_ONION_URL", "http://custompin.onion/api/v2")
     monkeypatch.delenv("BOLTZ_USE_TOR", raising=False)
+    monkeypatch.delenv("LND_TOR_PROXY", raising=False)
+    assert mod.wallet_rows_url() == mod.BOLTZ_CLEARNET_URL
+    monkeypatch.setenv("LND_TOR_PROXY", "''")
+    assert mod.wallet_rows_url() == mod.BOLTZ_CLEARNET_URL
+    monkeypatch.setenv("LND_TOR_PROXY", "socks5://tor-proxy:9050")
     assert mod.wallet_rows_url() == "http://custompin.onion/api/v2"
     monkeypatch.setenv("BOLTZ_USE_TOR", "true")
     assert mod.wallet_rows_url() == "http://custompin.onion/api/v2"
@@ -224,6 +230,7 @@ def test_migration_055_uses_legacy_boltz_url(monkeypatch) -> None:
     monkeypatch.delenv("BOLTZ_API_URL", raising=False)
     monkeypatch.delenv("BOLTZ_USE_TOR", raising=False)
     monkeypatch.delenv("LEGACY_BOLTZ_ONION_URL", raising=False)
+    monkeypatch.delenv("LND_TOR_PROXY", raising=False)
     src = path.read_text(encoding="utf-8")
     assert '{"url": wallet_rows_url()}' in src
     # Nothing at runtime reads it, so Settings does not declare it.
@@ -594,6 +601,7 @@ def _reconfigure_blocks(env: dict[str, str]) -> str:
         'warn() { echo "WARN $*" >&2; }\n'
         + text[get_env_start:get_env_end]
         + text[text.index("get_env_unescaped() {") : text.index("\n}\n", text.index("get_env_unescaped() {")) + 3]
+        + text[text.index("dotenv_quote() {") : text.index("\n}\n", text.index("dotenv_quote() {")) + 3]
         + "f() {\n"
         + text[start:end]
         + '\nprintf "%s\\n%s\\n" "${swap_settings_block}" "${legacy_boltz_block}"\n}\nf\n'
@@ -653,6 +661,7 @@ def _reconfigure_from_env_file(env_file) -> str:
         + _func("load_env")
         + _func("get_env")
         + _func("get_env_unescaped")
+        + _func("dotenv_quote")
         + "f() {\n"
         + text[start:end]
         + '\nprintf "%s\\n%s\\n" "${swap_settings_block}" "${legacy_boltz_block}"\n}\nload_env\nf\n'
@@ -673,6 +682,10 @@ def _reconfigure_from_env_file(env_file) -> str:
         '"clearnet_fallback":"http://boltz:9001/v2"}]\'',
         # Unquoted.
         'SWAP_PROVIDERS_OVERRIDE=[{"operator_id":"local","display_name":"Local","clearnet_fallback":"http://boltz:9001/v2"}]',
+        # Holding a ' and a " #": written back double-quoted and escaped, not
+        # unquoted (where the " #" would cut it short).
+        'SWAP_PROVIDERS_OVERRIDE="[{\\"operator_id\\":\\"local\\",\\"display_name\\":\\"Paul\'s # box\\",'
+        '\\"clearnet_fallback\\":\\"http://boltz:9001/v2\\"}]"',
     ],
 )
 def test_start_sh_reconfigure_keeps_a_double_quoted_override_valid(tmp_path, line) -> None:
