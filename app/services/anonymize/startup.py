@@ -82,7 +82,9 @@ def collect_anonymize_egress_endpoints() -> list[tuple[str, str]]:
     # (the registry loader refuses an entry without one), so the gate
     # checks each enabled operator's onion URL.
     for entry in load_registry_state().enabled():
-        out.append((f"swap operator {entry.operator_id}", entry.onion))
+        # An override entry may have only a clearnet URL; Anonymize
+        # cannot use it, and the gate names it.
+        out.append((f"swap operator {entry.operator_id}", entry.onion or entry.clearnet_fallback or ""))
 
     # BIP-353 DoH endpoint — Tor-routed via the dedicated
     # `bip353_dns` SOCKS listener regardless of URL scheme; clearnet
@@ -479,36 +481,25 @@ def assert_operator_chain_env_resolves() -> None:
     chain-composition env vars against the operators enabled for new
     swaps.
 
-    Refuses to boot when any explicit operator-id env var is set but
-    doesn't name an enabled operator, or when the resulting chain
-    violates a pairwise distinctness invariant (primary≠reverse,
-    primary≠secondary, reverse≠secondary). Empty env vars defer to the
-    default-computation rule, which is always valid.
+    A pin naming an operator that is not enabled for new swaps (disabled,
+    or gone from the registry, as ``boltz-canonical`` and ``eldamar`` are
+    after 0.4.x) is ignored with a warning: the slot falls back to the
+    default rule, and the app starts. Refuses to boot only when the pins
+    that do resolve violate a pairwise distinctness invariant
+    (primary≠reverse, primary≠secondary, reverse≠secondary). Empty env
+    vars defer to the default-computation rule, which is always valid.
     """
-    from app.core.config import settings as _settings
-
+    from .operator_selection import effective_operator_pin
     from .operators import load_registry_state
 
     registry = load_registry_state().enabled()
 
-    primary = (_settings.anonymize_submarine_operator_primary or "").strip()
-    secondary = (_settings.anonymize_submarine_operator_secondary or "").strip()
-    reverse = (_settings.anonymize_reverse_operator or "").strip()
+    primary = effective_operator_pin("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", registry)
+    secondary = effective_operator_pin("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", registry)
+    reverse = effective_operator_pin("ANONYMIZE_REVERSE_OPERATOR", registry)
 
     if not any([primary, secondary, reverse]):
         return  # full default-computation path; nothing to validate.
-
-    known_ids = {entry.operator_id for entry in registry}
-
-    def _check_in_registry(env_name: str, op_id: str) -> None:
-        if op_id and op_id not in known_ids:
-            raise AnonymizeStartupError(
-                f"{env_name}={op_id!r} but no operator with that id is enabled for new swaps in the registry"
-            )
-
-    _check_in_registry("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", primary)
-    _check_in_registry("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", secondary)
-    _check_in_registry("ANONYMIZE_REVERSE_OPERATOR", reverse)
 
     # Pairwise distinctness — but only when *both* operators in a
     # pair are explicitly set. Blank values defer to the

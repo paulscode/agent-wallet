@@ -14,7 +14,7 @@ The default chain (when none of `ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY`, `_SECOND
 | Submarine primary | another enabled operator | Picked first; tried via Tor probe at quote time |
 | Submarine secondary | the next enabled operator, if any | Tried when primary is unreachable, capacity-skipped, or degraded |
 
-The env vars above can pin an operator to a slot; they must name an operator that is enabled for new swaps, or the service refuses to start.
+The env vars above can pin an operator to a slot. A pin that names an operator not enabled for new swaps (for example `boltz-canonical` or `eldamar` left over from 0.4.x) is ignored with a warning in the log, and the default rule fills that slot. When only the submarine leg is pinned, the reverse leg is picked among the other operators, so the two legs never share an operator unless you consent to the single-operator fallback.
 
 If no distinct submarine operator is reachable at quote time, the wizard surfaces a modal asking the user whether to proceed with a single operator on both legs (capped at moderate tier) or try again later. The user's consent is **explicit and per-session**: never persisted, never implicitly granted.
 

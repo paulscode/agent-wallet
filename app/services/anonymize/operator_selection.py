@@ -235,21 +235,47 @@ def operator_fits(entry: OperatorEntry, direction: str, amount_sat: int) -> bool
     return entry.supports(direction) and _capacity_supports_bin(entry.operator_id, amount_sat, direction)
 
 
+def default_bin_range() -> tuple[int, int]:
+    """Smallest and largest of the code's default amount bins (what the
+    swap services accept on both legs as of this release)."""
+    from app.core.config import Settings
+
+    raw = str(Settings.model_fields["anonymize_amount_bins_sat"].default)
+    bins = sorted(int(x) for x in raw.split(",") if x.strip())
+    return bins[0], bins[-1]
+
+
+def _fits_for_offer(entry: OperatorEntry, direction: str, amount_sat: int) -> bool:
+    """Like :func:`operator_fits`, but without live limits cached for the
+    operator a bin outside the default range is taken not to fit: offering
+    it would fail open on an amount the services may well refuse."""
+    if not entry.supports(direction):
+        return False
+    if _cached_pair_limits(entry.operator_id, direction) is None:
+        lo, hi = default_bin_range()
+        return lo <= amount_sat <= hi
+    return _capacity_supports_bin(entry.operator_id, amount_sat, direction)
+
+
 def bin_is_offered(registry: list[OperatorEntry], bin_amount_sat: int, *, onchain: bool) -> bool:
-    """Whether some assignment of enabled operators fits ``bin_amount_sat``.
+    """Whether ``bin_amount_sat`` is offered with the enabled operators.
 
     Both legs' invoices are the bin amount. Lightning sources need one
-    reverse operator that fits; on-chain sources need a submarine operator
-    and a reverse operator that both fit, distinct when two operators can
-    take the bin (else one operator for both, the consented single-operator
-    case).
+    reverse operator whose live limits fit. On-chain sources need two
+    DISTINCT operators (plan Q6): a submarine operator and a different
+    reverse operator, each within its live limits for its leg. A bin only
+    one operator can take on both legs is not offered (the single-operator
+    case is a fallback the user consents to at quote time, not a default).
+
+    An operator without live limits cached fits only bins inside the
+    default range (:func:`default_bin_range`).
     """
     enabled = [e for e in registry if e.enabled_for_new_swaps]
-    revs = [e for e in enabled if operator_fits(e, "reverse", bin_amount_sat)]
+    revs = [e for e in enabled if _fits_for_offer(e, "reverse", bin_amount_sat)]
     if not onchain:
         return bool(revs)
-    subs = [e for e in enabled if operator_fits(e, "submarine", bin_amount_sat)]
-    return bool(revs) and bool(subs)
+    subs = [e for e in enabled if _fits_for_offer(e, "submarine", bin_amount_sat)]
+    return any(s.operator_id != r.operator_id for s in subs for r in revs)
 
 
 # ── Probe (fresh network probe) ─────────────────────────────────────
@@ -351,6 +377,39 @@ def _resolve_by_id(
     return None
 
 
+_PIN_SETTINGS: dict[str, str] = {
+    "ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY": "anonymize_submarine_operator_primary",
+    "ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY": "anonymize_submarine_operator_secondary",
+    "ANONYMIZE_REVERSE_OPERATOR": "anonymize_reverse_operator",
+}
+_WARNED_STALE_PINS: set[tuple[str, str]] = set()
+
+
+def effective_operator_pin(env_name: str, enabled: list[OperatorEntry]) -> str:
+    """The operator id pinned by ``env_name`` when it names an operator
+    enabled for new swaps, else ``""``.
+
+    A stale pin (an operator that is disabled or has left the registry,
+    such as ``boltz-canonical`` or ``eldamar`` from 0.4.x) is ignored with
+    a warning rather than stopping the app: the slot falls back to the
+    default rule.
+    """
+    value = (getattr(settings, _PIN_SETTINGS[env_name]) or "").strip()
+    if not value:
+        return ""
+    if any(e.operator_id == value and e.enabled_for_new_swaps for e in enabled):
+        return value
+    key = (env_name, value)
+    if key not in _WARNED_STALE_PINS:
+        _WARNED_STALE_PINS.add(key)
+        logger.warning(
+            "%s=%s names no operator enabled for new swaps; ignoring it (the default rule picks that slot)",
+            env_name,
+            value,
+        )
+    return ""
+
+
 def _compute_chain(
     registry: list[OperatorEntry],
     bin_amount_sat: int | None = None,
@@ -367,8 +426,12 @@ def _compute_chain(
     """
     enabled = [e for e in registry if e.enabled_for_new_swaps]
 
+    # Pins naming an operator that is not enabled are ignored (warned).
+    cfg_reverse = effective_operator_pin("ANONYMIZE_REVERSE_OPERATOR", enabled)
+    cfg_primary = effective_operator_pin("ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY", enabled)
+    cfg_secondary = effective_operator_pin("ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY", enabled)
+
     # Step 1 — reverse pick.
-    cfg_reverse = (settings.anonymize_reverse_operator or "").strip()
     reverse: OperatorEntry | None
     reverse_source: Literal["explicit", "default"]
     if cfg_reverse:
@@ -376,6 +439,11 @@ def _compute_chain(
         reverse_source = "explicit"
     else:
         revs = [e for e in enabled if e.supports("reverse")]
+        # An operator pinned to the submarine leg is not a reverse candidate:
+        # the two legs must be at distinct operators.
+        pinned_submarine = {cfg_primary, cfg_secondary} - {""}
+        if pinned_submarine:
+            revs = [e for e in revs if e.operator_id not in pinned_submarine] or revs
         if bin_amount_sat is not None:
             fitting = [e for e in revs if operator_fits(e, "reverse", bin_amount_sat)]
             revs = fitting or revs
@@ -395,9 +463,6 @@ def _compute_chain(
 
     # Step 2: submarine pick from the other enabled submarine operators.
     non_reverse = [e for e in enabled if e.operator_id != reverse.operator_id and e.supports("submarine")]
-
-    cfg_primary = (settings.anonymize_submarine_operator_primary or "").strip()
-    cfg_secondary = (settings.anonymize_submarine_operator_secondary or "").strip()
 
     primary: OperatorEntry | None
     primary_source: Literal["explicit", "default"]
@@ -585,6 +650,11 @@ async def select_operators_for_onchain_session(
         candidates.append((chain.secondary, "secondary"))
 
     for candidate, role in candidates:
+        if candidate.operator_id == chain.reverse.operator_id:
+            # Never both legs at one operator here: that is only the
+            # consented single-operator fallback below.
+            attempts.append(ChainAttempt(operator_id=candidate.operator_id, status="skipped_explicit_config"))
+            continue
         status = await _evaluate_candidate(
             candidate,
             bin_amount_sat=bin_amount_sat,
@@ -770,6 +840,8 @@ __all__ = [
     "emit_operator_selection_audit_events",
     "emit_reverse_probe_failed_audit",
     "bin_is_offered",
+    "default_bin_range",
+    "effective_operator_pin",
     "invalidate_probe_cache",
     "operator_fits",
     "select_operators_for_onchain_session",

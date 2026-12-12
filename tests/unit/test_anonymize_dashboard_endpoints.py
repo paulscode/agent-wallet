@@ -118,7 +118,9 @@ async def test_policy_offers_only_bins_the_operators_fit(monkeypatch) -> None:
         cache.entries.clear()
         cache.entries.update(saved)
     assert out["amount_bins_sat"] == [100_000, 2_000_000, 5_000_000]
-    assert out["onchain_amount_bins_sat"] == [100_000, 2_000_000, 5_000_000]
+    # On chain the two legs need two distinct operators (Q6): 5M fits only
+    # Middle Way, so it is not offered there.
+    assert out["onchain_amount_bins_sat"] == [100_000, 2_000_000]
 
     cache.entries.clear()
     try:

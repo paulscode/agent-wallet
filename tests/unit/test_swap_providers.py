@@ -731,3 +731,58 @@ def test_wallet_uses_tor_defined_once() -> None:
 
     assert boltz_service.wallet_uses_tor is swap_providers.wallet_uses_tor
 
+
+def _anon_session(**kw):
+    from types import SimpleNamespace
+
+    base = {
+        "id": uuid4(),
+        "reverse_operator_id": None,
+        "submarine_operator_id": None,
+        "reverse_swap_id": None,
+        "submarine_swap_id": None,
+        "pipeline_json": {},
+        "bin_amount_sat": 250_000,
+    }
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_old_session_bound_to_disabled_operator_is_rebound(caplog) -> None:
+    """A2: a 0.4.x session bound to ``boltz-canonical`` (reverse) or
+    ``eldamar`` (submarine) with no swap yet for that leg is re-bound to an
+    enabled operator for the direction, never its other leg's operator;
+    the binding is recorded on the session and logged."""
+    import logging
+
+    from app.services.anonymize.hop_dispatcher import _leg_operator_for_new_swap
+
+    st = load_registry_state()
+    sess = _anon_session(reverse_operator_id="boltz-canonical", submarine_operator_id="satsrouting")
+    with caplog.at_level(logging.WARNING):
+        op_id, url = _leg_operator_for_new_swap(sess, "reverse")
+    assert op_id == "middleway" and sess.reverse_operator_id == "middleway"
+    assert url == st.by_id("middleway").onion
+    assert any("re-bound to middleway" in r.getMessage() for r in caplog.records)
+
+    sess = _anon_session(submarine_operator_id="eldamar", reverse_operator_id="satsrouting")
+    op_id, _url = _leg_operator_for_new_swap(sess, "submarine")
+    assert op_id == "middleway" and sess.submarine_operator_id == "middleway"
+
+    # No operator recorded at all (pre-recording session): first enabled.
+    sess = _anon_session()
+    assert _leg_operator_for_new_swap(sess, "reverse")[0] == "satsrouting"
+
+    # Still enabled: kept.
+    sess = _anon_session(reverse_operator_id="middleway", submarine_operator_id="satsrouting")
+    assert _leg_operator_for_new_swap(sess, "reverse")[0] == "middleway"
+
+
+def test_old_session_leg_with_a_swap_keeps_its_operator() -> None:
+    """A2: a leg whose swap exists is never re-bound."""
+    from app.services.anonymize.hop_dispatcher import _leg_operator_for_new_swap
+
+    sess = _anon_session(reverse_operator_id="boltz-canonical", pipeline_json={"reverse_swap_id": "sw-old"})
+    op_id, url = _leg_operator_for_new_swap(sess, "reverse")
+    assert op_id == "boltz-canonical" and sess.reverse_operator_id == "boltz-canonical"
+    assert url == KNOWN_PROVIDER_URLS["boltz-canonical"][0]

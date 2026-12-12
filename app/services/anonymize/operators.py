@@ -15,9 +15,13 @@ release-key fingerprint. ``SWAP_PROVIDERS_OVERRIDE`` replaces it (see
 ``make_create_swap_request()`` is the single Boltz request
 builder so CI tests can assert no extra fields / no internal IDs leak.
 
-``sample_operator_pair()`` is the single sampling site;
-selection uses ``secrets.SystemRandom`` over the eligible-pair set
-(distinct operators only, neither degraded).
+Which operators a session uses is decided elsewhere: on-chain sessions in
+:mod:`operator_selection` (one leg at each of two distinct enabled
+operators, the reverse one at random among those whose limits fit), and
+Lightning-source sessions in :mod:`quote_builder` (the first enabled
+reverse operator, in registry order, whose limits fit the bin).
+``sample_operator_pair()`` is a uniform pair sampler kept for tests and
+tooling; session selection does not use it.
 """
 
 from __future__ import annotations

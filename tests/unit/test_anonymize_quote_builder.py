@@ -420,3 +420,34 @@ def test_p2wkh_destination_is_accepted(_keyset) -> None:
         keyset=_keyset,
     )
     assert res.bin_amount_sat > 0
+
+
+def test_lightning_source_reverse_leg_is_first_operator_that_fits(_keyset) -> None:
+    """A5 (plan 3.6): a Lightning-source session's reverse leg goes to the
+    first enabled operator, in registry order, whose limits fit the bin;
+    not a random one. A live limit that excludes the first moves it to the
+    next."""
+    import time
+
+    from app.services.anonymize.quote_cache import CacheEntry, CacheKey, get_quote_cache
+    from app.services.anonymize.quote_token import decode_quote_token
+
+    for _ in range(20):
+        res = build_quote(_qreq(), keyset=_keyset)
+        assert decode_quote_token(res.quote_token, keyset=_keyset)["reverse_operator_id"] == "satsrouting"
+
+    cache = get_quote_cache()
+    saved = dict(cache.entries)
+    try:
+        cache.put(
+            CacheEntry(
+                key=CacheKey(operator_id="satsrouting", pair="BTC/BTC", asset="BTC"),
+                payload={"BTC": {"BTC": {"limits": {"minimal": 2_000, "maximal": 200_000}}}},
+                fetched_at_unix_s=time.time(),
+            )
+        )
+        res = build_quote(_qreq(), keyset=_keyset)
+        assert decode_quote_token(res.quote_token, keyset=_keyset)["reverse_operator_id"] == "middleway"
+    finally:
+        cache.entries.clear()
+        cache.entries.update(saved)

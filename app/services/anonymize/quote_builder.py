@@ -9,7 +9,11 @@ binding, it:
 1. Validates the destination address against ``BITCOIN_NETWORK``.
 2. Quantizes the amount to the configured bin set.
 3. Samples per-session MPP-K and freezes it.
-4. Builds the default :class:`Pipeline` (LN source →
+4. Picks the swap operators. Lightning sources: the first enabled
+   reverse operator, in registry order, whose live limits fit the bin
+   (plan 3.6; not random). On-chain sources: the selection the endpoint
+   made with :func:`select_operators_for_onchain_session`.
+   Builds the default :class:`Pipeline` (LN source →
    reverse exit, no intermediate hops; on-chain self-source wires
    in priv-channel + submarine).
 5. Scores the pipeline against a `PipelineEnv` populated from

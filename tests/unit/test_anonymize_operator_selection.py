@@ -921,10 +921,12 @@ def test_default_reverse_prefers_one_whose_limits_fit(monkeypatch, _clean_cache)
         assert chain.reverse.operator_id == "big"
 
 
-def test_explicit_reverse_must_be_enabled(monkeypatch) -> None:
+def test_stale_reverse_pin_is_ignored(monkeypatch) -> None:
+    """A6: a reverse pin naming a disabled operator is ignored (warned),
+    not fatal: the default rule picks the reverse leg."""
     monkeypatch.setattr(settings, "anonymize_reverse_operator", "boltz-canonical")
-    with pytest.raises(RuntimeError):
-        _compute_chain([_op("boltz-canonical", enabled=False), _op("satsrouting")])
+    chain = _compute_chain([_op("boltz-canonical", enabled=False), _op("satsrouting")])
+    assert chain.reverse.operator_id == "satsrouting"
 
 
 def test_bin_is_offered_needs_an_assignment_that_fits(_clean_cache) -> None:
@@ -950,3 +952,80 @@ def test_bin_is_offered_needs_an_assignment_that_fits(_clean_cache) -> None:
     # A disabled operator's limits never make a bin offered.
     _put_limits("off", "reverse", 1, 100_000_000)
     assert not bin_is_offered([_op("off", enabled=False)], 20_000_000, onchain=False)
+
+
+# ── review fixes (0.5.0) ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("pin", ["anonymize_submarine_operator_primary", "anonymize_submarine_operator_secondary"])
+def test_random_reverse_never_takes_a_pinned_submarine_operator(monkeypatch, _clean_cache, pin) -> None:
+    """A1: with the submarine leg pinned and the reverse blank, the random
+    reverse pick excludes the pinned operator."""
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    monkeypatch.setattr(settings, pin, "satsrouting")
+    registry = [_op("satsrouting"), _op("middleway")]
+    for _ in range(40):
+        chain = _compute_chain(registry, 250_000)
+        assert chain.reverse.operator_id == "middleway"
+
+
+@pytest.mark.asyncio
+async def test_selection_refuses_same_operator_on_both_legs_without_consent(monkeypatch, _clean_cache) -> None:
+    """A1: a single enabled operator pinned to the submarine leg ends up on
+    the reverse leg too; the selector never returns that as ``primary``.
+    Without consent the chain is exhausted; with consent it is the
+    single-operator fallback."""
+
+    async def _ok(operator, call_site):
+        return True
+
+    monkeypatch.setattr("app.services.anonymize.operator_selection._probe_operator", _ok)
+    monkeypatch.setattr("app.services.anonymize.operator_health.all_degraded_operator_ids", _fake_degraded)
+    monkeypatch.setattr(settings, "anonymize_reverse_operator", "")
+    monkeypatch.setattr(settings, "anonymize_submarine_operator_primary", "satsrouting")
+    registry = [_op("satsrouting")]
+    result = await select_operators_for_onchain_session(
+        registry=registry, bin_amount_sat=250_000, allow_single_operator_fallback=False, db=MagicMock()
+    )
+    assert isinstance(result, SubmarineChainExhausted)
+    assert result.chain_attempted[0].status == "skipped_explicit_config"
+    result = await select_operators_for_onchain_session(
+        registry=registry, bin_amount_sat=250_000, allow_single_operator_fallback=True, db=MagicMock()
+    )
+    assert isinstance(result, OperatorSelectionResult)
+    assert result.selection_source == "single_operator_after_chain_exhausted"
+
+
+def test_onchain_bin_needs_two_distinct_operators(_clean_cache) -> None:
+    """A4 (plan Q6): an on-chain bin is offered only when the submarine leg
+    and the reverse leg can go to two different operators within limits."""
+    from app.services.anonymize.operator_selection import bin_is_offered
+
+    _put_limits("x", "reverse", 100_000, 5_000_000)
+    _put_limits("x", "submarine", 100_000, 5_000_000)
+    _put_limits("y", "reverse", 100_000, 2_000_000)
+    _put_limits("y", "submarine", 100_000, 2_000_000)
+    registry = [_op("x"), _op("y")]
+    assert bin_is_offered(registry, 2_000_000, onchain=True)
+    # Only x takes 5M, on both legs: one operator only, not offered on chain.
+    assert not bin_is_offered(registry, 5_000_000, onchain=True)
+    assert bin_is_offered(registry, 5_000_000, onchain=False)
+    # x only submarine-capable, y only reverse-capable: distinct, offered.
+    registry = [_op("x", directions=("submarine",)), _op("y", directions=("reverse",))]
+    assert bin_is_offered(registry, 1_000_000, onchain=True)
+    # Both legs only at x: not offered.
+    assert not bin_is_offered([_op("x"), _op("y", enabled=False)], 1_000_000, onchain=True)
+
+
+def test_bins_outside_default_range_not_offered_without_live_limits(_clean_cache) -> None:
+    """A3: with no live limits cached, a bin outside the default range is
+    not offered (no failing open); one inside it is."""
+    from app.services.anonymize.operator_selection import bin_is_offered, default_bin_range
+
+    assert default_bin_range() == (100_000, 2_000_000)
+    registry = [_op("satsrouting"), _op("middleway")]
+    for onchain in (False, True):
+        assert bin_is_offered(registry, 250_000, onchain=onchain)
+        assert bin_is_offered(registry, 2_000_000, onchain=onchain)
+        assert not bin_is_offered(registry, 5_000_000, onchain=onchain)
+        assert not bin_is_offered(registry, 50_000, onchain=onchain)

@@ -222,59 +222,41 @@ def test_chain_gate_accepts_blank_env_vars(monkeypatch) -> None:
     assert_operator_chain_env_resolves()  # must not raise.
 
 
-def test_chain_gate_refuses_primary_id_not_in_registry(monkeypatch) -> None:
-    from app.services.anonymize import operators
-    from app.services.anonymize.startup import (
-        AnonymizeStartupError,
-        assert_operator_chain_env_resolves,
-    )
+@pytest.mark.parametrize(
+    ("setting", "env_name"),
+    [
+        ("anonymize_submarine_operator_primary", "ANONYMIZE_SUBMARINE_OPERATOR_PRIMARY"),
+        ("anonymize_submarine_operator_secondary", "ANONYMIZE_SUBMARINE_OPERATOR_SECONDARY"),
+        ("anonymize_reverse_operator", "ANONYMIZE_REVERSE_OPERATOR"),
+    ],
+)
+@pytest.mark.parametrize("stale_id", ["no-such-op", "boltz-canonical", "eldamar"])
+def test_chain_gate_ignores_stale_pin_with_warning(monkeypatch, caplog, setting, env_name, stale_id) -> None:
+    """A6: a pin naming an operator that is unknown or disabled (0.4.x's
+    ``boltz-canonical`` / ``eldamar``) must not take the app down: the gate
+    logs a warning and the slot falls back to the default rule."""
+    import logging
 
-    monkeypatch.setattr(
-        operators,
-        "load_signed_operator_registry",
-        _registry_loader(["boltz-canonical", "middleway", "eldamar"]),
-    )
-    monkeypatch.setattr(settings, "anonymize_submarine_operator_primary", "no-such-op")
-    with pytest.raises(AnonymizeStartupError, match="PRIMARY"):
-        assert_operator_chain_env_resolves()
+    from app.services.anonymize import operator_selection
+    from app.services.anonymize.operator_selection import _compute_chain
+    from app.services.anonymize.operators import load_registry_state
+    from app.services.anonymize.startup import assert_operator_chain_env_resolves
 
-
-def test_chain_gate_refuses_secondary_id_not_in_registry(monkeypatch) -> None:
-    from app.services.anonymize import operators
-    from app.services.anonymize.startup import (
-        AnonymizeStartupError,
-        assert_operator_chain_env_resolves,
-    )
-
-    monkeypatch.setattr(
-        operators,
-        "load_signed_operator_registry",
-        _registry_loader(["boltz-canonical", "middleway", "eldamar"]),
-    )
-    monkeypatch.setattr(
-        settings,
+    monkeypatch.setattr(operator_selection, "_WARNED_STALE_PINS", set())
+    for name in (
+        "anonymize_submarine_operator_primary",
         "anonymize_submarine_operator_secondary",
-        "no-such-op",
-    )
-    with pytest.raises(AnonymizeStartupError, match="SECONDARY"):
-        assert_operator_chain_env_resolves()
-
-
-def test_chain_gate_refuses_reverse_id_not_in_registry(monkeypatch) -> None:
-    from app.services.anonymize import operators
-    from app.services.anonymize.startup import (
-        AnonymizeStartupError,
-        assert_operator_chain_env_resolves,
-    )
-
-    monkeypatch.setattr(
-        operators,
-        "load_signed_operator_registry",
-        _registry_loader(["boltz-canonical", "middleway", "eldamar"]),
-    )
-    monkeypatch.setattr(settings, "anonymize_reverse_operator", "no-such-op")
-    with pytest.raises(AnonymizeStartupError, match="REVERSE_OPERATOR"):
-        assert_operator_chain_env_resolves()
+        "anonymize_reverse_operator",
+    ):
+        monkeypatch.setattr(settings, name, "")
+    monkeypatch.setattr(settings, setting, stale_id)
+    with caplog.at_level(logging.WARNING):
+        assert_operator_chain_env_resolves()  # must not raise
+    assert any(env_name in r.getMessage() and stale_id in r.getMessage() for r in caplog.records)
+    # Selection ignores the pin too.
+    chain = _compute_chain(load_registry_state().enabled(), 250_000)
+    assert chain.reverse.operator_id in {"satsrouting", "middleway"}
+    assert chain.primary is not None and chain.primary.operator_id != chain.reverse.operator_id
 
 
 def test_chain_gate_refuses_primary_equals_reverse(monkeypatch) -> None:

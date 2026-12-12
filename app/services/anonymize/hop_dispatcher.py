@@ -69,17 +69,65 @@ def _operator_onion(operator_id: str | None) -> str | None:
     return known[0] if known is not None else None
 
 
-def _leg_base_url_for_new_swap(session: AnonymizeSession, leg: str) -> str | None:
-    """Where a session's new ``leg`` swap is created: the operator its quote
-    picked. A session without one (made before operators were recorded)
-    takes the first operator enabled for that direction."""
+def _leg_swap_recorded(session: AnonymizeSession, leg: str) -> bool:
+    """Whether the session already has a swap for ``leg`` (its row keeps
+    the URL it was made with)."""
+    if getattr(session, f"{leg}_swap_id", None):
+        return True
+    pj = session.pipeline_json or {}
+    return isinstance(pj, dict) and bool(pj.get(f"{leg}_swap_id"))
+
+
+def _leg_operator_for_new_swap(session: AnonymizeSession, leg: str) -> tuple[str | None, str | None]:
+    """``(operator_id, base_url)`` for a session's new ``leg`` swap: the
+    operator its quote bound, when that operator is still enabled for new
+    swaps in that direction.
+
+    Sessions created under 0.4.x may be bound to an operator that is now
+    disabled or gone (``boltz-canonical`` on the reverse leg, ``eldamar``
+    on the submarine leg), and sessions from before operators were recorded
+    are bound to none. When no swap exists yet for the leg, such a session
+    is re-bound to an enabled operator for that direction (whose live
+    limits fit the bin, in registry order), never the operator of its other
+    leg; the new binding is recorded on the session and logged. A leg whose
+    swap exists keeps its operator (calls on it use the row's URL).
+    """
+    from .operator_selection import operator_fits
     from .operators import load_registry_state
 
     op_id = _session_operator_id(session, leg)
-    if op_id:
-        return _operator_onion(op_id)
+    if op_id and _leg_swap_recorded(session, leg):
+        return op_id, _operator_onion(op_id)
     enabled = load_registry_state().enabled(leg)
-    return enabled[0].onion if enabled else None
+    for entry in enabled:
+        if op_id and entry.operator_id == op_id:
+            return op_id, entry.onion or None
+
+    other_leg = "submarine" if leg == "reverse" else "reverse"
+    other_id = _session_operator_id(session, other_leg)
+    candidates = [e for e in enabled if e.operator_id != other_id]
+    amount = int(getattr(session, "bin_amount_sat", 0) or 0)
+    if amount:
+        candidates = [e for e in candidates if operator_fits(e, leg, amount)] or candidates
+    if not candidates:
+        logger.error(
+            "anonymize: session %s has no enabled %s operator to use (bound to %s; other leg at %s)",
+            getattr(session, "id", None),
+            leg,
+            op_id,
+            other_id,
+        )
+        return None, None
+    chosen = candidates[0]
+    setattr(session, f"{leg}_operator_id", chosen.operator_id)
+    logger.warning(
+        "anonymize: session %s %s leg was bound to %s, which is not enabled for new swaps; re-bound to %s",
+        getattr(session, "id", None),
+        leg,
+        op_id or "no operator",
+        chosen.operator_id,
+    )
+    return chosen.operator_id, chosen.onion or None
 
 
 async def _swap_row_base_url(boltz_swap_id: str | None) -> str | None:
@@ -138,11 +186,6 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
     # request-body padding, and the circuit-rebuild bandwidth budget.
     from .boltz_egress import AnonymizeBoltzClient
 
-    def _reverse_base_url_for(session: AnonymizeSession) -> str | None:
-        """The reverse operator's URL for this session: the one its quote
-        bound, so the distinct-operator splitting holds."""
-        return _leg_base_url_for_new_swap(session, "reverse")
-
     async def _create_reverse_swap(
         *,
         db: AsyncSession,
@@ -151,7 +194,7 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
     ) -> tuple[Any, Any]:
         from app.dashboard import DASHBOARD_KEY_ID
 
-        base_url = _reverse_base_url_for(session)
+        op_id, base_url = _leg_operator_for_new_swap(session, "reverse")
         if not base_url:
             return None, "no swap operator URL for the reverse leg"
         # Construct a per-session client so the base URL
@@ -161,12 +204,6 @@ def build_default_reverse_hop_deps() -> ReverseHopDeps:
         # anonymize client so it can verify the response signature
         # against the operator's pinned `public_key_hex`, and so the swap
         # row records its provider.
-        op_id = _session_operator_id(session, "reverse")
-        if not op_id:
-            from .operators import load_registry_state
-
-            enabled = load_registry_state().enabled("reverse")
-            op_id = enabled[0].operator_id if enabled else None
         return await anonymize_boltz.create_reverse_swap(
             db=db,
             api_key_id=DASHBOARD_KEY_ID,
@@ -369,11 +406,6 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
     """
     from .boltz_egress import AnonymizeBoltzClient
 
-    def _submarine_base_url_for(session: AnonymizeSession) -> str | None:
-        """The submarine operator's URL for this session. See
-        :func:`build_default_reverse_hop_deps._reverse_base_url_for`."""
-        return _leg_base_url_for_new_swap(session, "submarine")
-
     async def _create_submarine_swap(
         *,
         db: AsyncSession,
@@ -382,19 +414,13 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
     ) -> tuple[Any, Any]:
         from app.dashboard import DASHBOARD_KEY_ID
 
-        base_url = _submarine_base_url_for(session)
+        op_id, base_url = _leg_operator_for_new_swap(session, "submarine")
         if not base_url:
             return None, "no swap operator URL for the submarine leg"
         # Per-session client so the base URL tracks the
-        # chain selector's bound submarine operator.
+        # chain selector's bound submarine operator (re-bound when a
+        # 0.4.x session's operator is no longer enabled).
         anonymize_boltz = AnonymizeBoltzClient(base_url=base_url)
-        # Bound submarine operator id from quote token.
-        op_id = _session_operator_id(session, "submarine")
-        if not op_id:
-            from .operators import load_registry_state
-
-            enabled = load_registry_state().enabled("submarine")
-            op_id = enabled[0].operator_id if enabled else None
         return await anonymize_boltz.create_submarine_swap(
             db=db,
             api_key_id=DASHBOARD_KEY_ID,
