@@ -161,6 +161,10 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@postgres:5432/agent_btc_wallet
+      # The API's Tor proxy (BOLTZ_USE_TOR comes from .env, as for the
+      # API): migration 055 records each old swap's URL, and 0.4.21 used
+      # the Boltz onion when both were on.
+      LND_TOR_PROXY: socks5://tor-proxy:9050
     depends_on:
       postgres:
         condition: service_healthy

@@ -255,6 +255,62 @@ def test_migration_constants_match_known_providers() -> None:
     assert KNOWN_PROVIDER_URLS["boltz-canonical"][1] == mod.BOLTZ_CLEARNET_URL
 
 
+def _migration_055():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "alembic/versions/055_boltz_swap_provider.py"
+    spec = importlib.util.spec_from_file_location("m055", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_M055_ENV = (
+    "BOLTZ_USE_TOR",
+    "LND_TOR_PROXY",
+    "LEGACY_BOLTZ_API_URL",
+    "BOLTZ_API_URL",
+    "LEGACY_BOLTZ_ONION_URL",
+    "BOLTZ_ONION_URL",
+)
+_TOR = {"LND_TOR_PROXY": "socks5://tor-proxy:9050"}
+_API = "http://boltz-regtest:9001/v2"
+_ONION = "http://custompin.onion/api/v2"
+
+
+@pytest.mark.parametrize(
+    "env, want",
+    [
+        # 0.4.21 used BOLTZ_ONION_URL whenever Tor was on for Boltz,
+        # whatever BOLTZ_API_URL said.
+        ({**_TOR, "LEGACY_BOLTZ_API_URL": _API, "LEGACY_BOLTZ_ONION_URL": _ONION}, _ONION),
+        (
+            {**_TOR, "BOLTZ_API_URL": _API, "BOLTZ_ONION_URL": "'http://plain.onion/api/v2/'"},
+            "http://plain.onion/api/v2",
+        ),
+        ({**_TOR, "LEGACY_BOLTZ_API_URL": _API, "BOLTZ_API_URL": _API}, "BOLTZ_ONION"),
+        ({**_TOR, "BOLTZ_USE_TOR": "true"}, "BOLTZ_ONION"),
+        # Without Tor: its BOLTZ_API_URL, never the onion.
+        ({"LEGACY_BOLTZ_API_URL": _API, "LEGACY_BOLTZ_ONION_URL": _ONION}, _API),
+        ({"BOLTZ_API_URL": _API}, _API),
+        ({"LEGACY_BOLTZ_ONION_URL": _ONION}, "BOLTZ_API"),
+        ({**_TOR, "BOLTZ_USE_TOR": "false", "LEGACY_BOLTZ_API_URL": _API, "LEGACY_BOLTZ_ONION_URL": _ONION}, _API),
+        ({**_TOR, "BOLTZ_USE_TOR": "false", "LEGACY_BOLTZ_ONION_URL": _ONION}, "BOLTZ_API"),
+        ({}, "BOLTZ_API"),
+    ],
+)
+def test_migration_055_wallet_rows_url_follows_0_4_21_routing(monkeypatch, env, want) -> None:
+    """Migration 055 records the URL 0.4.21 really sent a wallet swap to."""
+    mod = _migration_055()
+    for name in _M055_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    expected = {"BOLTZ_ONION": mod.ONION_URLS["boltz-canonical"], "BOLTZ_API": mod.BOLTZ_CLEARNET_URL}.get(want, want)
+    assert mod.wallet_rows_url() == expected
+
+
 def test_every_shipped_provider_is_known() -> None:
     """A swap whose provider later leaves the signed list still has its
     onion and clearnet addresses: every shipped provider is in the known

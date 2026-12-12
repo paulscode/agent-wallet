@@ -4,7 +4,8 @@
 
 Exits 0 when every row is what migrations 053 to 055 should have made of
 it, else prints each mismatch and exits 1. Reads ``DATABASE_URL`` and the
-``LEGACY_BOLTZ_*`` variables the upgrade ran with (the expected URLs depend
+``LEGACY_BOLTZ_*``, ``BOLTZ_*_URL``, ``BOLTZ_USE_TOR`` and ``LND_TOR_PROXY``
+variables the upgrade ran with (the expected URLs depend
 on them). The expectations are written out here, independently of the
 migration code.
 """
@@ -30,14 +31,14 @@ def _env(name: str) -> str:
 
 def expected_swaps() -> dict[str, tuple[str, str, str | None]]:
     """boltz_swap_id -> (provider_id, provider_base_url, managed_by)."""
-    # 0.4.21 used the onion only with BOLTZ_USE_TOR not false and LND_TOR_PROXY set.
+    # 0.4.21 sent the wallet's Boltz traffic to BOLTZ_ONION_URL whenever
+    # BOLTZ_USE_TOR was not false and LND_TOR_PROXY was set, whatever
+    # BOLTZ_API_URL said; to BOLTZ_API_URL only without Tor.
     used_tor = _env("BOLTZ_USE_TOR").lower() not in ("false", "0", "no", "off") and bool(_env("LND_TOR_PROXY"))
-    wallet = (
-        _env("LEGACY_BOLTZ_API_URL")
-        or _env("BOLTZ_API_URL")
-        or (_env("LEGACY_BOLTZ_ONION_URL") if used_tor else "")
-        or BOLTZ_API
-    )
+    if used_tor:
+        wallet = _env("LEGACY_BOLTZ_ONION_URL") or _env("BOLTZ_ONION_URL") or BOLTZ_ONION
+    else:
+        wallet = _env("LEGACY_BOLTZ_API_URL") or _env("BOLTZ_API_URL") or BOLTZ_API
     reverse_pin = _env("LEGACY_BOLTZ_REVERSE_ONION_URL") or _env("LEGACY_BOLTZ_ONION_URL") or BOLTZ_ONION
     submarine_pin = _env("LEGACY_BOLTZ_SUBMARINE_ONION_URL") or _env("LEGACY_BOLTZ_ONION_URL") or BOLTZ_ONION
     return {

@@ -128,9 +128,12 @@ jobs:
         run: alembic downgrade -1 && alembic upgrade head
       # The data steps of 053 to 055 against a 0.4.21 database: seed it at
       # 052, upgrade to head, check every row (the script exits non-zero on
-      # a mismatch), then step 055 down and up and check again. Once as a
-      # plain install, once with the LEGACY_BOLTZ_* URLs start.sh keeps, then
-      # with only the old onion, with and without Tor for Boltz.
+      # a mismatch), then step 055 down and up and check again. 0.4.21 sent
+      # the wallet's Boltz traffic to the onion (BOLTZ_ONION_URL) whenever
+      # it used Tor for Boltz (BOLTZ_USE_TOR not false and LND_TOR_PROXY
+      # set), whatever BOLTZ_API_URL said, and to BOLTZ_API_URL only
+      # without Tor. The cases below set both URLs where it matters, so a
+      # wrong order fails.
       - name: Seeded upgrade of a 0.4.21 database
         env:
           PGPASSWORD: ci
@@ -146,17 +149,28 @@ jobs:
             alembic downgrade -1 && alembic upgrade head
             python tests/migrations/check_seed_0_4_21.py
           }
+          tor=socks5://tor-proxy:9050
+          # No Tor, nothing kept: Boltz's clearnet API.
           seeded_upgrade
+          # No Tor: the kept API URL, not the kept onion.
           LEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2 \
             LEGACY_BOLTZ_REVERSE_ONION_URL=http://reversepin.onion/v2 \
             LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 \
             seeded_upgrade
-          # Only the old onion: the wallet's rows get it when the install
-          # used Tor for Boltz (BOLTZ_USE_TOR not false and LND_TOR_PROXY
-          # set), Boltz's clearnet API when it did not.
-          LND_TOR_PROXY=socks5://tor-proxy:9050 LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
+          # No Tor, only the old onion kept: Boltz's clearnet API.
           LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
-          BOLTZ_USE_TOR=false LND_TOR_PROXY=socks5://tor-proxy:9050 \
+          # No Tor, a plain BOLTZ_API_URL still set (upgrade without start.sh).
+          BOLTZ_API_URL=http://boltz-regtest:9001/v2 seeded_upgrade
+          # Tor: the kept onion, even with a kept API URL.
+          LND_TOR_PROXY=$tor LEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2 \
+            LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
+          # Tor, a plain BOLTZ_ONION_URL still set (upgrade without start.sh).
+          LND_TOR_PROXY=$tor BOLTZ_API_URL=http://boltz-regtest:9001/v2 \
+            BOLTZ_ONION_URL=http://plainpin.onion/api/v2 seeded_upgrade
+          # Tor, only an API URL: Boltz's onion, not that URL.
+          LND_TOR_PROXY=$tor LEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2 seeded_upgrade
+          # Tor off for Boltz: the API URL, not the onion.
+          BOLTZ_USE_TOR=false LND_TOR_PROXY=$tor LEGACY_BOLTZ_API_URL=http://boltz-regtest:9001/v2 \
             LEGACY_BOLTZ_ONION_URL=http://custompin.onion/api/v2 seeded_upgrade
 
   security:

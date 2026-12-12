@@ -23,18 +23,19 @@ Backfill:
 * Every other row: ``boltz-canonical``.
 * ``provider_base_url``: the operator's URL from the 0.4.x registry, written
   here as constants because ``eldamar`` has left the registry. Anonymize
-  always used the onion; the wallet's rows get Boltz's clearnet API, which
-  works with or without Tor (its onion was not answering when this was
-  written). An operator id not in the list keeps a NULL URL, and the wallet
-  then looks the provider up in the registry.
-* An install that pointed ``BOLTZ_API_URL`` somewhere else (testnet,
-  regtest, a self-hosted backend) made its wallet swaps there, so those
-  rows get that URL instead: ``LEGACY_BOLTZ_API_URL`` from the environment
-  (``start.sh`` moves a non-default ``BOLTZ_API_URL`` there on upgrade), or
-  ``BOLTZ_API_URL`` if it is still set, or ``LEGACY_BOLTZ_ONION_URL`` (a
-  non-default ``BOLTZ_ONION_URL``) when the install used Tor for Boltz
-  (``BOLTZ_USE_TOR`` not false and ``LND_TOR_PROXY`` set, as 0.4.21
-  required; otherwise it made its swaps over clearnet).
+  always used the onion. An operator id not in the list keeps a NULL URL,
+  and the wallet then looks the provider up in the registry.
+* The wallet's own rows get the URL 0.4.21 actually sent their traffic to.
+  0.4.21 used ``BOLTZ_ONION_URL`` whenever it used Tor for Boltz
+  (``BOLTZ_USE_TOR`` not false and ``LND_TOR_PROXY`` set), whatever
+  ``BOLTZ_API_URL`` said, and ``BOLTZ_API_URL`` only without Tor. So:
+  with Tor, ``LEGACY_BOLTZ_ONION_URL`` (``start.sh`` moves a non-default
+  ``BOLTZ_ONION_URL`` there on upgrade), or ``BOLTZ_ONION_URL`` if it is
+  still set (an upgrade without ``start.sh``), else Boltz's onion; without
+  Tor, ``LEGACY_BOLTZ_API_URL`` (a non-default ``BOLTZ_API_URL``), or
+  ``BOLTZ_API_URL`` if it is still set, else Boltz's clearnet API. The
+  ``migrate`` service in ``docker-compose.yml`` gets the same
+  ``LND_TOR_PROXY`` as the API, so this can tell.
 * Anonymize rows whose session recorded no operator for that leg were made
   at the leg's pinned onion: ``LEGACY_BOLTZ_REVERSE_ONION_URL`` /
   ``LEGACY_BOLTZ_SUBMARINE_ONION_URL`` (``start.sh`` moves non-default
@@ -91,17 +92,12 @@ def boltz_used_tor() -> bool:
 
 
 def wallet_rows_url() -> str:
-    """The URL the wallet's own swaps were made with: the install's old
-    ``BOLTZ_API_URL`` when it set one, else its old onion if it used Tor
-    for Boltz, else Boltz's mainnet API."""
-    url = _env_url("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL")
-    if url:
-        return url
+    """The URL the wallet's own swaps were made with in 0.4.21: with Tor for
+    Boltz, its onion (``BOLTZ_ONION_URL``, whatever ``BOLTZ_API_URL`` said);
+    without, its ``BOLTZ_API_URL``. Each defaults to Boltz's own."""
     if boltz_used_tor():
-        url = _env_url("LEGACY_BOLTZ_ONION_URL")
-        if url:
-            return url
-    return BOLTZ_CLEARNET_URL
+        return _env_url("LEGACY_BOLTZ_ONION_URL", "BOLTZ_ONION_URL") or ONION_URLS["boltz-canonical"]
+    return _env_url("LEGACY_BOLTZ_API_URL", "BOLTZ_API_URL") or BOLTZ_CLEARNET_URL
 
 
 def anonymize_leg_url(leg: str) -> str | None:
