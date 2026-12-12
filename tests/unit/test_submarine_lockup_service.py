@@ -589,3 +589,14 @@ async def test_route_and_script_pass_the_lockup_txid(db_session, chain, monkeypa
     assert calls[0]["lockup_tx_hex"] == "02" + "aa" * 32
     script = _script()
     assert script.main(["x", "refund", str(swap.id), "nothex"]) == 2
+
+
+def test_startup_check_does_not_hold_up_startup() -> None:
+    """R7: the check at startup (up to 30 s on a slow chain backend) runs as
+    a background task; lifespan does not await it."""
+    src = (_REPO / "app/main.py").read_text(encoding="utf-8")
+    start = src.index("async def _startup_lockup_check()")
+    body = src[start : src.index("asyncio.create_task(_startup_lockup_check()", start)]
+    assert "_run_check_submarine_lockups()" in body
+    # The only await of the check is inside the background coroutine.
+    assert src.count("_run_check_submarine_lockups()") == 1
