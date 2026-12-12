@@ -88,6 +88,13 @@ celery_app.conf.update(
             "task": "recover_boltz_swaps",
             "schedule": 300.0,  # Every 5 minutes
         },
+        # Submarine swap lockups that still hold funds (see
+        # app/services/submarine_lockup_service.py). Logs each one; the
+        # dashboard shows them with a refund action.
+        "check-submarine-lockups": {
+            "task": "check_submarine_lockups",
+            "schedule": 600.0,  # Every 10 minutes
+        },
         # Same recovery role for channel-mix runs: a worker crash
         # mid-run would otherwise leave the per-channel state machine
         # idle until the next dashboard poll re-triggered the task.
@@ -562,6 +569,27 @@ async def _mark_swap_failed(swap_id: str, error_message: str, *, keep_if_paid: b
 def recover_boltz_swaps() -> dict[str, Any]:
     """Recover any swaps left in non-terminal states after a crash/restart."""
     result: dict[str, Any] = _run_async(_run_recover_swaps())
+    return result
+
+
+async def _run_check_submarine_lockups() -> dict[str, Any]:
+    """Async implementation of the swap lockup check."""
+    from app.core.database import get_db_context
+    from app.services.submarine_lockup_service import run_check
+
+    async with get_db_context() as db:
+        try:
+            return await run_check(db)
+        except Exception as e:
+            logger.exception("Error checking swap lockups: %s", e)
+            return {"error": str(e)}
+
+
+@celery_app.task(name="check_submarine_lockups")
+@track_task("check_submarine_lockups")
+def check_submarine_lockups() -> dict[str, Any]:
+    """Find submarine swap lockups that still hold funds."""
+    result: dict[str, Any] = _run_async(_run_check_submarine_lockups())
     return result
 
 

@@ -1,0 +1,324 @@
+# SPDX-License-Identifier: MIT
+"""Funds in a swap lockup: the check, the refund, the dashboard routes and
+banner, the Celery entry and ``scripts/recover_submarine_swap.py``."""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from sqlalchemy import select
+
+from app.models.boltz_swap import BoltzSwap, SwapStatus
+from app.models.utxo_label import AddressPurpose
+from app.services import submarine_lockup_service as sls
+from tests.helpers import make_boltz_swap
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state():
+    sls._reset_for_tests()
+    yield
+    sls._reset_for_tests()
+
+
+def _submarine(address: str, *, boltz_id: str, timeout: int = 900_000, managed_by: str | None = "submarine") -> Any:
+    swap = make_boltz_swap(boltz_swap_id=boltz_id, timeout_block_height=timeout)
+    swap.boltz_lockup_address = address
+    swap.managed_by = managed_by
+    return swap
+
+
+class _Chain:
+    """Stands in for ``mempool_fee_service``: UTXOs per address."""
+
+    def __init__(self, utxos: dict[str, Any], tip: int | None = 899_000) -> None:
+        self.utxos = utxos
+        self.asked: list[str] = []
+        self.cached_tip_height = tip
+
+    async def get_address_utxos(self, address: str):
+        self.asked.append(address)
+        value = self.utxos.get(address, [])
+        if isinstance(value, str):
+            return None, value
+        return value, None
+
+    async def get_block_tip_height(self):
+        return self.cached_tip_height, None
+
+
+@pytest.fixture
+def chain(monkeypatch):
+    c = _Chain({})
+    monkeypatch.setattr("app.services.mempool_fee_service.mempool_fee_service", c)
+    return c
+
+
+@pytest.mark.asyncio
+async def test_lists_only_submarine_rows_with_an_unspent_lockup(db_session, chain):
+    funded = _submarine("bcrt1pfunded", boltz_id="sub-funded")
+    empty = _submarine("bcrt1pempty", boltz_id="sub-empty")
+    broken = _submarine("bcrt1pbroken", boltz_id="sub-broken")
+    anonymize = _submarine("bcrt1panon", boltz_id="anon", managed_by="anonymize")
+    wallet = _submarine("bcrt1pwallet", boltz_id="wallet", managed_by=None)
+    db_session.add_all([funded, empty, broken, anonymize, wallet])
+    await db_session.commit()
+    chain.utxos = {
+        "bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 101_000}],
+        "bcrt1pbroken": "timeout",
+        "bcrt1panon": [{"txid": "bb" * 32, "vout": 0, "value_sats": 5}],
+        "bcrt1pwallet": [{"txid": "cc" * 32, "vout": 0, "value_sats": 5}],
+    }
+
+    result = await sls.run_check(db_session)
+
+    assert [i["boltz_swap_id"] for i in result["items"]] == ["sub-funded"]
+    item = result["items"][0]
+    assert item["amount_sats"] == 101_000
+    assert item["timeout_block_height"] == 900_000
+    assert item["timeout_reached"] is False
+    assert "sub-broken" in (result["error"] or "")
+    assert set(chain.asked) == {"bcrt1pfunded", "bcrt1pempty", "bcrt1pbroken"}
+
+    # An address seen empty is not asked about again; the others are.
+    chain.asked.clear()
+    await sls.find_funded_lockups(db_session)
+    assert set(chain.asked) == {"bcrt1pfunded", "bcrt1pbroken"}
+
+
+@pytest.mark.asyncio
+async def test_spent_lockup_drops_out(db_session, chain):
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-1"))
+    await db_session.commit()
+    chain.utxos = {"bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 1000}]}
+    assert len((await sls.list_funded_lockups(db_session))["items"]) == 1
+
+    chain.utxos = {}
+    assert (await sls.list_funded_lockups(db_session, max_age_s=0))["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_list_serves_the_last_result_until_it_is_old(db_session, chain):
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-1"))
+    await db_session.commit()
+    chain.utxos = {"bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 1000}]}
+    await sls.list_funded_lockups(db_session)
+    chain.asked.clear()
+    await sls.list_funded_lockups(db_session)
+    assert chain.asked == []
+
+
+def _refund_mocks(monkeypatch, *, coop=("ff" * 32, "hex", None), uni=("ee" * 32, "hex", None)):
+    calls: list[dict[str, Any]] = []
+
+    async def _refund(swap, **kwargs):
+        calls.append(kwargs)
+        return coop if kwargs["mode"] == "cooperative" else uni
+
+    boltz = SimpleNamespace(refund_submarine_with_hex=_refund, _tip_height_for_check=AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.boltz_service.boltz_service", boltz)
+    lnd = SimpleNamespace(new_address=AsyncMock(return_value=({"address": "bcrt1prefund"}, None)))
+    monkeypatch.setattr("app.services.lnd_service.lnd_service", lnd)
+    return boltz, calls
+
+
+async def _funded_row(db_session, chain, *, timeout: int = 900_000) -> BoltzSwap:
+    swap = _submarine("bcrt1pfunded", boltz_id="sub-1", timeout=timeout)
+    db_session.add(swap)
+    await db_session.commit()
+    chain.utxos = {"bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 1000}]}
+    return swap
+
+
+@pytest.mark.asyncio
+async def test_cooperative_refund_to_a_fresh_wallet_address(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain)
+    _, calls = _refund_mocks(monkeypatch)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert (txid, err) == ("ff" * 32, None)
+    assert [c["mode"] for c in calls] == ["cooperative"]
+    assert calls[0]["refund_address"] == "bcrt1prefund"
+    await db_session.refresh(swap)
+    assert swap.status == SwapStatus.REFUNDED
+    assert swap.status_history[-1]["refund_txid"] == "ff" * 32
+    assert swap.status_history[-1]["refund_mode"] == "cooperative"
+    purpose = (
+        (await db_session.execute(select(AddressPurpose).where(AddressPurpose.address == "bcrt1prefund")))
+        .scalars()
+        .first()
+    )
+    assert purpose is not None
+
+
+@pytest.mark.asyncio
+async def test_script_path_refund_after_the_timeout(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain, timeout=850_000)
+    boltz, calls = _refund_mocks(monkeypatch, coop=(None, None, "provider gone"))
+    boltz._tip_height_for_check = AsyncMock(return_value=850_001)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert (txid, err) == ("ee" * 32, None)
+    assert [c["mode"] for c in calls] == ["cooperative", "unilateral"]
+    assert calls[1]["current_block_height"] == 850_001
+    await db_session.refresh(swap)
+    assert swap.status == SwapStatus.REFUNDED
+
+
+@pytest.mark.asyncio
+async def test_before_the_timeout_without_the_provider_says_when(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain, timeout=900_000)
+    boltz, calls = _refund_mocks(monkeypatch, coop=(None, None, "secret upstream detail"))
+    boltz._tip_height_for_check = AsyncMock(return_value=899_000)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert txid is None
+    assert "from block 900000" in (err or "")
+    assert "secret upstream detail" not in (err or "")
+    assert [c["mode"] for c in calls] == ["cooperative"]
+    await db_session.refresh(swap)
+    assert swap.status != SwapStatus.REFUNDED
+
+
+@pytest.mark.asyncio
+async def test_spent_lockup_is_not_refunded(db_session, chain, monkeypatch):
+    swap = await _funded_row(db_session, chain)
+    chain.utxos = {}
+    _, calls = _refund_mocks(monkeypatch)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert txid is None and "already spent" in (err or "")
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_only_submarine_rows_are_refunded(db_session, chain, monkeypatch):
+    swap = _submarine("bcrt1pfunded", boltz_id="anon", managed_by="anonymize")
+    db_session.add(swap)
+    await db_session.commit()
+    _, calls = _refund_mocks(monkeypatch)
+
+    txid, err = await sls.refund_lockup(db_session, swap.id)
+
+    assert txid is None and err
+    assert calls == []
+
+
+# ── dashboard routes ────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_routes_list_and_refund(db_session, chain, monkeypatch):
+    from app.dashboard.api import swap_lockup_refund, swap_lockups
+
+    swap = await _funded_row(db_session, chain)
+    listed = await swap_lockups(db=db_session)
+    assert [i["swap_id"] for i in listed["items"]] == [str(swap.id)]
+
+    _refund_mocks(monkeypatch)
+    request = MagicMock()
+    request.client.host = "127.0.0.1"
+    body = await swap_lockup_refund(request, swap.id, db=db_session)
+    assert body == {"status": "refunded", "refund_txid": "ff" * 32}
+
+
+@pytest.mark.asyncio
+async def test_refund_route_returns_the_plain_error(db_session, chain, monkeypatch):
+    from app.dashboard.api import swap_lockup_refund
+
+    swap = await _funded_row(db_session, chain)
+    boltz, _ = _refund_mocks(monkeypatch, coop=(None, None, "nope"))
+    boltz._tip_height_for_check = AsyncMock(return_value=1)
+    request = MagicMock()
+    request.client.host = "127.0.0.1"
+    resp = await swap_lockup_refund(request, swap.id, db=db_session)
+    assert resp.status_code == 400
+    assert b"from block 900000" in resp.body
+
+
+# ── dashboard banner (regex against source; the SPA has no JS harness) ──
+
+
+def test_banner_and_refund_action_are_wired() -> None:
+    html = (_REPO / "app/dashboard/templates/dashboard.html").read_text(encoding="utf-8")
+    js = (_REPO / "app/dashboard/static/dashboard.js").read_text(encoding="utf-8")
+    assert 'x-for="item in swapLockups"' in html
+    assert "refundSwapLockup(item)" in html
+    assert "_poll('swapLockups'" in js
+    assert "'/swap-lockups/' + encodeURIComponent(id) + '/refund'" in js
+    assert "refundable from block " in js
+    # CSP build: no inline statements or short-circuits in the new directives.
+    block = html[html.index("FUNDS IN A SWAP LOCKUP") : html.index("BALANCE CARDS")]
+    for directive in re.findall(r'(?:x-[a-z]+|@[a-z]+|:[a-z]+)="([^"]*)"', block):
+        assert "&&" not in directive and ";" not in directive and "if (" not in directive, directive
+
+
+# ── Celery ──────────────────────────────────────────────────────────
+
+
+def test_check_runs_every_ten_minutes() -> None:
+    from app.tasks.boltz_tasks import celery_app
+
+    entry = celery_app.conf.beat_schedule["check-submarine-lockups"]
+    assert entry["task"] == "check_submarine_lockups"
+    assert entry["schedule"] == 600.0
+    assert "check_submarine_lockups" in celery_app.tasks
+
+
+# ── scripts/recover_submarine_swap.py ───────────────────────────────
+
+
+def _script():
+    path = _REPO / "scripts" / "recover_submarine_swap.py"
+    spec = importlib.util.spec_from_file_location("recover_submarine_swap", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Maker:
+    def __init__(self, db):
+        self.db = db
+
+    def __call__(self):
+        return self
+
+    async def __aenter__(self):
+        return self.db
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def test_script_usage_errors() -> None:
+    script = _script()
+    assert script.main(["x"]) == 2
+    assert script.main(["x", "refund", "not-a-uuid"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_script_lists_and_refunds(db_session, chain, monkeypatch, capsys) -> None:
+    script = _script()
+    monkeypatch.setattr("app.core.database.get_session_maker", lambda: _Maker(db_session))
+    swap = await _funded_row(db_session, chain)
+
+    assert await script._list() == 1
+    out = capsys.readouterr().out
+    assert str(swap.id) in out and "refundable from block 900000" in out
+
+    _refund_mocks(monkeypatch)
+    assert await script._refund(swap.id) == 0
+    assert "refund_txid=" + "ff" * 32 in capsys.readouterr().out

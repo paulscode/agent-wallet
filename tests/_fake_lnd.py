@@ -90,4 +90,3 @@ class FakeLndService:
 
     async def list_unspent(self, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
         return self._ret("list_unspent", [], **kwargs)
-

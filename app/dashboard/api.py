@@ -6770,3 +6770,45 @@ _HEALTH_DETAIL_QUANTIZE_S = 3600
 def _quantize_unix_s(value: float) -> float:
     """Round a unix timestamp DOWN to the coarse health-detail bucket."""
     return float(int(value // _HEALTH_DETAIL_QUANTIZE_S) * _HEALTH_DETAIL_QUANTIZE_S)
+
+
+# ── Funds in a swap lockup ────────────────────────────────────────────
+#
+# Submarine swaps (``managed_by='submarine'``) whose lockup address still
+# holds an unspent output, per the wallet's own chain backend. The rows are
+# what is left of the removed pool deposit; see
+# ``app/services/submarine_lockup_service.py``.
+
+
+@router.get("/swap-lockups", dependencies=[Depends(_require_auth)])
+async def swap_lockups(db: AsyncSession = Depends(get_db)) -> Any:
+    from app.services.submarine_lockup_service import list_funded_lockups
+
+    return await list_funded_lockups(db)
+
+
+@router.post("/swap-lockups/{swap_id}/refund", dependencies=[Depends(_require_auth_csrf)])
+async def swap_lockup_refund(
+    request: Request,
+    swap_id: UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Any:
+    from app.services.submarine_lockup_service import refund_lockup
+
+    txid, error = await refund_lockup(db, swap_id)
+    ip = request.client.host if request.client else None
+    await log_dashboard_action(
+        db,
+        DASHBOARD_KEY_ID,
+        "swap_lockup_refund",
+        "swap",
+        details={"swap_id": str(swap_id), "refund_txid": txid},
+        success=txid is not None,
+        error_message=error,
+        ip_address=ip,
+    )
+    if error:
+        # ``refund_lockup`` returns plain text for the user and logs the
+        # upstream detail itself.
+        return JSONResponse(status_code=400, content={"detail": error})
+    return {"status": "refunded", "refund_txid": txid}

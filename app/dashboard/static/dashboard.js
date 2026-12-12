@@ -990,6 +990,16 @@ document.addEventListener('alpine:init', () => {
         // Which glossary info tip is open ('' = none). See ``GLOSSARY``.
         infoTipOpen: '',
 
+        // Submarine swap lockups that still hold funds (GET
+        // /swap-lockups); one banner each with a refund action.
+        swapLockups: [],
+        // swap_id -> true while its refund request runs.
+        swapLockupBusy: {},
+        // swap_id -> result or error text shown under its banner.
+        swapLockupNotes: {},
+        // swap_id -> refund txid once a refund went out.
+        swapLockupRefundTxids: {},
+
         // ── Onboarding wizard ──
         // Replaces the tabs view for users whose wallet is in an
         // "empty / not yet usable" state. State is derived from
@@ -1872,6 +1882,9 @@ document.addEventListener('alpine:init', () => {
             this._poll('activity',
                 () => Promise.all([this.fetchPayments(), this.fetchInvoices()]),
                 { intervalMs: 30000, immediate: false });
+            // Funds in a swap lockup: the server re-checks every 10 minutes.
+            this._poll('swapLockups', () => this.fetchSwapLockups(),
+                { intervalMs: 600000, immediate: true });
             // Keep the Settings → Tor Health dot live so it's a real
             // at-a-glance signal without opening the panel. Cheap: the
             // probe is a local Tor control-port query.
@@ -9174,6 +9187,79 @@ document.addEventListener('alpine:init', () => {
             } catch (e) {
                 result.error = (e && e.message) || 'Force close failed.';
             }
+            this.$nextTick(() => this.initIcons());
+        },
+
+        // ── Funds in a swap lockup ──
+
+        async fetchSwapLockups() {
+            try {
+                const data = await this.api('GET', '/swap-lockups');
+                const items = (data && Array.isArray(data.items)) ? data.items : [];
+                this.swapLockups = items;
+                if (items.length) this.$nextTick(() => this.initIcons());
+            } catch (_e) {
+                // Leave the last list in place; the next poll retries.
+            }
+        },
+
+        swapLockupText(item) {
+            const amount = this.formatSats(item.amount_sats) + ' sats';
+            if (item.timeout_block_height === null || item.timeout_block_height === undefined) {
+                return amount + ' are in a swap lockup.';
+            }
+            return amount + ' are in a swap lockup, refundable from block '
+                + Number(item.timeout_block_height).toLocaleString() + '.';
+        },
+
+        swapLockupDetail(item) {
+            if (item.timeout_reached) {
+                return 'The timeout has passed: the wallet can refund it without the swap provider.';
+            }
+            return 'Before that block the refund needs the swap provider to co-sign it. '
+                + 'The refund goes to a new address in this wallet.';
+        },
+
+        swapLockupIsBusy(item) {
+            return !!this.swapLockupBusy[item.swap_id];
+        },
+
+        swapLockupNote(item) {
+            return this.swapLockupNotes[item.swap_id] || '';
+        },
+
+        swapLockupIsRefunded(item) {
+            return !!this.swapLockupRefundTxids[item.swap_id];
+        },
+
+        swapLockupCanRefund(item) {
+            return !this.swapLockupBusy[item.swap_id] && !this.swapLockupRefundTxids[item.swap_id];
+        },
+
+        swapLockupRefundTxUrl(item) {
+            return this.mempoolTxUrl(this.swapLockupRefundTxids[item.swap_id] || '');
+        },
+
+        /** Refund one lockup to a new wallet address. The banner stays,
+         *  with the refund txid, until the next check finds the lockup
+         *  spent. */
+        async refundSwapLockup(item) {
+            const id = item.swap_id;
+            if (!this.swapLockupCanRefund(item)) return;
+            this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [id]: true });
+            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [id]: '' });
+            let note = '';
+            try {
+                const data = await this.api('POST', '/swap-lockups/' + encodeURIComponent(id) + '/refund');
+                const txid = (data && data.refund_txid) || '';
+                this.swapLockupRefundTxids = Object.assign({}, this.swapLockupRefundTxids, { [id]: txid });
+                note = 'Refund sent to a new wallet address. It shows in your on-chain balance once it confirms.';
+            } catch (e) {
+                note = (e && e.message) || 'The refund failed.';
+            } finally {
+                this.swapLockupBusy = Object.assign({}, this.swapLockupBusy, { [id]: false });
+            }
+            this.swapLockupNotes = Object.assign({}, this.swapLockupNotes, { [id]: note });
             this.$nextTick(() => this.initIcons());
         },
 

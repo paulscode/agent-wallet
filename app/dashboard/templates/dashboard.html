@@ -1370,6 +1370,36 @@
                     </div>
                 </template>
 
+                <!-- ═══ FUNDS IN A SWAP LOCKUP ═══
+                     One banner per submarine swap whose lockup address still
+                     holds an unspent output (GET /swap-lockups). Refund sends
+                     it to a new wallet address. Logic lives in dashboard.js. -->
+                <template x-for="item in swapLockups" :key="item.swap_id">
+                    <div class="w-full bg-neon-yellow/10 border border-neon-yellow/40 rounded-lg px-5 py-3">
+                        <div class="flex items-start justify-between gap-3 flex-wrap">
+                            <span class="flex items-start gap-3">
+                                <i data-lucide="alert-triangle" class="w-4 h-4 text-neon-yellow shrink-0 mt-0.5"></i>
+                                <span class="text-sm text-gray-200">
+                                    <span class="text-white" x-text="swapLockupText(item)"></span>
+                                    <span class="block text-xs text-gray-400 mt-1" x-text="swapLockupDetail(item)"></span>
+                                    <span class="block text-[11px] text-gray-500 mt-1 font-mono break-all" x-text="item.lockup_address"></span>
+                                </span>
+                            </span>
+                            <span class="flex items-center gap-2 shrink-0">
+                                <button x-show="swapLockupCanRefund(item)" @click="refundSwapLockup(item)"
+                                        class="px-3 py-1.5 rounded-lg text-xs font-medium bg-neon-cyan/15 border border-neon-cyan/40 text-neon-cyan hover:bg-neon-cyan/25 transition-colors">
+                                    Refund to wallet
+                                </button>
+                                <span x-show="swapLockupIsBusy(item)" class="text-xs text-gray-400">Refunding…</span>
+                                <a x-show="swapLockupIsRefunded(item)" :href="swapLockupRefundTxUrl(item)"
+                                   target="_blank" rel="noopener noreferrer"
+                                   class="text-xs text-neon-cyan hover:text-white">Refund transaction</a>
+                            </span>
+                        </div>
+                        <p x-show="swapLockupNote(item)" class="text-xs text-gray-300 mt-2" x-text="swapLockupNote(item)"></p>
+                    </div>
+                </template>
+
                 <!-- ═══ BALANCE CARDS ═══ -->
                 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                     <!-- Total Balance. -->
