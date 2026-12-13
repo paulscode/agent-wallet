@@ -509,13 +509,14 @@ from being created in the first place.
 
 <a id="trouble-dashboard-timeout-stale-onion"></a>
 
-### "Request timed out — the node may be unreachable" (dashboard)
+### "The wallet took too long to answer" (dashboard)
 
 **What it means.** The wallet's keepalive can't reach LND. The
 dashboard shows this banner; the LND breaker has fast-failed.
-Despite the message naming "LND and Tor", the root cause in the
-2026-06-01 incident — and the most common pattern when LND
-itself is healthy — was a **stale Tor hidden-service descriptor**
+(Older versions worded this "Request timed out, the node may be
+unreachable" and named LND and Tor.) When LND is onion-routed, the
+root cause in the 2026-06-01 incident, and the most common pattern
+when LND itself is healthy, was a **stale Tor hidden-service descriptor**
 in the wallet's `tor-proxy` cache. Tor found the descriptor in
 the DHT, but all three "introduction points" it listed were no
 longer reachable, so circuit-build timed out.

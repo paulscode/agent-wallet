@@ -231,6 +231,10 @@ class ElectrumClient:
         # loop than last time (e.g. a fresh Celery per-task loop), so we
         # never touch an Event/Future bound to a dead loop.
         self._rebind_loop_if_changed()
+        if self._stop:
+            # Closed for good: nothing will reconnect, so don't make the
+            # caller wait out the reconnect window first.
+            raise ElectrumDisconnectedError(f"electrum: client for {self._url.host} is closed")
         if not self.is_connected:
             # If the supervisor task has died silently (e.g. an
             # unhandled exception during reconnect), respawn it before

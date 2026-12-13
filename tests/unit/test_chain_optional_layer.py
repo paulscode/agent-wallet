@@ -442,7 +442,7 @@ async def test_api_augment_with_chain_data_full(monkeypatch):
     assert out["claim_block_height"] == 800_010
     assert out["current_block_height"] == 800_012
     assert out["blocks_until_timeout"] == 800_144 - 800_012
-    fake_facade.optional_confirmations.assert_awaited_once_with("cd" * 32)
+    fake_facade.optional_confirmations.assert_awaited_once_with("cd" * 32, timeout_s=5.0)
 
 
 @pytest.mark.asyncio

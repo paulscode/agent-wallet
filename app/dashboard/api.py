@@ -67,7 +67,7 @@ from app.services.channel_mix_planner import BootstrapPlan, OutboundOption, Peer
 from app.services.lnd_service import lnd_service
 from app.services.lnd_types import Outpoint
 from app.services.lnurl_service import get_lnurl_service
-from app.services.mempool_fee_service import mempool_fee_service
+from app.services.mempool_fee_service import ENRICHMENT_TIMEOUT_S, mempool_fee_service
 from app.services.swap_providers import provider_display_name
 
 logger = logging.getLogger(__name__)
@@ -3107,7 +3107,7 @@ async def _build_session_recovery(
         claim_confs: int | None = None
         if swap.claim_txid:
             try:
-                confs = await mempool_fee_service.optional_confirmations(swap.claim_txid)
+                confs = await _optional_confs(swap.claim_txid)
                 if confs is not None:
                     claim_confs = confs.get("confirmations")
             except Exception:  # noqa: BLE001
@@ -3131,6 +3131,13 @@ async def _build_session_recovery(
     if worst is None:
         return None
     return worst.to_dict()
+
+
+async def _optional_confs(txid: str | None) -> dict[str, Any] | None:
+    """Bounded best-effort confirmation count for a response the dashboard waits on."""
+    if not txid:
+        return None
+    return await mempool_fee_service.optional_confirmations(txid, timeout_s=ENRICHMENT_TIMEOUT_S)
 
 
 @router.get("/cold-storage/swaps/{swap_id}", dependencies=[Depends(_require_auth)])
@@ -3161,23 +3168,25 @@ async def cold_storage_swap_detail(
     }
     # Best-effort enrichment (silently no-op without electrum).
     claim_confirmations: int | None = None
-    if swap.claim_txid:
-        confs = await mempool_fee_service.optional_confirmations(swap.claim_txid)
-        if confs is not None:
-            claim_confirmations = confs.get("confirmations")
-            resp["claim_confirmations"] = claim_confirmations
-            resp["claim_block_height"] = confs.get("block_height")
+    # Both lookups at once, each bounded, so a slow chain backend can't
+    # hold this poll past the browser's read timeout.
+    claim_info, lockup_info = await asyncio.gather(
+        _optional_confs(swap.claim_txid),
+        _optional_confs(swap.lockup_txid),
+    )
+    if claim_info is not None:
+        claim_confirmations = claim_info.get("confirmations")
+        resp["claim_confirmations"] = claim_confirmations
+        resp["claim_block_height"] = claim_info.get("block_height")
     # Same enrichment for the lockup so the UI can show
     # "✅ confirmed" / "⏳ N confirmations" alongside the Mempool link
     # for the lockup tx. Doesn't extend the cold-path latency — the
     # lockup is typically already confirmed by the time the dashboard
     # is polling this endpoint, but the call returns None gracefully
     # when electrum is unreachable.
-    if swap.lockup_txid:
-        confs = await mempool_fee_service.optional_confirmations(swap.lockup_txid)
-        if confs is not None:
-            resp["lockup_confirmations"] = confs.get("confirmations")
-            resp["lockup_block_height"] = confs.get("block_height")
+    if lockup_info is not None:
+        resp["lockup_confirmations"] = lockup_info.get("confirmations")
+        resp["lockup_block_height"] = lockup_info.get("block_height")
     tip = mempool_fee_service.cached_tip_height
     if tip is not None:
         resp["current_block_height"] = tip
@@ -3212,7 +3221,7 @@ async def dashboard_tx_confirmations(txid: str) -> Any:
     """
     if not re.fullmatch(r"[0-9a-fA-F]{64}", txid):
         return JSONResponse(status_code=400, content={"detail": "txid must be 64 hex chars"})
-    confs = await mempool_fee_service.optional_confirmations(txid.lower())
+    confs = await _optional_confs(txid.lower())
     if confs is None:
         return {"available": False, "txid": txid.lower()}
     return {

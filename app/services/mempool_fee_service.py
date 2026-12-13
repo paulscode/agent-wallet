@@ -29,6 +29,7 @@ inherited HTTP implementation on error.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -60,6 +61,12 @@ __all__ = [
 # backend, which may be a public explorer. Swap claim checks run inside it,
 # so a lockup, its address or a claim is never shown to a third party just
 # because Electrum hiccuped.
+# Bound on the optional confirmation counts added to responses a browser or
+# client is waiting on (swap detail, tx confirmations). The browser gives up
+# on a read after 15 s; two lookups stay well inside that even when Electrum
+# is down and each falls back to HTTP.
+ENRICHMENT_TIMEOUT_S = 5.0
+
 _NO_PUBLIC_FALLBACK: ContextVar[bool] = ContextVar("chain_no_public_fallback", default=False)
 _PRIVATE_METHODS = frozenset(
     {"get_address_utxos", "get_transaction_hex", "get_transaction", "get_transaction_confirmations", "get_outspend"}
@@ -129,8 +136,17 @@ class MempoolFeeService(MempoolHttpBackend):
             )
 
     async def close(self) -> None:
+        """Shut down for good: Electrum stops and does not reconnect."""
         if self._electrum is not None:
             await self._electrum.close()
+        await super().close()
+
+    async def recycle_http_client(self) -> None:
+        """Drop the HTTP client only (it is rebuilt on the next request).
+
+        The periodic client recycle calls this, not :meth:`close`: the
+        Electrum connection has its own supervisor and keepalive, and
+        closing it stops it for the rest of the process's life."""
         await super().close()
 
     # ── Optional layer ─────────────────────────────────────────
@@ -176,15 +192,20 @@ class MempoolFeeService(MempoolHttpBackend):
             return None
         return data
 
-    async def optional_confirmations(self, txid: str) -> Optional[dict[str, Any]]:
+    async def optional_confirmations(self, txid: str, *, timeout_s: Optional[float] = None) -> Optional[dict[str, Any]]:
         """Best-effort confirmation count via the active chain backend.
 
         Unlike :meth:`get_transaction_confirmations` (which raises /
         returns errors), this returns ``None`` on any failure so
-        callers can omit the field cleanly.
+        callers can omit the field cleanly. ``timeout_s`` bounds the
+        lookup (``None`` on expiry) for callers that only enrich a
+        response a browser is waiting on.
         """
         try:
-            data, error = await self.get_transaction_confirmations(txid)
+            if timeout_s is not None:
+                data, error = await asyncio.wait_for(self.get_transaction_confirmations(txid), timeout=timeout_s)
+            else:
+                data, error = await self.get_transaction_confirmations(txid)
         except Exception:  # noqa: BLE001
             return None
         if error is not None:

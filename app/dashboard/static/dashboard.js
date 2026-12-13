@@ -107,6 +107,11 @@ const CHANNEL_INBOUND_LOCALSTORAGE_KEY = 'chInboundActiveSwap';
 const SWAP_QUOTE_RETRY_MS = 15000;
 const DEFAULT_READ_TIMEOUT_MS = 15000;
 
+// Shown while a swap progress poll is slow. The swap runs on the server
+// whatever the page does; the dialog keeps checking by itself.
+const SWAP_POLL_SLOW_MESSAGE =
+    'The wallet is slow to answer. Your swap carries on regardless; still checking…';
+
 // ``/channels`` is the heaviest dashboard read: over an onion LND it fans
 // out to several Tor round trips (channel list + last-used enrichment),
 // and the server-side httpx client itself allows up to 30 s for onion
@@ -2588,8 +2593,8 @@ document.addEventListener('alpine:init', () => {
                 // "Failed to fetch" or "The operation was aborted".
                 if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) {
                     const err = new Error(
-                        'Request timed out — the node may be unreachable. '
-                        + 'Check that LND and Tor are connected, then retry.'
+                        'The wallet took too long to answer. It may be busy, or '
+                        + 'unable to reach LND or its chain backend. Please try again.'
                     );
                     err.status = 0;
                     err.timedOut = true;
@@ -6585,7 +6590,9 @@ document.addEventListener('alpine:init', () => {
                 // surface them via ``coldError`` so the user has a
                 // hint that something is off rather than wondering
                 // why the dots stopped advancing.
-                this.coldError = msg || 'Network error — retrying…';
+                this.coldError = (e && e.timedOut)
+                    ? SWAP_POLL_SLOW_MESSAGE
+                    : (msg || 'Network error. Retrying…');
                 return;
             }
             // A successful fetch clears any transient-error message

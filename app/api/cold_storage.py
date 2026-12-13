@@ -134,12 +134,12 @@ async def _augment_with_chain_data(resp: dict, swap: Any) -> dict:
     All fields are best-effort. Failures silently degrade — the base
     response is always returned.
     """
-    from app.services.mempool_fee_service import mempool_fee_service
+    from app.services.mempool_fee_service import ENRICHMENT_TIMEOUT_S, mempool_fee_service
 
     # Claim confirmations.
     claim_confirmations: int | None = None
     if swap.claim_txid:
-        confs = await mempool_fee_service.optional_confirmations(swap.claim_txid)
+        confs = await mempool_fee_service.optional_confirmations(swap.claim_txid, timeout_s=ENRICHMENT_TIMEOUT_S)
         if confs is not None:
             claim_confirmations = confs.get("confirmations")
             resp["claim_confirmations"] = claim_confirmations

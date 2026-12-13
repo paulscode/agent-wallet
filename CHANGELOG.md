@@ -264,6 +264,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The web app no longer loses its Electrum connection after 30
+  minutes.** Its periodic HTTP client refresh also shut down the
+  Electrum client, which never came back until a restart. Every lookup
+  the web app sent to Electrum then waited about 20 seconds and fell back
+  to the Mempool backend: a public explorer, if that is what you set as
+  the fallback, saw those addresses and transactions. Dashboard pages
+  that show confirmations ran slow, and the swap progress dialog showed
+  "Request timed out" while the swap itself finished. The refresh now
+  leaves Electrum alone. Background jobs were not affected. Found on a
+  live swap test.
+- **Swap progress stays responsive when the chain backend is slow.**
+  The confirmation counts shown beside a swap are fetched together and
+  given at most 5 seconds, so a slow backend leaves them out instead of
+  making the dialog time out. A slow poll now says the swap carries on
+  regardless, and the general timeout message no longer suggests
+  checking Tor when no Tor connection is involved.
 - **A swap service that takes the preimage and will not co-sign can no
   longer keep your swap's sats.** A reverse swap (withdrawal to cold
   storage, "Add receive capacity", channel bootstrap) is claimed with a
