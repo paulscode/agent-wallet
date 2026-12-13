@@ -1514,7 +1514,11 @@ class LNDService:
                 if response.status_code >= 400:
                     text = await response.aread()
                     msg = text.decode("utf-8", errors="replace")[:500]
-                    _LND_BREAKER.record_failure(f"http {response.status_code}")
+                    if response.status_code >= 500:
+                        _LND_BREAKER.record_failure(f"http {response.status_code}")
+                    else:
+                        # LND answered (a semantic 4xx): it is reachable.
+                        _LND_BREAKER.record_success()
                     _LND_HEALTH.record_failure(f"{response.status_code}: {msg[:120]}")
                     return None, f"LND error ({response.status_code}): {msg}"
 
@@ -2292,7 +2296,11 @@ class LNDService:
                 if response.status_code >= 400:
                     text = await response.aread()
                     msg = text.decode("utf-8", errors="replace")[:500]
-                    _LND_BREAKER.record_failure(f"http {response.status_code}")
+                    if response.status_code >= 500:
+                        _LND_BREAKER.record_failure(f"http {response.status_code}")
+                    else:
+                        # LND answered (a semantic 4xx): it is reachable.
+                        _LND_BREAKER.record_success()
                     _LND_HEALTH.record_failure(f"{response.status_code}: {msg[:120]}")
                     return None, f"LND error ({response.status_code}): {msg}"
                 async for line in response.aiter_lines():

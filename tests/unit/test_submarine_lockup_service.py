@@ -879,3 +879,29 @@ async def test_dashboard_refreshes_are_shared(db_session, chain):
     await db_session.commit()
     await _asyncio.gather(*(sls.list_funded_lockups(db_session, max_age_s=0) for _ in range(3)))
     assert chain.asked.count("bcrt1pfunded") == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_share_one_scan_even_while_loading_rows(db_session, chain, monkeypatch):
+    import asyncio as _asyncio
+
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
+    await db_session.commit()
+    original = sls._submarine_rows
+
+    async def _slow_rows(db):
+        await _asyncio.sleep(0.05)  # both requests are past the first check
+        return await original(db)
+
+    monkeypatch.setattr(sls, "_submarine_rows", _slow_rows)
+    started: list[object] = []
+    real_start = sls._start_refresh
+
+    def _count(rows):
+        task = real_start(rows)
+        started.append(task)
+        return task
+
+    monkeypatch.setattr(sls, "_start_refresh", _count)
+    await _asyncio.gather(sls.list_funded_lockups(db_session), sls.list_funded_lockups(db_session))
+    assert len(started) == 1

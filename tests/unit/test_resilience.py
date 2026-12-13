@@ -460,22 +460,26 @@ async def test_cancel_between_retries_releases_the_probe_lock() -> None:
 
 @pytest.mark.asyncio
 async def test_a_probe_ending_without_an_outcome_is_abandoned_not_counted() -> None:
-    cb, _advance = _half_open_breaker()
+    cb, advance = _half_open_breaker()
     failures = cb.consecutive_failures
     held = await cb.before_call()
-    assert held is True and cb.state == "half_open"
+    assert held and cb.state == "half_open"
     cb.end_probe(held)
     assert cb.state == "open" and not cb._lock.locked()
     assert cb.consecutive_failures == failures
-    # The open period was not restarted: the next call probes again.
-    assert await asyncio.wait_for(cb.before_call(), timeout=1.0) is True
+    # A new open period (fast-fail kept while probes keep being cut off),
+    # then the next call probes again.
+    with pytest.raises(BreakerOpenError):
+        await cb.before_call()
+    advance(10.0)  # type: ignore[operator]
+    assert await asyncio.wait_for(cb.before_call(), timeout=1.0)
 
 
 @pytest.mark.asyncio
 async def test_end_probe_is_a_noop_for_non_holders_and_after_an_outcome() -> None:
     cb, _advance = _half_open_breaker()
     held = await cb.before_call()
-    cb.end_probe(False)  # not the holder: leaves the probe alone
+    cb.end_probe(0)  # not the holder: leaves the probe alone
     assert cb.state == "half_open" and cb._lock.locked()
     cb.record_success()
     cb.end_probe(held)  # already recorded
@@ -490,7 +494,7 @@ async def test_reset_wakes_callers_waiting_behind_a_stuck_probe() -> None:
     await asyncio.sleep(0)
     cb.reset()
     results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=1.0)
-    assert results == [False, False, False]
+    assert results == [0, 0, 0]
     assert cb.state == "closed"
     cb.record_success()  # the stuck probe finishing late changes nothing
     assert cb.state == "closed" and not cb._lock.locked()
@@ -560,4 +564,42 @@ async def test_lnd_cancelled_payment_stream_probe_releases_the_lock(lnd_half_ope
     with pytest.raises(asyncio.CancelledError):
         await task
     assert lnd_half_open.state == "open" and not lnd_half_open._lock.locked()
-    assert await asyncio.wait_for(lnd_half_open.before_call(), timeout=1.0) is True
+    assert lnd_half_open.consecutive_failures == 1  # the cancel was not counted
+
+
+@pytest.mark.asyncio
+async def test_a_stale_probe_token_does_not_end_a_later_probe() -> None:
+    cb, advance = _half_open_breaker()
+    stale = await cb.before_call()
+    cb.reset()  # e.g. the keepalive's recovery
+    cb.record_failure("down again")  # threshold 1: open
+    advance(10.0)  # type: ignore[operator]
+    current = await cb.before_call()
+    assert current and current != stale
+    cb.end_probe(stale)  # the old caller finishing late
+    assert cb.state == "half_open" and cb._lock.locked()
+    cb.end_probe(current)
+    assert cb.state == "open" and not cb._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_waiters_behind_an_abandoned_probe_fail_fast() -> None:
+    cb, _advance = _half_open_breaker()
+    held = await cb.before_call()
+    waiters = [asyncio.create_task(cb.before_call()) for _ in range(2)]
+    await asyncio.sleep(0)
+    cb.end_probe(held)
+    for w in waiters:
+        with pytest.raises(BreakerOpenError):
+            await asyncio.wait_for(w, timeout=1.0)
+    assert not cb._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_lnd_stream_semantic_4xx_counts_as_reachable(lnd_half_open) -> None:
+    import httpx
+
+    svc = _lnd_with(lambda request: httpx.Response(400, text="invalid payment request"))
+    result, err = await svc.send_payment_v2(payment_request="lnbc1x", timeout_seconds=5)
+    assert result is None and err
+    assert lnd_half_open.state == "closed" and not lnd_half_open._lock.locked()

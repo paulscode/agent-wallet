@@ -270,6 +270,10 @@ _refresh_task: Optional[asyncio.Task[tuple[list[FundedLockup], Optional[str]]]] 
 LIST_REFRESH_WAIT_S = 10.0
 
 
+def _scan_running(task: Optional[asyncio.Task[Any]]) -> bool:
+    return task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop()
+
+
 def _start_refresh(rows: list[BoltzSwap]) -> asyncio.Task[tuple[list[FundedLockup], Optional[str]]]:
     from app.services.mempool_fee_service import no_public_fallback
 
@@ -293,20 +297,31 @@ async def list_funded_lockups(db: AsyncSession, *, max_age_s: float = CHECK_INTE
     most ``LIST_REFRESH_WAIT_S`` and then gets the last result (or none,
     with a note); the scan carries on and fills the cache."""
     global _refresh_task
+    asked_at = time.monotonic()
     cached = _cache
-    if cached is None or time.monotonic() - cached[0] > max_age_s:
+    if cached is not None and asked_at - cached[0] <= max_age_s:
+        _, items, error = cached
+    else:
         task = _refresh_task
-        if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
-            task = _refresh_task = _start_refresh(await _submarine_rows(db))
-        done, _pending = await asyncio.wait({task}, timeout=LIST_REFRESH_WAIT_S)
-        if done and not task.cancelled() and task.exception() is None:
-            items, error = task.result()
+        if not _scan_running(task):
+            rows = await _submarine_rows(db)
+            # Another request may have started (or even finished) a scan
+            # while we loaded rows.
+            task = _refresh_task
+            if not _scan_running(task):
+                fresh = _cache
+                task = None if fresh is not None and fresh[0] >= asked_at else _start_refresh(rows)
+                if task is not None:
+                    _refresh_task = task
+        if task is not None:
+            await asyncio.wait({task}, timeout=LIST_REFRESH_WAIT_S)
+        fresh = _cache
+        if fresh is not None and fresh[0] >= asked_at:
+            _, items, error = fresh  # this request's scan, or one that finished meanwhile
         elif cached is not None:
             _, items, error = cached
         else:
             items, error = [], "The swap lockup check is slow to answer; it will try again."
-    else:
-        _, items, error = cached
     tip = await _tip_height() if items else None
     return {"items": [i.as_dict(tip) for i in items], "error": error}
 

@@ -89,6 +89,10 @@ class CircuitBreaker:
     # reusing it from another loop raises "bound to a different event
     # loop". We recreate the lock when the running loop changes.
     _lock_loop: "asyncio.AbstractEventLoop | None" = field(default=None, repr=False)
+    # The current half-open probe's token (0: none) and the last one issued.
+    # ``end_probe`` acts only on the current probe's token.
+    _probe_token: int = field(default=0, repr=False)
+    _probe_seq: int = field(default=0, repr=False)
 
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
@@ -119,15 +123,15 @@ class CircuitBreaker:
             self.state = "half_open"
             logger.info("Circuit breaker [%s] half-opening after %.1fs", self.name, elapsed)
 
-    async def before_call(self) -> bool:
+    async def before_call(self) -> int:
         """Raise :class:`BreakerOpenError` if the breaker is currently open.
 
         Must be awaited before every protected call. Concurrent
         half-open probes are serialised here: only one caller holds
-        the lock during a half-open call. Returns ``True`` when the
-        caller is that probe: it must then end with ``record_success``,
-        ``record_failure`` or ``abandon_probe`` (see :meth:`end_probe`),
-        or the lock stays held.
+        the lock during a half-open call. Returns a non-zero probe token
+        when the caller is that probe (``0`` otherwise): it must then end
+        with ``record_success``, ``record_failure`` or :meth:`end_probe`
+        with that token, or the lock stays held.
         """
         self._maybe_half_open()
         if self.state == "open":
@@ -159,32 +163,40 @@ class CircuitBreaker:
                 if self.state == "half_open":
                     # A fresh lock after ``reset``: take the probe again.
                     return await self.before_call()
-                return False
-            return True
-        return False
+                return 0
+            self._probe_seq += 1
+            self._probe_token = self._probe_seq
+            return self._probe_token
+        return 0
 
     def abandon_probe(self) -> None:
         """The half-open probe ended without an outcome (cancelled, or a
-        caller that could not tell): back to ``open`` without counting a
-        failure and without restarting the open period, so the next call
-        probes again, and release the lock. A no-op unless half-open."""
+        caller that could not tell): back to ``open`` for a new open period,
+        without counting a failure, and release the lock. Restarting the
+        period keeps the fast-fail while every probe keeps being cut off (a
+        wedged upstream outlasting its callers' timeouts). A no-op unless
+        half-open."""
         if self.state != "half_open":
             return
         self.state = "open"
+        self.opened_at = self._now()
+        self._probe_token = 0
         if self._lock.locked():
             self._lock.release()
 
-    def end_probe(self, held: bool) -> None:
+    def end_probe(self, token: int) -> None:
         """For callers of :meth:`before_call` that record outcomes
-        themselves: call in a ``finally``. When this caller held the probe
-        lock and nothing recorded an outcome, the probe is abandoned."""
-        if held and self.state == "half_open":
+        themselves: call in a ``finally`` with its token. When that caller
+        is still the probe and nothing recorded an outcome, the probe is
+        abandoned. A stale token (a later probe is running) does nothing."""
+        if token and token == self._probe_token and self.state == "half_open":
             self.abandon_probe()
 
     def record_success(self) -> None:
         """Mark a successful call; close the breaker."""
         self.last_success_at = self._now()
         self.last_error = None
+        self._probe_token = 0
         if self.state == "half_open":
             logger.info("Circuit breaker [%s] closing after successful probe", self.name)
             if self._lock.locked():
@@ -212,6 +224,7 @@ class CircuitBreaker:
         # Callers already waiting on the old lock (same loop) are woken by
         # releasing it; they see the breaker closed and go on.
         old_lock, old_loop = self._lock, self._lock_loop
+        self._probe_token = 0
         self._lock = asyncio.Lock()
         self._lock_loop = None
         if self.state != "closed":
@@ -245,6 +258,7 @@ class CircuitBreaker:
         self.last_error = error
         self.consecutive_failures += 1
         if self.state == "half_open":
+            self._probe_token = 0
             # Half-open probe failed → re-open immediately.
             self.state = "open"
             self.opened_at = self._now()
