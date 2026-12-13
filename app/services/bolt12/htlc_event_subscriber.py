@@ -200,8 +200,13 @@ async def run_htlc_event_subscriber(stop_event: asyncio.Event) -> None:
 async def _stream_once(stop_event: asyncio.Event) -> None:
     """Open one ``/v2/router/subscribehtlcs`` stream and process
     events until EOF / stop. Raises on transport-level errors so
-    the supervisor backs off."""
-    client = await lnd_service._get_client()
+    the supervisor backs off. The stream gets an LND client of its own,
+    which the periodic client refresh does not close under it."""
+    async with lnd_service.stream_client() as client:
+        await _stream_on(client, stop_event)
+
+
+async def _stream_on(client: Any, stop_event: asyncio.Event) -> None:
 
     logger.info("bolt12 HTLC event subscriber: opening stream")
     async with client.stream(

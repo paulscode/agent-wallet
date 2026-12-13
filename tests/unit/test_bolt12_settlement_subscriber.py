@@ -330,10 +330,7 @@ async def test_stream_once_projects_settled_and_returns_highest_index(monkeypatc
     ]
     client = _FakeClient(_FakeStreamResponse(lines=lines))
 
-    async def _get_client():
-        return client
-
-    monkeypatch.setattr(sub.lnd_service, "_get_client", _get_client)
+    monkeypatch.setattr(sub.lnd_service, "stream_client", _yields(client))
 
     @asynccontextmanager
     async def _fake_ctx():
@@ -359,10 +356,7 @@ async def test_stream_once_passes_resume_index_param(monkeypatch, db_session):
 
     client = _FakeClient(_FakeStreamResponse(lines=[]))
 
-    async def _get_client():
-        return client
-
-    monkeypatch.setattr(sub.lnd_service, "_get_client", _get_client)
+    monkeypatch.setattr(sub.lnd_service, "stream_client", _yields(client))
 
     stop = asyncio.Event()
     result = await sub._stream_once(42, stop)
@@ -379,10 +373,7 @@ async def test_stream_once_raises_on_http_error_status(monkeypatch):
 
     client = _FakeClient(_FakeStreamResponse(status_code=503, body=b"upstream unavailable"))
 
-    async def _get_client():
-        return client
-
-    monkeypatch.setattr(sub.lnd_service, "_get_client", _get_client)
+    monkeypatch.setattr(sub.lnd_service, "stream_client", _yields(client))
 
     stop = asyncio.Event()
     with pytest.raises(RuntimeError, match="503"):
@@ -399,10 +390,7 @@ async def test_stream_once_raises_on_envelope_error(monkeypatch):
     lines = [json.dumps({"error": {"message": "lnd is shutting down"}})]
     client = _FakeClient(_FakeStreamResponse(lines=lines))
 
-    async def _get_client():
-        return client
-
-    monkeypatch.setattr(sub.lnd_service, "_get_client", _get_client)
+    monkeypatch.setattr(sub.lnd_service, "stream_client", _yields(client))
 
     stop = asyncio.Event()
     with pytest.raises(RuntimeError, match="lnd is shutting down"):
@@ -429,10 +417,7 @@ async def test_stream_once_breaks_when_stop_event_set(monkeypatch):
     lines = [json.dumps({"result": {"state": "SETTLED", "settle_index": "1"}})]
     client = _FakeClient(_FakeStreamResponse(lines=lines))
 
-    async def _get_client():
-        return client
-
-    monkeypatch.setattr(sub.lnd_service, "_get_client", _get_client)
+    monkeypatch.setattr(sub.lnd_service, "stream_client", _yields(client))
 
     result = await sub._stream_once(0, stop)
     assert result == 0
@@ -772,3 +757,14 @@ async def test_warmup_probe_returns_true_on_success(monkeypatch):
     monkeypatch.setattr("app.services.lnd_service.lnd_service.get_info", _ok)
 
     assert await rec.warmup_probe(subscriber_name="settlement") is True
+
+
+def _yields(client):
+    """A ``stream_client`` stand-in that yields ``client``."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _cm():
+        yield client
+
+    return _cm

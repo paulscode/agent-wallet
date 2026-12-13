@@ -191,3 +191,34 @@ def test_swap_client_is_rebuilt_on_a_new_event_loop():
     first = asyncio.run(svc._get_client())
     second = asyncio.run(svc._get_client())
     assert first is not second
+
+
+@pytest.mark.asyncio
+async def test_lnd_stream_client_is_separate_from_the_recycled_one(monkeypatch):
+    """BOLT 12 subscriptions stream on a client of their own: the periodic
+    recycle retires the shared client, never theirs."""
+    from app.core import http_recycle
+    from app.services.lnd_service import LNDService
+
+    retired: list[object] = []
+    monkeypatch.setattr(http_recycle, "retire_client", lambda c, **_: retired.append(c))
+    svc = LNDService()
+    shared = await svc._get_client()
+    async with svc.stream_client() as stream:
+        assert stream is not shared
+        await svc.recycle_http_client()
+        assert retired == [shared]
+        assert not stream.is_closed
+    assert stream.is_closed
+    await shared.aclose()
+
+
+def test_subscribers_stream_on_their_own_client():
+    import inspect
+
+    from app.services.bolt12 import htlc_event_subscriber, settlement_subscriber
+
+    for mod in (htlc_event_subscriber, settlement_subscriber):
+        src = inspect.getsource(mod._stream_once)
+        assert "lnd_service.stream_client()" in src
+        assert "_get_client" not in inspect.getsource(mod)

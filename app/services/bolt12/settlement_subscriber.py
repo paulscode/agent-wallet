@@ -246,7 +246,16 @@ async def _run_polling_mode(stop_event: asyncio.Event) -> None:
     logger.info("bolt12 settlement subscriber: polling mode stopped")
 
 
-async def _stream_once(
+async def _stream_once(settle_index: int, stop_event: asyncio.Event) -> int | None:
+    """One settlement stream on an LND client of its own (the periodic
+    client refresh does not close it under the stream); see
+    :func:`_stream_on`."""
+    async with lnd_service.stream_client() as client:
+        return await _stream_on(client, settle_index, stop_event)
+
+
+async def _stream_on(
+    client: Any,
     settle_index: int,
     stop_event: asyncio.Event,
 ) -> int | None:
@@ -257,7 +266,6 @@ async def _stream_once(
     (or ``settle_index`` unchanged if no settlements arrived).
     Raises on transport-level errors so the supervisor backs off.
     """
-    client = await lnd_service._get_client()
     # ``settle_index`` is passed as a query parameter on the
     # invoicesrpc subscription. LND will stream the matching
     # invoices in monotonic order starting *after* this index.

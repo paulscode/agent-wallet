@@ -293,7 +293,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The 30-minute connection refresh no longer cuts off requests in
   flight.** A payment still in progress, or a swap request, could be cut
   off and reported as failed while it was still going through. The old
-  connections are now closed ten minutes after new ones take over.
+  connections are now closed ten minutes after new ones take over. The
+  BOLT 12 payment and invoice subscriptions now stream on an LND
+  connection of their own, so the refresh no longer breaks them every 30
+  minutes; each break had looked like a Tor fault to them and could make
+  the wallet change Tor circuits (including Anonymize's) for nothing.
 - **Background swap jobs no longer reuse a closed connection.** The
   swap service connection is now rebuilt for each background job, so a
   job no longer fails with "Event loop is closed" on a connection left by

@@ -17,10 +17,12 @@ Tor: .onion addresses routed via SOCKS5 proxy (tor-proxy container)
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import ssl
 import time
+from collections.abc import AsyncIterator
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
@@ -328,34 +330,52 @@ class LNDService:
             self._client = None
 
         if self._client is None or self._client.is_closed:
-            is_onion = _is_onion_url(settings.lnd_rest_url)
-
-            if is_onion:
-                # Still use TLS cert verification for .onion if cert is available
-                ssl_ctx = self._get_ssl_context()
-                verify: bool | ssl.SSLContext = ssl_ctx if ssl_ctx else False
-            else:
-                verify = settings.lnd_tls_verify
-                if settings.lnd_tls_cert and not settings.lnd_tls_verify:
-                    ssl_ctx = self._get_ssl_context()
-                    if ssl_ctx:
-                        verify = ssl_ctx
-
-            proxy = self._get_tor_proxy()
-
-            self._client = httpx.AsyncClient(
-                base_url=settings.lnd_rest_url.rstrip("/"),
-                headers=self._get_headers(),
-                verify=verify,
-                proxy=proxy,
-                timeout=httpx.Timeout(30.0, connect=20.0) if is_onion else httpx.Timeout(15.0, connect=10.0),
-                # Never chase a redirect off the configured LND endpoint —
-                # the admin macaroon rides every request and must not be
-                # replayed to a host an upstream 30x points at.
-                follow_redirects=False,
-            )
+            self._client = self._new_client()
             self._client_loop = running_loop
         return self._client
+
+    def _new_client(self) -> httpx.AsyncClient:
+        """A client configured for LND (TLS, macaroon, Tor when onion)."""
+        is_onion = _is_onion_url(settings.lnd_rest_url)
+
+        if is_onion:
+            # Still use TLS cert verification for .onion if cert is available
+            ssl_ctx = self._get_ssl_context()
+            verify: bool | ssl.SSLContext = ssl_ctx if ssl_ctx else False
+        else:
+            verify = settings.lnd_tls_verify
+            if settings.lnd_tls_cert and not settings.lnd_tls_verify:
+                ssl_ctx = self._get_ssl_context()
+                if ssl_ctx:
+                    verify = ssl_ctx
+
+        proxy = self._get_tor_proxy()
+
+        return httpx.AsyncClient(
+            base_url=settings.lnd_rest_url.rstrip("/"),
+            headers=self._get_headers(),
+            verify=verify,
+            proxy=proxy,
+            timeout=httpx.Timeout(30.0, connect=20.0) if is_onion else httpx.Timeout(15.0, connect=10.0),
+            # Never chase a redirect off the configured LND endpoint —
+            # the admin macaroon rides every request and must not be
+            # replayed to a host an upstream 30x points at.
+            follow_redirects=False,
+        )
+
+    @contextlib.asynccontextmanager
+    async def stream_client(self) -> AsyncIterator[httpx.AsyncClient]:
+        """A client of its own for one long-lived stream (BOLT 12
+        subscriptions), closed when the stream ends. The shared client is
+        renewed every ``HTTP_CLIENT_RECYCLE_SECONDS`` and its old
+        connections closed; a stream on it would be cut, and the
+        subscriber would take that for a Tor problem."""
+        client = self._new_client()
+        try:
+            yield client
+        finally:
+            with contextlib.suppress(Exception):
+                await client.aclose()
 
     async def close(self) -> None:
         """Close the HTTP client."""
