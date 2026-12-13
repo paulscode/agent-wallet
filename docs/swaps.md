@@ -293,11 +293,17 @@ confirmations) never fall back to the mempool HTTP API, which may be
 public, and the destination address is never asked of that API.
 
 A lockup transaction must pay the lockup address in exactly one output,
-and that output must hold the agreed amount with a confirmation. One that
-pays it more than once is not claimed (the claim would spend only the
-first output): the preimage is not sent, the swap says it needs review,
-and a `swap_needs_review` alert goes out once. Anonymize applies the same
-rule. When the service fails or expires a swap before the wallet saw its
+that output must hold the agreed amount with a confirmation, and no
+output may pay a P2SH, P2WSH or P2SH-P2WSH form of the lockup key (which
+is public: it is the lockup address). The claim and refund scripts are
+given that output's index and amount and spend exactly it, refusing
+before contacting anyone if it is not the swap's Taproot output of that
+amount (boltz-core's `detectSwap`, which takes the first output paying any
+form of the key, is not used). A lockup that breaks these rules is not
+claimed: the preimage is not sent, the swap says it needs review, and a
+`swap_needs_review` alert goes out once. Once LND shows the payment
+succeeded, the largest output paying the lockup address is claimed.
+Anonymize applies the same rules. When the service fails or expires a swap before the wallet saw its
 lockup, the swap fails only once LND shows the payment failed back.
 
 Funds are never lost in any of these terminal states: a Lightning

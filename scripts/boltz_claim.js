@@ -9,7 +9,7 @@
  * Output: JSON on stdout with { txid, txHex }
  *
  * Uses boltz-core@3.1.x (reference implementation) for:
- * - Taproot tree construction & swap output detection
+ * - Taproot tree construction (the swap output is the one the caller validated)
  * - Musig2 nonce exchange + partial signatures via @vulpemventures/secp256k1-zkp
  * - Transaction construction + witness building via bitcoinjs-lib
  *
@@ -44,12 +44,12 @@ const { ECPairFactory } = require('ecpair');
 const ecc = require('tiny-secp256k1');
 const {
   constructClaimTransaction,
-  detectSwap,
   targetFee,
   Networks,
   Musig,
   TaprootUtils,
   OutputType,
+  Scripts,
 } = require('boltz-core');
 const { Transaction, address, initEccLib } = require('bitcoinjs-lib');
 const { tapleafHash } = require('bitcoinjs-lib/src/payments/bip341');
@@ -194,6 +194,33 @@ function resignScriptPath(tx, prevout, keys, leaf) {
 }
 
 /**
+ * The lockup output to spend: output ``lockupVout`` of ``lockupTx``, which
+ * must be exactly the swap's Taproot output (``OP_1 <tweakedKey>``) holding
+ * ``lockupValue`` sats. The caller validated that output (amount,
+ * confirmation, no look-alikes) and passes it here.
+ *
+ * boltz-core's ``detectSwap`` is not used: it returns the FIRST output whose
+ * script is the P2SH, P2SH-P2WSH, P2WSH or P2TR form of the tweaked key, and
+ * the tweaked key is public (it is the lockup address), so a provider could
+ * put a small look-alike output first and have us claim (and reveal the
+ * preimage for) that instead of the real one. Throws before any network
+ * request.
+ */
+function selectLockupOutput(tweakedKey, lockupTx, lockupVout, lockupValue) {
+  if (!Number.isInteger(lockupVout) || lockupVout < 0 || lockupVout >= lockupTx.outs.length) {
+    throw new Error(`lockupVout ${lockupVout} is not an output of lockup transaction ${lockupTx.getId()}`);
+  }
+  const out = lockupTx.outs[lockupVout];
+  if (!out.script.equals(Scripts.p2trOutput(tweakedKey))) {
+    throw new Error(`lockup output ${lockupVout} is not the swap's Taproot output; refusing`);
+  }
+  if (!Number.isSafeInteger(lockupValue) || out.value !== lockupValue) {
+    throw new Error(`lockup output ${lockupVout} holds ${out.value} sats, not the ${lockupValue} validated; refusing`);
+  }
+  return { vout: lockupVout, type: OutputType.Taproot, script: out.script, value: out.value };
+}
+
+/**
  * Parse swap tree from Boltz API response into boltz-core format.
  */
 function parseSwapTree(swapTreeJson) {
@@ -240,6 +267,9 @@ async function main() {
     refundPublicKey,
     swapTree: swapTreeJson,
     lockupTxHex,
+    // The lockup output the caller validated, and its value (required).
+    lockupVout,
+    lockupValue,
     destinationAddress,
     socksProxy,
     network,
@@ -300,13 +330,8 @@ async function main() {
 
   const tweakedKey = TaprootUtils.tweakMusig(musig, tree.tree);
 
-  // ── Step 4: Find the swap output using the tweaked key ──
-  const swapOutput = detectSwap(tweakedKey, lockupTx);
-  if (!swapOutput) {
-    throw new Error(
-      `Could not find swap output in lockup transaction ${lockupTx.getId()}`
-    );
-  }
+  // ── Step 4: The validated swap output (never detectSwap's first match) ──
+  const swapOutput = selectLockupOutput(tweakedKey, lockupTx, lockupVout, lockupValue);
 
   // ── Step 5: Build claim transaction ──
   // Determine network for address parsing

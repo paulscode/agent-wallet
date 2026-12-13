@@ -35,6 +35,7 @@ def _row(**kw) -> BoltzSwap:
         invoice_amount_sats=100_000,
         destination_address="bcrt1qdest",
         timeout_block_height=850_000,
+        boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v",
         status_history=[],
         preimage_hex="enc",
         claim_private_key_hex="enc",
@@ -138,7 +139,10 @@ async def test_process_task_skips_managed_rows(db_session, db_engine, monkeypatc
 @pytest.mark.asyncio
 async def test_lockup_comes_from_the_chain_when_boltz_cannot_be_asked():
     svc = BoltzSwapService()
-    swap = _row(boltz_lockup_address="bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0", onchain_amount_sats=99_000)
+    swap = _row(
+        boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v",
+        onchain_amount_sats=99_000,
+    )
     fee_svc = MagicMock()
     fee_svc.get_address_utxos = AsyncMock(
         return_value=([{"txid": "aa" * 32, "value_sats": 5_000}, {"txid": "bb" * 32, "value_sats": 99_000}], None)
@@ -157,7 +161,7 @@ async def test_lockup_comes_from_the_chain_when_boltz_cannot_be_asked():
 @pytest.mark.asyncio
 async def test_lockup_prefers_boltz_and_reports_both_failures():
     svc = BoltzSwapService()
-    swap = _row(boltz_lockup_address="bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0")
+    swap = _row(boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v")
     with patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=("0200boltz", None)):
         assert await svc._lockup_tx_hex(swap, submarine=False) == ("0200boltz", None)
 
@@ -312,7 +316,7 @@ async def test_wallet_claim_uses_a_current_fee_rate():
         patch.object(svc, "_finish_boltz_script", new_callable=AsyncMock, return_value=("t", "h", None)),
     ):
         path.exists.return_value = True
-        await svc.cooperative_claim(swap, "0200lock")
+        await svc.cooperative_claim(swap, _LOCKUP_HEX)
     assert captured["feeRate"] == 12.0
     assert captured["broadcast"] is True
     from app.services.swap_providers import endpoint_for_swap
@@ -339,7 +343,7 @@ async def test_own_channel_claim_is_signed_only_and_never_relayed():
         path.exists.return_value = True
         await svc.cooperative_claim_with_hex(
             swap,
-            "0200lock",
+            _LOCKUP_HEX,
             publish_via_lnd=False,
             broadcast=False,
             boltz_url="http://operator.onion/v2",
@@ -378,7 +382,7 @@ async def test_own_channel_refund_never_asks_the_wallets_boltz():
             mode="unilateral",
             refund_address="bcrt1prefund",
             current_block_height=800_010,
-            lockup_tx_hex="0200lock",
+            lockup_tx_hex=_LOCKUP_HEX,
             broadcast=False,
             boltz_url="http://operator.onion/v2",
             socks_proxy="socks5://u:p@127.0.0.1:9050",
@@ -467,9 +471,9 @@ _LOCKUP_HEX = (
     + "fdffffff"
     + "01"
     + (99_000).to_bytes(8, "little").hex()
-    + "16"
-    + "0014"
-    + "22" * 20  # pays the lockup address below
+    + "22"
+    + "5120"
+    + "22" * 32  # pays the lockup address below
     + "00000000"
 )
 
@@ -500,7 +504,10 @@ def _lockup_txid() -> str:
 )
 async def test_reverse_lockup_must_be_on_chain_in_full(utxos, err, expect):
     svc = BoltzSwapService()
-    swap = _row(boltz_lockup_address="bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0", onchain_amount_sats=99_000)
+    swap = _row(
+        boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v",
+        onchain_amount_sats=99_000,
+    )
     if utxos:
         utxos = [{**u, "txid": _lockup_txid() if u["txid"] == "LOCKUP" else u["txid"]} for u in utxos]
     fee_svc = MagicMock()
@@ -517,7 +524,7 @@ async def test_no_cooperative_claim_until_the_lockup_checks_out(db_session):
     svc = BoltzSwapService()
     swap = _row(
         status=SwapStatus.CLAIMING,
-        boltz_lockup_address="bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0",
+        boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v",
         onchain_amount_sats=99_000,
     )
     db_session.add(swap)
@@ -553,7 +560,7 @@ async def test_an_unconfirmed_lockup_waits_without_an_error(db_session):
     svc = BoltzSwapService()
     swap = _row(
         status=SwapStatus.CLAIMING,
-        boltz_lockup_address="bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0",
+        boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v",
         onchain_amount_sats=99_000,
     )
     db_session.add(swap)
@@ -661,7 +668,10 @@ async def test_the_fallback_claim_takes_a_short_lockup_but_not_a_spent_one():
     """By the fallback claim our payment may be settled already: what is in
     the lockup is better claimed than left. A spent lockup is still refused."""
     svc = BoltzSwapService()
-    swap = _row(boltz_lockup_address="bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0", onchain_amount_sats=99_000)
+    swap = _row(
+        boltz_lockup_address="bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v",
+        onchain_amount_sats=99_000,
+    )
     fee_svc = MagicMock()
     with patch("app.services.mempool_fee_service.mempool_fee_service", fee_svc):
         fee_svc.get_address_utxos = AsyncMock(return_value=([{"txid": _lockup_txid(), "value_sats": 70_000}], None))

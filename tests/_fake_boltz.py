@@ -24,6 +24,8 @@ from typing import Any
 
 import httpx
 
+from tests.helpers import TEST_LOCKUP_HEX
+
 __all__ = ["FakeBoltzServer"]
 
 
@@ -39,7 +41,7 @@ class FakeBoltzServer:
         # between calls to drive the lifecycle.
         self.swap_status: str = "swap.created"
         # The lockup-transaction hex returned by GET .../{id}/transaction.
-        self.lockup_tx_hex: str = "02000000" + "00" * 40
+        self.lockup_tx_hex: str = TEST_LOCKUP_HEX
         # Response payloads for the create / pair-info routes.
         self.reverse_pair_info: dict[str, Any] = {
             "BTC": {

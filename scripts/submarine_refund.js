@@ -55,12 +55,12 @@ const { ECPairFactory } = require('ecpair');
 const ecc = require('tiny-secp256k1');
 const {
   constructRefundTransaction,
-  detectSwap,
   targetFee,
   Networks,
   Musig,
   TaprootUtils,
   OutputType,
+  Scripts,
 } = require('boltz-core');
 const { Transaction, address, initEccLib } = require('bitcoinjs-lib');
 const { tapleafHash } = require('bitcoinjs-lib/src/payments/bip341');
@@ -202,7 +202,17 @@ function resignScriptPath(tx, prevout, keys, leaf) {
  * Both refund modes need this: the unilateral one spends a script leaf, but
  * the control block commits to the same untweaked aggregate key.
  */
-function findSwapOutput(secp, keys, claimPublicKeyHex, tree, lockupTx) {
+function findSwapOutput(secp, keys, claimPublicKeyHex, tree, lockupTx, lockupVout, lockupValue) {
+  // The output the caller validated: exactly the swap's Taproot output
+  // (``OP_1 <tweakedKey>``), never boltz-core's detectSwap first match (which
+  // also accepts P2SH/P2WSH look-alikes of the public tweaked key).
+  if (!Number.isInteger(lockupVout) || lockupVout < 0 || lockupVout >= lockupTx.outs.length) {
+    throw new Error(`lockupVout ${lockupVout} is not an output of lockup transaction ${lockupTx.getId()}`);
+  }
+  const out = lockupTx.outs[lockupVout];
+  if (lockupValue !== undefined && lockupValue !== null && out.value !== lockupValue) {
+    throw new Error(`lockup output ${lockupVout} holds ${out.value} sats, not the ${lockupValue} validated; refusing`);
+  }
   const rawClaimBuf = Buffer.from(claimPublicKeyHex, 'hex');
   let candidates;
   if (rawClaimBuf.length === 33) {
@@ -223,8 +233,8 @@ function findSwapOutput(secp, keys, claimPublicKeyHex, tree, lockupTx) {
       keys.publicKey,
     ]);
     const tweakedKey = TaprootUtils.tweakMusig(musig, tree.tree);
-    const swapOutput = detectSwap(tweakedKey, lockupTx);
-    if (swapOutput) {
+    if (out.script.equals(Scripts.p2trOutput(tweakedKey))) {
+      const swapOutput = { vout: lockupVout, type: OutputType.Taproot, script: out.script, value: out.value };
       return { musig, tweakedKey, swapOutput, claimPubKey: candidate };
     }
   }
@@ -297,6 +307,9 @@ async function main() {
     claimPublicKey, // Boltz's side of the Musig2 key set
     swapTree: swapTreeJson,
     lockupTxHex,
+    // The lockup output the caller validated (required) and its value.
+    lockupVout,
+    lockupValue,
     refundAddress,
     timeoutBlockHeight,
     currentBlockHeight,
@@ -371,7 +384,7 @@ async function main() {
       process.exit(9);
     }
     const { musig, swapOutput, claimPubKey } = findSwapOutput(
-      secp, keys, claimPublicKey, tree, lockupTx
+      secp, keys, claimPublicKey, tree, lockupTx, lockupVout, lockupValue
     );
 
     // Cooperative refund tx: key-path spend, no witness script,
@@ -507,7 +520,7 @@ async function main() {
       process.exit(9);
     }
     const { musig, swapOutput } = findSwapOutput(
-      secp, keys, claimPublicKey, tree, lockupTx
+      secp, keys, claimPublicKey, tree, lockupTx, lockupVout, lockupValue
     );
 
     const refundTx = targetFee(refundFeeRate, (fee) =>

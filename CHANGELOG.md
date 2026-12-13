@@ -313,13 +313,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     it, a claim's confirmations) never fall back to the mempool HTTP API,
     which may be public, and the destination address is never asked of
     that API at all.
-  - A lockup transaction that pays the lockup address in more than one
-    output is not claimed: the claim spends one output (the first), and
-    the amount check could pass on another, so the preimage would go for
-    the smaller one. The preimage is not sent, the swap says it needs
-    review and a `swap_needs_review` alert goes out once; the payment then
-    comes back at its timeout. (Once LND shows the payment succeeded, the
-    preimage is out anyway, and the first output is still claimed.)
+  - The claim and refund scripts spend exactly the lockup output the
+    wallet checked: they are given its output index and amount, and refuse,
+    before contacting anyone, an output that is not the swap's Taproot
+    output of that amount. They used boltz-core's `detectSwap`, which takes
+    the first output paying any P2SH, P2WSH or Taproot form of the lockup
+    key; that key is public (it is the lockup address), so a provider could
+    put a small look-alike output before the real lockup, have the wallet
+    show the preimage while claiming the look-alike, and refund the real
+    one to itself. A lockup transaction with such a look-alike output, or
+    paying the lockup address in more than one output, is not claimed: the
+    preimage is not sent, the swap says it needs review and a
+    `swap_needs_review` alert goes out once; the payment then comes back at
+    its timeout. (Once LND shows the payment succeeded, the preimage is out
+    anyway, and the largest output paying the lockup address is claimed.)
     Anonymize refuses such a lockup too, and checks the amount on the one
     output.
   - When the service fails or expires a swap before the wallet saw its

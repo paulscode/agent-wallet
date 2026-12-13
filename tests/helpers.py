@@ -86,6 +86,33 @@ def make_api_key(
     return key, token
 
 
+# A regtest Taproot lockup address (witness program 0x22 * 32) and a
+# transaction paying it in one output, for swap tests that run the claim or
+# refund plumbing (which checks the lockup output before the script runs).
+TEST_LOCKUP_ADDRESS = "bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v"
+TEST_LOCKUP_SPK = "5120" + "22" * 32
+
+
+def lockup_tx_hex(value: int = 99_000, spk: str = TEST_LOCKUP_SPK, prev_txid: str = "11" * 32) -> str:
+    """A 1-in 1-out transaction paying ``value`` sats to ``spk``."""
+    return (
+        "02000000"
+        + "01"
+        + bytes.fromhex(prev_txid)[::-1].hex()
+        + "00000000"
+        + "00"
+        + "fdffffff"
+        + "01"
+        + value.to_bytes(8, "little").hex()
+        + f"{len(spk) // 2:02x}"
+        + spk
+        + "00000000"
+    )
+
+
+TEST_LOCKUP_HEX = lockup_tx_hex()
+
+
 def make_boltz_swap(
     *,
     status: SwapStatus = SwapStatus.CREATED,
@@ -120,7 +147,7 @@ def make_boltz_swap(
         claim_private_key_hex=encrypt_field("11" * 32),
         claim_public_key_hex="02" + "cd" * 32,
         boltz_invoice="lnbcrt1...",
-        boltz_lockup_address="bcrt1plockup",
+        boltz_lockup_address=TEST_LOCKUP_ADDRESS,
         boltz_refund_public_key_hex="03" + "ef" * 32,
         boltz_swap_tree_json={"claimLeaf": {}, "refundLeaf": {}},
         timeout_block_height=timeout_block_height,

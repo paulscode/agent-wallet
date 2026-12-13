@@ -50,6 +50,7 @@ from app.core.resilience import (
 from app.core.utils import force_remote_dns_socks
 from app.models.boltz_swap import BoltzSwap, SwapStatus
 from app.services.boltz_lockup_verify import (
+    LOCKUP_LOOKALIKE,
     verify_reverse_lockup_address,
 )
 from app.services.health import register_health
@@ -475,17 +476,18 @@ def _private_chain_lookups(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awai
     return wrapper
 
 
-def _lockup_vouts(tx_hex: str, address: str) -> list[int]:
-    """Indices of the outputs of ``tx_hex`` that pay ``address``. Raises
-    ``ValueError`` when the address does not parse."""
-    from app.services.chain.electrum_protocol import address_to_script_pubkey
+def _lockup_selection(
+    tx_hex: str, address: str
+) -> tuple[Optional[tuple[int, int]], list[tuple[int, int]], Optional[str]]:
+    """``(selected (vout, value), all outputs paying address, problem)`` for
+    a lockup transaction. The claim and refund scripts are given the
+    selected output (the only one, or the largest) and spend exactly it;
+    ``problem`` flags a look-alike output (see
+    :func:`app.services.boltz_lockup_verify.lockup_outputs`)."""
+    from app.services.boltz_lockup_verify import lockup_outputs, select_lockup_output
 
-    try:
-        spk = address_to_script_pubkey(address, settings.bitcoin_network).hex().lower()
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"the lockup address does not parse: {exc}") from exc
-    _inputs, scripts = _tx_inputs_and_output_scripts(tx_hex)
-    return [i for i, script in enumerate(scripts) if script == spk]
+    matches, problem = lockup_outputs(tx_hex, lockup_address=address, network=settings.bitcoin_network)
+    return select_lockup_output(matches), matches, problem
 
 
 # Fewest blocks before the timeout at which the wallet still makes a first
@@ -1815,6 +1817,15 @@ class BoltzSwapService:
                 # to its own operator (Anonymize) passes its own rate.
                 fee_rate_sat_vb = await self._wallet_fee_rate()
 
+        # The script spends exactly the output we validated (the only one
+        # paying the lockup address, or the largest), never the first
+        # look-alike boltz-core's detectSwap would take.
+        if not swap.boltz_lockup_address:
+            return None, None, "swap has no lockup address"
+        selected, _matches, shape_problem = _lockup_selection(lockup_tx_hex, swap.boltz_lockup_address)
+        if selected is None:
+            return None, None, shape_problem or "the lockup transaction does not pay the swap's lockup address"
+
         claim_input: dict[str, Any] = {
             "mode": mode,
             "boltzUrl": boltz_url if boltz_url is not None else script_url,
@@ -1824,6 +1835,8 @@ class BoltzSwapService:
             "refundPublicKey": swap.boltz_refund_public_key_hex,
             "swapTree": swap.boltz_swap_tree_json,
             "lockupTxHex": lockup_tx_hex,
+            "lockupVout": selected[0],
+            "lockupValue": selected[1],
             "destinationAddress": swap.destination_address,
             # Return the claim-tx hex on stdout so we can cross-check the
             # output script against our destination.
@@ -2120,20 +2133,22 @@ class BoltzSwapService:
                 return f"lockup transaction does not parse: {exc}"
         vout: Optional[int] = None
         if lockup_hex:
-            # The claim script spends the first output paying the lockup
-            # address: the checks below are on that output alone.
-            try:
-                vouts = _lockup_vouts(lockup_hex, address)
-            except ValueError as exc:
-                return str(exc)
-            if not vouts:
-                return "the lockup transaction does not pay the swap's lockup address"
-            if len(vouts) > 1 and require_full_amount:
+            # The claim script spends exactly the selected output (the only
+            # one paying the lockup address, or the largest): the checks
+            # below are on that output alone. Before the preimage is out
+            # (``require_full_amount``), a transaction with a look-alike
+            # output or more than one output to the address is refused.
+            selected, matches, shape_problem = _lockup_selection(lockup_hex, address)
+            if selected is None:
+                return shape_problem or "the lockup transaction does not pay the swap's lockup address"
+            if shape_problem and require_full_amount:
+                return shape_problem
+            if len(matches) > 1 and require_full_amount:
                 return (
-                    f"{_LOCKUP_AMBIGUOUS} ({len(vouts)} outputs); the claim would take only the first, so "
+                    f"{_LOCKUP_AMBIGUOUS} ({len(matches)} outputs); the claim would take only one, so "
                     "the wallet does not claim it"
                 )
-            vout = vouts[0]
+            vout = selected[0]
         expected = max(1, int(swap.onchain_amount_sats or 0)) if require_full_amount else 1
         unconfirmed = False
         for utxo in utxos:
@@ -2409,6 +2424,13 @@ class BoltzSwapService:
             if fee_rate_sat_vb is None:
                 fee_rate_sat_vb = await self._wallet_fee_rate()
 
+        # The output the refund spends, by vout (see ``_lockup_selection``).
+        if not swap.boltz_lockup_address:
+            return None, None, "swap has no lockup address"
+        selected, _matches, shape_problem = _lockup_selection(lockup_tx_hex, swap.boltz_lockup_address)
+        if selected is None:
+            return None, None, shape_problem or "the lockup transaction does not pay the swap's lockup address"
+
         refund_input: dict[str, Any] = {
             "mode": mode,
             "boltzUrl": refund_url,
@@ -2418,6 +2440,8 @@ class BoltzSwapService:
             "claimPublicKey": claim_pubkey,
             "swapTree": swap.boltz_swap_tree_json,
             "lockupTxHex": lockup_tx_hex,
+            "lockupVout": selected[0],
+            "lockupValue": selected[1],
             "refundAddress": refund_address,
             "timeoutBlockHeight": swap.timeout_block_height,
             "network": settings.bitcoin_network,
@@ -2585,19 +2609,11 @@ class BoltzSwapService:
         hex_, err = await mempool_fee_service.get_transaction_hex(lockup_txid)
         if err or not hex_:
             return None, None, f"lockup transaction {lockup_txid}: {err or 'not found'}"
-        try:
-            from app.services.chain.electrum_protocol import address_to_script_pubkey
-
-            spk = address_to_script_pubkey(address, settings.bitcoin_network).hex().lower()
-        except Exception as exc:  # noqa: BLE001
-            return None, None, f"the lockup address does not parse: {exc}"
-        _inputs, scripts = _tx_inputs_and_output_scripts(hex_)
-        vouts = [i for i, script in enumerate(scripts) if script == spk]
-        if not vouts:
-            return None, None, f"lockup transaction {lockup_txid} does not pay the lockup address"
-        if len(vouts) > 1:
-            return None, None, f"{_LOCKUP_AMBIGUOUS} ({lockup_txid})"
-        return vouts[0], hex_, None
+        # The output the claim script is given (see ``_lockup_selection``).
+        selected, _matches, problem = _lockup_selection(hex_, address)
+        if selected is None:
+            return None, None, problem or f"lockup transaction {lockup_txid} does not pay the lockup address"
+        return selected[0], hex_, None
 
     async def _lockup_spender(self, swap: BoltzSwap) -> tuple[str, Optional[str], Optional[str]]:
         """``("unspent" | "spent" | "unknown", spender txid, error)`` for the
@@ -3208,7 +3224,7 @@ class BoltzSwapService:
             logger.info("Swap %s: %s", swap.boltz_swap_id, lockup_problem)
             await db.commit()
             return swap, None
-        if lockup_problem and lockup_problem.startswith(_LOCKUP_AMBIGUOUS):
+        if lockup_problem and lockup_problem.startswith((_LOCKUP_AMBIGUOUS, LOCKUP_LOOKALIKE)):
             await self._alert_ambiguous_lockup(swap, lockup_problem)
         if lockup_problem:
             logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)

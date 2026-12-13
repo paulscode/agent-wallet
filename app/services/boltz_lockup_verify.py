@@ -21,7 +21,10 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "LOCKUP_LOOKALIKE",
     "check_lockup_pays",
+    "lockup_outputs",
+    "select_lockup_output",
     "tx_outputs",
     "verify_submarine_lockup_address",
     "verify_reverse_lockup_address",
@@ -261,35 +264,167 @@ def tx_outputs(tx_hex: str) -> list[tuple[int, str]]:
         raise ValueError(f"not a transaction: {exc}") from exc
 
 
+# RIPEMD-160 (for HASH160), in pure Python: hashlib's is an OpenSSL legacy
+# algorithm that some builds leave out. Based on the reference algorithm
+# (as in Bitcoin Core's test framework).
+_RMD_ML = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
+    3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
+    1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
+    4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
+]  # fmt: skip
+_RMD_MR = [
+    5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
+    6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
+    15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
+    8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
+    12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
+]  # fmt: skip
+_RMD_RL = [
+    11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
+    7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
+    11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
+    11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
+    9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6,
+]  # fmt: skip
+_RMD_RR = [
+    8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
+    9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
+    9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
+    15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
+    8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11,
+]  # fmt: skip
+_RMD_KL = [0x00000000, 0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xA953FD4E]
+_RMD_KR = [0x50A28BE6, 0x5C4DD124, 0x6D703EF3, 0x7A6D76E9, 0x00000000]
+
+
+def _rmd_f(x: int, y: int, z: int, i: int) -> int:
+    if i == 0:
+        return x ^ y ^ z
+    if i == 1:
+        return (x & y) | (~x & z)
+    if i == 2:
+        return (x | ~y) ^ z
+    if i == 3:
+        return (x & z) | (y & ~z)
+    return x ^ (y | ~z)
+
+
+def _rmd_rol(x: int, i: int) -> int:
+    x &= 0xFFFFFFFF
+    return ((x << i) | (x >> (32 - i))) & 0xFFFFFFFF
+
+
+def _rmd_compress(h: tuple[int, int, int, int, int], block: bytes) -> tuple[int, int, int, int, int]:
+    al, bl, cl, dl, el = h
+    ar, br, cr, dr, er = h
+    x = [int.from_bytes(block[4 * i : 4 * (i + 1)], "little") for i in range(16)]
+    for j in range(80):
+        rnd = j >> 4
+        al = _rmd_rol(al + _rmd_f(bl, cl, dl, rnd) + x[_RMD_ML[j]] + _RMD_KL[rnd], _RMD_RL[j]) + el
+        al, bl, cl, dl, el = el, al, bl, _rmd_rol(cl, 10), dl
+        ar = _rmd_rol(ar + _rmd_f(br, cr, dr, 4 - rnd) + x[_RMD_MR[j]] + _RMD_KR[rnd], _RMD_RR[j]) + er
+        ar, br, cr, dr, er = er, ar, br, _rmd_rol(cr, 10), dr
+    h0, h1, h2, h3, h4 = h
+    return (
+        (h1 + cl + dr) & 0xFFFFFFFF,
+        (h2 + dl + er) & 0xFFFFFFFF,
+        (h3 + el + ar) & 0xFFFFFFFF,
+        (h4 + al + br) & 0xFFFFFFFF,
+        (h0 + bl + cr) & 0xFFFFFFFF,
+    )
+
+
+def ripemd160(data: bytes) -> bytes:
+    """RIPEMD-160 of ``data``."""
+    state = (0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0)
+    for b in range(len(data) >> 6):
+        state = _rmd_compress(state, data[64 * b : 64 * (b + 1)])
+    pad = b"\x80" + b"\x00" * ((119 - len(data)) & 63)
+    fin = data[len(data) & ~63 :] + pad + (8 * len(data)).to_bytes(8, "little")
+    for b in range(len(fin) >> 6):
+        state = _rmd_compress(state, fin[64 * b : 64 * (b + 1)])
+    return b"".join(h.to_bytes(4, "little") for h in state)
+
+
+def _lookalike_scripts(tweaked_key: bytes) -> set[str]:
+    """The P2SH, P2WSH and P2SH-P2WSH output scripts that boltz-core's
+    ``detectSwap`` would also take for a swap with this tweaked key."""
+    import hashlib
+
+    def p2sh(script: bytes) -> bytes:
+        return b"\xa9\x14" + ripemd160(hashlib.sha256(script).digest()) + b"\x87"
+
+    p2wsh = b"\x00\x20" + hashlib.sha256(tweaked_key).digest()
+    return {p2wsh.hex(), p2sh(tweaked_key).hex(), p2sh(p2wsh).hex()}
+
+
+# Prefix of a lockup problem: an output pays a look-alike of the lockup key.
+LOCKUP_LOOKALIKE = "the lockup transaction has an output paying a look-alike of the lockup key"
+
+
+def lockup_outputs(tx_hex: str, *, lockup_address: str, network: str) -> tuple[list[tuple[int, int]], str | None]:
+    """``(outputs paying lockup_address as (vout, value), problem)``.
+
+    ``problem`` is set when the transaction does not parse, the address is
+    not a Taproot one, or an output pays the P2SH, P2WSH or P2SH-P2WSH form
+    of the lockup key (whose tweaked key is public: it is the address's
+    witness program); the outputs are still listed in that last case."""
+    from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+    try:
+        expected = address_to_script_pubkey(lockup_address, network)
+    except Exception as exc:  # noqa: BLE001
+        return [], f"cannot derive the lockup script: {exc}"
+    if len(expected) != 34 or expected[:2] != b"\x51\x20":
+        return [], "the lockup address is not a Taproot address"
+    try:
+        outputs = tx_outputs(tx_hex)
+    except ValueError as exc:
+        return [], f"lockup transaction does not parse: {exc}"
+    matches = [(i, value) for i, (value, spk) in enumerate(outputs) if spk == expected.hex()]
+    lookalikes = _lookalike_scripts(expected[2:])
+    bad = [i for i, (_value, spk) in enumerate(outputs) if spk in lookalikes]
+    if bad:
+        return matches, (
+            f"{LOCKUP_LOOKALIKE} (output {bad[0]}, a P2SH or P2WSH form of it); a swap script picking the "
+            "first matching output would claim that one, so it is not claimed"
+        )
+    return matches, None
+
+
+def select_lockup_output(matches: list[tuple[int, int]]) -> tuple[int, int] | None:
+    """The output a claim or refund spends among ``matches``: the only one,
+    or the largest (the first of equal ones). ``None`` when there is none."""
+    if not matches:
+        return None
+    return max(matches, key=lambda m: (m[1], -m[0]))
+
+
 def check_lockup_pays(tx_hex: str, *, lockup_address: str, min_amount_sats: int, network: str) -> str | None:
     """``None`` when ``tx_hex`` pays ``lockup_address`` in exactly one
-    output, of at least ``min_amount_sats``; otherwise why not.
+    output, of at least ``min_amount_sats``, and has no output paying a
+    look-alike of the lockup key; otherwise why not.
 
     Run before a cooperative claim: that claim hands the swap operator our
     preimage, which lets it settle our Lightning payment, so the coins it
     promised must be in the lockup first. An operator that locks less (or
     nothing) then simply sees our payment fail back at its timeout.
     """
-    from app.services.chain.electrum_protocol import address_to_script_pubkey
-
-    try:
-        expected = address_to_script_pubkey(lockup_address, network).hex()
-    except Exception as exc:  # noqa: BLE001
-        return f"cannot derive the lockup script: {exc}"
-    try:
-        outputs = tx_outputs(tx_hex)
-    except ValueError as exc:
-        return f"lockup transaction does not parse: {exc}"
-    paid = [value for value, spk in outputs if spk == expected]
-    if not paid:
+    matches, problem = lockup_outputs(tx_hex, lockup_address=lockup_address, network=network)
+    if problem is not None:
+        return problem
+    if not matches:
         return "lockup transaction does not pay the swap's lockup address"
-    if len(paid) > 1:
-        # The claim spends one output (the first); checking another would
-        # let the preimage go for the smaller one.
+    if len(matches) > 1:
+        # The claim spends one output; checking another would let the
+        # preimage go for the smaller one.
         return (
-            f"lockup transaction pays the swap's lockup address in {len(paid)} outputs; the claim "
+            f"lockup transaction pays the swap's lockup address in {len(matches)} outputs; the claim "
             "would take only one, so it is not claimed"
         )
-    if paid[0] < int(min_amount_sats):
-        return f"lockup pays {paid[0]} sats, less than the {int(min_amount_sats)} sats agreed"
+    value = matches[0][1]
+    if value < int(min_amount_sats):
+        return f"lockup pays {value} sats, less than the {int(min_amount_sats)} sats agreed"
     return None

@@ -10,6 +10,7 @@ subprocess (which records the mode it was asked for).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,13 +21,14 @@ import pytest
 from app.core.encryption import encrypt_field
 from app.models.boltz_swap import BoltzSwap, SwapStatus
 from app.services.anonymize.txpolicy import compute_txid_from_hex
+from app.services.boltz_lockup_verify import ripemd160
 from app.services.boltz_service import PROVIDER_KEPT_PAYMENT_MARK, BoltzSwapService
 from app.services.chain.electrum_protocol import address_to_script_pubkey
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.real_chain_lookups]
 
 TIMEOUT = 850_000
-LOCKUP_ADDR = "bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0"
+LOCKUP_ADDR = "bcrt1pyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qnswg0v"
 DEST = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
 PAY_HASH = "ab" * 32
 
@@ -50,7 +52,7 @@ def _tx(prev_txid_hex: str, value: int, spk: str = "51") -> str:
 
 
 DEST_SPK = address_to_script_pubkey(DEST, "regtest").hex()
-LOCKUP_SPK = "0014" + "22" * 20
+LOCKUP_SPK = "5120" + "22" * 32
 LOCKUP_HEX = _tx("11" * 32, 99_000, LOCKUP_SPK)
 LOCKUP_TXID = compute_txid_from_hex(LOCKUP_HEX)
 OUR_CLAIM_HEX = _tx(LOCKUP_TXID, 98_000, DEST_SPK)
@@ -1001,3 +1003,125 @@ async def test_claim_checks_do_not_fall_back_to_public_http(monkeypatch):
     boltz.get_swap_status_from_boltz = _status  # type: ignore[method-assign]
     await boltz.advance_swap(MagicMock(), _swap(status=SwapStatus.INVOICE_PAID))
     assert seen == [True]
+
+
+# ── look-alike outputs of the tweaked key; the scripts get the vout ───
+
+
+TWEAKED = bytes.fromhex(LOCKUP_SPK)[2:]
+P2WSH_LOOKALIKE = "0020" + hashlib.sha256(TWEAKED).hexdigest()
+P2SH_LOOKALIKE = "a914" + ripemd160(hashlib.sha256(TWEAKED).digest()).hex() + "87"
+P2SH_P2WSH_LOOKALIKE = "a914" + ripemd160(hashlib.sha256(bytes.fromhex(P2WSH_LOOKALIKE)).digest()).hex() + "87"
+
+
+async def test_ripemd160_matches_the_reference():
+    for data in (b"", b"abc", b"a" * 55, b"a" * 56, b"a" * 64, b"x" * 1000):
+        try:
+            ref = hashlib.new("ripemd160", data).digest()
+        except ValueError:  # an OpenSSL without it: the known vector only
+            assert ripemd160(b"abc").hex() == "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+            return
+        assert ripemd160(data) == ref
+
+
+@pytest.mark.parametrize("lookalike", [P2WSH_LOOKALIKE, P2SH_LOOKALIKE, P2SH_P2WSH_LOOKALIKE])
+async def test_a_lookalike_output_before_the_lockup_is_refused(db_session, chain, monkeypatch, lookalike):
+    """A small output paying a P2SH/P2WSH form of the (public) tweaked key
+    before the real lockup: boltz-core's detectSwap would take it. The
+    preimage is not sent, and the swap is flagged once."""
+    tx = _tx_outputs("77" * 32, [(330, lookalike), (99_000, LOCKUP_SPK)])
+    txid = compute_txid_from_hex(tx)
+    chain.txs[txid] = tx
+    chain.utxos[LOCKUP_ADDR] = [{"txid": txid, "vout": 1, "value_sats": 99_000, "confirmed": True}]
+    _lnd(monkeypatch, "IN_FLIGHT")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _swap())
+    svc = _service(tip=TIMEOUT - 100)
+    svc.get_lockup_transaction = AsyncMock(return_value=(tx, None))  # type: ignore[method-assign]
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert node.modes == [] and "look-alike" in err
+    assert alert.await_count == 1 and alert.await_args.args[0] == "swap_needs_review"
+
+
+@pytest.mark.parametrize("lookalike", [P2WSH_LOOKALIKE, P2SH_LOOKALIKE, P2SH_P2WSH_LOOKALIKE])
+async def test_anonymize_refuses_a_lookalike_output(lookalike):
+    from types import SimpleNamespace
+
+    from app.services.anonymize.hop_dispatcher import _lockup_ready_for_claim
+    from app.services.boltz_lockup_verify import check_lockup_pays
+
+    tx = _tx_outputs("78" * 32, [(330, lookalike), (99_000, LOCKUP_SPK)])
+    problem = check_lockup_pays(tx, lockup_address=LOCKUP_ADDR, min_amount_sats=99_000, network="regtest")
+    assert problem and "look-alike" in problem
+    swap = SimpleNamespace(boltz_lockup_address=LOCKUP_ADDR, onchain_amount_sats=99_000, timeout_block_height=TIMEOUT)
+    assert "look-alike" in (await _lockup_ready_for_claim(swap, tx) or "")
+
+
+class _PayloadNode(_Node):
+    def __init__(self, *results):
+        super().__init__(*results)
+        self.payloads: list[dict] = []
+
+    async def __call__(self, path, payload, *, label, proxied):
+        self.payloads.append(payload)
+        return await super().__call__(path, payload, label=label, proxied=proxied)
+
+
+async def test_the_claim_script_is_given_the_validated_vout(db_session, chain, monkeypatch):
+    """The real lockup at vout 1 (change first): the script is told vout 1
+    and its value, both for the cooperative claim and the fallback."""
+    tx = _tx_outputs("79" * 32, [(5_000, "51"), (99_000, LOCKUP_SPK)])
+    txid = compute_txid_from_hex(tx)
+    chain.txs[txid] = tx
+    chain.utxos[LOCKUP_ADDR] = [{"txid": txid, "vout": 1, "value_sats": 99_000, "confirmed": True}]
+    _lnd(monkeypatch, "IN_FLIGHT")
+    swap = await _persist(db_session, _swap())
+    svc = _service(tip=TIMEOUT - 100)
+    svc.get_lockup_transaction = AsyncMock(return_value=(tx, None))  # type: ignore[method-assign]
+    node = _PayloadNode((1, None), (0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert node.modes == ["cooperative", "unilateral"]
+    assert [(p["lockupVout"], p["lockupValue"]) for p in node.payloads] == [(1, 99_000), (1, 99_000)]
+
+
+async def test_once_paid_the_largest_lockup_output_is_claimed(db_session, chain, monkeypatch):
+    """Our payment succeeded (the preimage is out) and the lockup pays the
+    address twice: the claim takes the largest output, not the first."""
+    _split_lockup(chain)
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _swap())
+    svc = _service(tip=TIMEOUT - 100)
+    svc.get_lockup_transaction = AsyncMock(return_value=(SPLIT_HEX, None))  # type: ignore[method-assign]
+    node = _PayloadNode((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        txid, err = await svc.retry_unilateral_claim(db_session, swap)
+    assert txid == OUR_CLAIM_TXID
+    assert (node.payloads[0]["lockupVout"], node.payloads[0]["lockupValue"]) == (1, 99_000)
+
+
+async def test_the_refund_script_is_given_the_lockup_vout():
+    swap = _swap(boltz_claim_public_key_hex="02" + "aa" * 32, claim_public_key_hex="02" + "cd" * 32)
+    tx = _tx_outputs("7a" * 32, [(5_000, "51"), (99_000, LOCKUP_SPK)])
+    svc = BoltzSwapService()
+    node = _PayloadNode((0, OUR_CLAIM_TXID))
+    with (
+        patch.object(svc, "_run_node_script", node),
+        patch("app.services.boltz_service.REFUND_SCRIPT_PATH") as rpath,
+        patch.object(svc, "_finish_boltz_script", new_callable=AsyncMock, return_value=("t", "h", None)),
+    ):
+        rpath.exists.return_value = True
+        await svc.refund_submarine_with_hex(
+            swap,
+            mode="unilateral",
+            refund_address=DEST,
+            current_block_height=TIMEOUT + 1,
+            lockup_tx_hex=tx,
+            broadcast=False,
+            boltz_url="http://op.test/v2",
+        )
+    assert (node.payloads[0]["lockupVout"], node.payloads[0]["lockupValue"]) == (1, 99_000)

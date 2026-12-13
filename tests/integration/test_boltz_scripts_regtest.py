@@ -131,5 +131,13 @@ def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None
         "claim-sign-only/unilateral",
         "refund-sign-only/cooperative",
         "refund-sign-only/unilateral",
+        # A P2WSH look-alike of the (public) tweaked key before the real
+        # lockup: boltz-core's detectSwap would take it; the scripts spend
+        # the vout they are given, and refuse a vout that is not the swap's
+        # Taproot output before any request (no preimage sent).
+        "claim-decoy-first/cooperative",
+        "claim-decoy-first/unilateral",
+        "claim-decoy-vout-refused/cooperative",
+        "claim-decoy-vout-refused/unilateral",
     ):
         assert f"PASS {case}" in report, report

@@ -29,6 +29,7 @@ from app.models.boltz_swap import BoltzSwap, SwapStatus
 from app.services.boltz_service import BoltzSwapService
 from app.services.swap_providers import ProviderEndpoint
 from tests._bolt11_fixtures import BIND_INVOICE, BIND_INVOICE_PRINCIPAL_SATS, BIND_PAYMENT_HASH
+from tests.helpers import TEST_LOCKUP_ADDRESS, TEST_LOCKUP_HEX
 
 # One provider endpoint for tests that drive the HTTP layer directly.
 _EP = ProviderEndpoint(
@@ -909,7 +910,7 @@ class TestAdvanceSwap:
                 new_callable=AsyncMock,
                 return_value=("transaction.mempool", {}, None),
             ),
-            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=("0200000001...", None)),
+            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=(TEST_LOCKUP_HEX, None)),
             patch.object(svc, "cooperative_claim", new_callable=AsyncMock, return_value=("claim_txid_abc", None)),
         ):
             result_swap, err = await svc.advance_swap(db_session, swap)
@@ -944,7 +945,7 @@ class TestAdvanceSwap:
                 new_callable=AsyncMock,
                 return_value=("transaction.mempool", {}, None),
             ),
-            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=("0200000001...", None)),
+            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=(TEST_LOCKUP_HEX, None)),
             patch.object(svc, "cooperative_claim", new_callable=AsyncMock, return_value=("claim_txid_xyz", None)),
         ):
             result_swap, err = await svc.advance_swap(db_session, swap)
@@ -989,7 +990,7 @@ class TestAdvanceSwap:
                 new_callable=AsyncMock,
                 return_value=("transaction.confirmed", {}, None),
             ),
-            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=("0200000001...", None)),
+            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=(TEST_LOCKUP_HEX, None)),
             patch.object(svc, "cooperative_claim", new_callable=AsyncMock, return_value=(None, "claim script failed")),
             patch.object(
                 svc, "unilateral_claim", new_callable=AsyncMock, return_value=(None, "unilateral script failed")
@@ -1067,6 +1068,7 @@ class TestCooperativeClaim:
         swap.boltz_refund_public_key_hex = "02" + "ff" * 32
         swap.boltz_swap_tree_json = {"claimLeaf": {}}
         swap.destination_address = "bcrt1qdest"
+        swap.boltz_lockup_address = TEST_LOCKUP_ADDRESS
         return swap
 
     @pytest.mark.asyncio
@@ -1080,7 +1082,7 @@ class TestCooperativeClaim:
             _mock_node_subprocess(returncode=0, stdout='{"txid": "abcdef1234567890"}\n'),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert err is None
         assert txid == "abcdef1234567890"
@@ -1092,7 +1094,7 @@ class TestCooperativeClaim:
 
         with patch("app.services.boltz_service.CLAIM_SCRIPT_PATH") as mock_path:
             mock_path.exists.return_value = False
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "not found" in err
@@ -1108,7 +1110,7 @@ class TestCooperativeClaim:
             _mock_node_subprocess(returncode=1, stderr="Error: invalid preimage"),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "Claim script failed" in err
@@ -1126,7 +1128,7 @@ class TestCooperativeClaim:
             _mock_node_subprocess(communicate_side_effect=_asyncio.TimeoutError()),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "timed out" in err
@@ -1142,7 +1144,7 @@ class TestCooperativeClaim:
             _mock_node_subprocess(returncode=0, stdout="not valid json"),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "invalid JSON" in err
@@ -1158,7 +1160,7 @@ class TestCooperativeClaim:
             _mock_node_subprocess(returncode=0, stdout='{"result": "ok"}\n'),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "no txid" in err
@@ -1177,7 +1179,7 @@ class TestCooperativeClaim:
             ),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.cooperative_claim(swap, "0200000001...")
+            txid, err = await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "Node.js not found" in err
@@ -1368,7 +1370,7 @@ class TestAdvanceSwapAdditional:
                 new_callable=AsyncMock,
                 return_value=("transaction.mempool", {}, None),
             ),
-            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=("0200000001...", None)),
+            patch.object(svc, "get_lockup_transaction", new_callable=AsyncMock, return_value=(TEST_LOCKUP_HEX, None)),
             patch.object(svc, "cooperative_claim", new_callable=AsyncMock, return_value=("claim_txid_abc", None)),
         ):
             result_swap, err = await svc.advance_swap(db_session, swap)
@@ -1742,9 +1744,9 @@ class TestGetLockupTransaction:
     @pytest.mark.asyncio
     async def test_success(self):
         svc = BoltzSwapService()
-        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": "020000..."}, None)):
+        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": TEST_LOCKUP_HEX}, None)):
             tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
-        assert tx_hex == "020000..."
+        assert tx_hex == TEST_LOCKUP_HEX
         assert err is None
 
     @pytest.mark.asyncio
@@ -1956,9 +1958,9 @@ class TestBoltzHelpers:
     @pytest.mark.asyncio
     async def test_get_lockup_transaction_success(self):
         svc = BoltzSwapService()
-        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": "0200000001..."}, None)):
+        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": TEST_LOCKUP_HEX}, None)):
             tx_hex, err = await svc.get_lockup_transaction(_row("swap-123"))
-        assert tx_hex == "0200000001..."
+        assert tx_hex == TEST_LOCKUP_HEX
         assert err is None
 
     @pytest.mark.asyncio
@@ -2219,7 +2221,7 @@ class TestAdvanceSwapConcurrentClaimRace:
                 svc,
                 "get_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("0200000001...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch.object(svc, "cooperative_claim", cooperative_claim_mock),
             patch.object(db_session, "execute", side_effect=_execute_intercept),
@@ -2307,7 +2309,7 @@ class TestRetryCooperativeClaim:
                 svc,
                 "get_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch.object(
                 svc,
@@ -2336,7 +2338,7 @@ class TestRetryCooperativeClaim:
                 svc,
                 "get_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch.object(
                 svc,
@@ -2397,7 +2399,7 @@ class TestRetryUnilateralClaim:
                 svc,
                 "get_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch.object(
                 svc,
@@ -2440,7 +2442,7 @@ class TestRetryUnilateralClaim:
                 svc,
                 "get_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch.object(
                 svc,
@@ -2496,6 +2498,7 @@ class TestUnilateralRefundSubmarine:
 
     def _make_swap(self, *, timeout_block_height=800_000, boltz_claim_pub=_BOLTZ_CLAIM_PUB):
         return BoltzSwap(
+            boltz_lockup_address=TEST_LOCKUP_ADDRESS,
             id=uuid4(),
             api_key_id=uuid4(),
             boltz_swap_id="uni-refund",
@@ -2539,7 +2542,7 @@ class TestUnilateralRefundSubmarine:
                 svc,
                 "get_submarine_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
             self._capturing_subprocess(captured),
@@ -2571,7 +2574,7 @@ class TestUnilateralRefundSubmarine:
                 svc,
                 "get_submarine_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
             self._capturing_subprocess(captured),
@@ -2607,7 +2610,7 @@ class TestUnilateralRefundSubmarine:
                 svc,
                 "get_submarine_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
             self._capturing_subprocess(captured),
@@ -2634,7 +2637,7 @@ class TestUnilateralRefundSubmarine:
                 svc,
                 "get_submarine_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             _mock_node_subprocess(returncode=0, stdout='{"txid": "x"}') as spawn,
         ):
@@ -2688,7 +2691,7 @@ class TestUnilateralRefundSubmarine:
                 svc,
                 "get_submarine_lockup_transaction",
                 new_callable=AsyncMock,
-                return_value=("020000...", None),
+                return_value=(TEST_LOCKUP_HEX, None),
             ),
             patch("app.services.boltz_service.decrypt_field", return_value="aa" * 32),
             _mock_node_subprocess(returncode=0, stdout='{"txid": "refund_txid_abc"}'),
@@ -2711,6 +2714,7 @@ class TestUnilateralClaimSubprocess:
         swap.boltz_refund_public_key_hex = "02" + "ff" * 32
         swap.boltz_swap_tree_json = {"claimLeaf": {}}
         swap.destination_address = "bcrt1qdest"
+        swap.boltz_lockup_address = TEST_LOCKUP_ADDRESS
         return swap
 
     @pytest.mark.asyncio
@@ -2745,7 +2749,7 @@ class TestUnilateralClaimSubprocess:
             ),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.unilateral_claim(swap, "0200000001...")
+            txid, err = await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
 
         assert err is None
         assert txid == "uni_abc"
@@ -2763,7 +2767,7 @@ class TestUnilateralClaimSubprocess:
             _mock_node_subprocess(returncode=1, stderr="script blew up"),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.unilateral_claim(swap, "0200000001...")
+            txid, err = await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "Unilateral claim script failed" in err
@@ -2784,7 +2788,7 @@ class TestUnilateralClaimSubprocess:
             ),
         ):
             mock_path.exists.return_value = False
-            txid, err = await svc.unilateral_claim(swap, "0200000001...")
+            txid, err = await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "Claim script not found" in err
@@ -2808,7 +2812,7 @@ class TestUnilateralClaimSubprocess:
             ),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.unilateral_claim(swap, "0200000001...")
+            txid, err = await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "no txid" in err
@@ -2826,7 +2830,7 @@ class TestUnilateralClaimSubprocess:
             _mock_node_subprocess(communicate_side_effect=_asyncio.TimeoutError()),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.unilateral_claim(swap, "0200000001...")
+            txid, err = await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "timed out" in err
@@ -2845,7 +2849,7 @@ class TestUnilateralClaimSubprocess:
             ),
         ):
             mock_path.exists.return_value = True
-            txid, err = await svc.unilateral_claim(swap, "0200000001...")
+            txid, err = await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
 
         assert txid is None
         assert "Node.js not found" in err
@@ -2912,17 +2916,19 @@ class TestGetSubmarineLockupTransaction:
     @pytest.mark.asyncio
     async def test_success_prefers_hex_key(self):
         svc = BoltzSwapService()
-        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": "0200dead"}, None)):
+        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"hex": TEST_LOCKUP_HEX}, None)):
             tx_hex, err = await svc.get_submarine_lockup_transaction(_row("sub-1"))
-        assert tx_hex == "0200dead"
+        assert tx_hex == TEST_LOCKUP_HEX
         assert err is None
 
     @pytest.mark.asyncio
     async def test_falls_back_to_transaction_hex_key(self):
         svc = BoltzSwapService()
-        with patch.object(svc, "_request", new_callable=AsyncMock, return_value=({"transactionHex": "0200beef"}, None)):
+        with patch.object(
+            svc, "_request", new_callable=AsyncMock, return_value=({"transactionHex": TEST_LOCKUP_HEX}, None)
+        ):
             tx_hex, err = await svc.get_submarine_lockup_transaction(_row("sub-1"))
-        assert tx_hex == "0200beef"
+        assert tx_hex == TEST_LOCKUP_HEX
 
     @pytest.mark.asyncio
     async def test_error_propagated(self):
@@ -2982,6 +2988,7 @@ class TestCooperativeRefundSubmarine:
     def _make_swap(self, **overrides):
         swap = MagicMock()
         swap.boltz_swap_id = "refund-test"
+        swap.boltz_lockup_address = TEST_LOCKUP_ADDRESS
         swap.claim_private_key_hex = "encrypted_refund_key"
         swap.claim_public_key_hex = "02" + "ee" * 32
         swap.boltz_swap_tree_json = {"claimLeaf": {"output": "a9"}}
@@ -3099,7 +3106,7 @@ class TestCooperativeRefundSubmarine:
             txid, err = await svc.cooperative_refund_submarine(
                 swap,
                 "bcrt1qrefund",
-                lockup_tx_hex="0200lockup",
+                lockup_tx_hex=TEST_LOCKUP_HEX,
             )
         assert err is None
         assert txid == "refund_via_status"
@@ -3139,7 +3146,7 @@ class TestCooperativeRefundSubmarine:
             txid, err = await svc.cooperative_refund_submarine(
                 swap,
                 "bcrt1qrefund",
-                lockup_tx_hex="0200lockup",
+                lockup_tx_hex=TEST_LOCKUP_HEX,
                 fee_rate_sat_vb=10_000.0,
             )
         assert err is None
@@ -3164,7 +3171,7 @@ class TestCooperativeRefundSubmarine:
             txid, err = await svc.cooperative_refund_submarine(
                 swap,
                 "bcrt1qrefund",
-                lockup_tx_hex="0200lockup",
+                lockup_tx_hex=TEST_LOCKUP_HEX,
             )
         assert err is None
         assert txid == "refund_txid_abc"
@@ -3183,7 +3190,7 @@ class TestCooperativeRefundSubmarine:
             txid, err = await svc.cooperative_refund_submarine(
                 swap,
                 "bcrt1qrefund",
-                lockup_tx_hex="0200lockup",
+                lockup_tx_hex=TEST_LOCKUP_HEX,
             )
         assert txid is None
         assert "Refund script failed (exit 2)" in err
@@ -3202,7 +3209,7 @@ class TestCooperativeRefundSubmarine:
             txid, err = await svc.cooperative_refund_submarine(
                 swap,
                 "bcrt1qrefund",
-                lockup_tx_hex="0200lockup",
+                lockup_tx_hex=TEST_LOCKUP_HEX,
             )
         assert txid is None
         assert "no txid" in err
@@ -3223,7 +3230,7 @@ class TestCooperativeRefundSubmarine:
             txid, err = await svc.cooperative_refund_submarine(
                 swap,
                 "bcrt1qrefund",
-                lockup_tx_hex="0200lockup",
+                lockup_tx_hex=TEST_LOCKUP_HEX,
             )
         assert txid is None
         assert "timed out" in err
@@ -3255,7 +3262,7 @@ class TestVerifyClaimOutput:
             "app.services.chain.electrum_protocol.address_to_script_pubkey",
             side_effect=ValueError("bad address"),
         ):
-            result = await svc._verify_claim_output(swap, "0200claim")
+            result = await svc._verify_claim_output(swap, TEST_LOCKUP_HEX)
         assert result is None
 
     @pytest.mark.asyncio
@@ -3272,7 +3279,7 @@ class TestVerifyClaimOutput:
                 return_value=None,
             ),
         ):
-            result = await svc._verify_claim_output(swap, "0200claim")
+            result = await svc._verify_claim_output(swap, TEST_LOCKUP_HEX)
         assert result is None
 
     @pytest.mark.asyncio
@@ -3295,7 +3302,7 @@ class TestVerifyClaimOutput:
             ),
             patch("app.services.alert_service.send_alert", alert),
         ):
-            result = await svc._verify_claim_output(swap, "0200claim")
+            result = await svc._verify_claim_output(swap, TEST_LOCKUP_HEX)
         assert result is not None
         assert "claim output validation failed" in result
         assert "output script mismatch" in result

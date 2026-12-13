@@ -30,6 +30,7 @@ from app.services.swap_providers import (
     new_swap_endpoints,
     providers_for_new_swaps,
 )
+from tests.helpers import TEST_LOCKUP_ADDRESS, TEST_LOCKUP_HEX
 
 _A_ONION = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion/v2"
 _B_ONION = "http://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbad.onion/v2"
@@ -375,6 +376,7 @@ async def test_every_call_on_a_swap_goes_to_its_row_provider(monkeypatch, two_pr
     swap.preimage_hex = "x"
     swap.claim_private_key_hex = "y"
     swap.boltz_swap_tree_json = {"claimLeaf": {}}
+    swap.boltz_lockup_address = TEST_LOCKUP_ADDRESS
     swap.timeout_block_height = 100
     swap.boltz_claim_public_key_hex = "02" + "11" * 32
     with (
@@ -386,11 +388,13 @@ async def test_every_call_on_a_swap_goes_to_its_row_provider(monkeypatch, two_pr
     ):
         cpath.exists.return_value = True
         rpath.exists.return_value = True
-        await svc.cooperative_claim(swap, "0200")
-        await svc.unilateral_claim(swap, "0200")
-        await svc.refund_submarine_with_hex(swap, mode="cooperative", refund_address="bcrt1q", lockup_tx_hex="02")
+        await svc.cooperative_claim(swap, TEST_LOCKUP_HEX)
+        await svc.unilateral_claim(swap, TEST_LOCKUP_HEX)
         await svc.refund_submarine_with_hex(
-            swap, mode="unilateral", refund_address="bcrt1q", lockup_tx_hex="02", current_block_height=200
+            swap, mode="cooperative", refund_address="bcrt1q", lockup_tx_hex=TEST_LOCKUP_HEX
+        )
+        await svc.refund_submarine_with_hex(
+            swap, mode="unilateral", refund_address="bcrt1q", lockup_tx_hex=TEST_LOCKUP_HEX, current_block_height=200
         )
     assert captured == ["https://b.test/v2"] * 4
 

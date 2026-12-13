@@ -51,6 +51,25 @@ function rpcOnce(method, params, wallet) {
   });
 }
 
+// The output of a funding tx paying ``script`` (the scripts are told which
+// output to spend, as the wallet tells them the one it validated).
+function voutOf(hex, script) {
+  const tx = bitcoin.Transaction.fromHex(hex);
+  const i = tx.outs.findIndex((o) => o.script.equals(script));
+  if (i < 0) throw new Error('funding tx does not pay the lockup');
+  return { vout: i, value: tx.outs[i].value };
+}
+
+// A funding tx with outputs in this order (the wallet's change last).
+async function fundOrdered(outputs) {
+  const raw = await rpc('createrawtransaction', [[], outputs.map(([addr, sats]) => ({ [addr]: sats / 1e8 }))]);
+  const funded = await rpc('fundrawtransaction', [raw, { changePosition: outputs.length }], 'w');
+  const signed = await rpc('signrawtransactionwithwallet', [funded.hex], 'w');
+  await rpc('sendrawtransaction', [signed.hex]);
+  await rpc('generatetoaddress', [1, await rpc('getnewaddress', [], 'w')]);
+  return signed.hex;
+}
+
 async function fund(outputKey, sats) {
   const addr = bitcoin.payments.p2tr({ pubkey: outputKey, network: net }).address;
   const txid = await rpc('sendtoaddress', [addr, sats / 1e8], 'w');
@@ -71,8 +90,9 @@ async function fund(outputKey, sats) {
 // tx (as Anonymize does) and checks its txid and fee rate.
 function runScript(file, input, handlers, boltzBroadcast = 'ok') {
   return new Promise(async (resolve) => {
-    let broadcastHex = null, broadcastErr = null;
+    let broadcastHex = null, broadcastErr = null, requests = 0;
     const server = http.createServer((rq, rs) => {
+      requests++;
       let body = ''; rq.on('data', (c) => (body += c));
       rq.on('end', async () => {
         const data = JSON.parse(body || '{}');
@@ -127,7 +147,7 @@ function runScript(file, input, handlers, boltzBroadcast = 'ok') {
           } catch (e) { broadcastErr = e.message; }
         }
       }
-      resolve({ code, out: out.trim(), err: err.trim(), broadcastHex, broadcastErr });
+      resolve({ code, out: out.trim(), err: err.trim(), broadcastHex, broadcastErr, requests });
     });
   });
 }
@@ -145,7 +165,11 @@ function boltzCosigner(secp, boltzKeys, keyOrder, tree, getPrevout, ourPub) {
   };
 }
 
-async function claimCase(secp, mode, _keyForm, boltzBroadcast) {
+// keyForm 'decoy' puts a P2WSH output of the (public) tweaked key before the
+// real lockup, which boltz-core's detectSwap would pick; the script is given
+// the real vout and must spend it. 'decoy-wrong' gives it the decoy's vout:
+// the script must refuse before any request (the harness checks requests).
+async function claimCase(secp, mode, keyForm, boltzBroadcast) {
   const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
   const preimage = crypto.randomBytes(32);
   const height = await rpc('getblockcount');
@@ -153,17 +177,33 @@ async function claimCase(secp, mode, _keyForm, boltzBroadcast) {
   const order = [boltz.publicKey, ours.publicKey];
   const outKey = TaprootUtils.tweakMusig(new Musig(secp, boltz, crypto.randomBytes(32), order), tree.tree);
   const value = 200000;
-  const lockupHex = await fund(outKey, value);
   const script = bitcoin.payments.p2tr({ pubkey: outKey }).output;
+  let lockupHex;
+  if (keyForm === 'decoy' || keyForm === 'decoy-wrong') {
+    const decoy = bitcoin.payments.p2wsh({ hash: crypto.createHash('sha256').update(outKey).digest(), network: net }).address;
+    const lockupAddr = bitcoin.payments.p2tr({ pubkey: outKey, network: net }).address;
+    lockupHex = await fundOrdered([[decoy, 1000], [lockupAddr, value]]);
+  } else {
+    lockupHex = await fund(outKey, value);
+  }
+  const real = voutOf(lockupHex, script);
+  const lockupVout = keyForm === 'decoy-wrong' ? 0 : real.vout;
+  const lockupValue = keyForm === 'decoy-wrong' ? 1000 : real.value;
   const dest = await rpc('getnewaddress', ['', 'bech32m'], 'w');
-  return runScript('boltz_claim.js', {
+  const r = await runScript('boltz_claim.js', {
     swapId: 's', mode, network: 'regtest', preimage: preimage.toString('hex'),
     claimPrivateKey: ours.privateKey.toString('hex'), refundPublicKey: boltz.publicKey.toString('hex'),
-    swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, destinationAddress: dest, emitTxHexStdout: true,
+    swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, lockupVout, lockupValue,
+    destinationAddress: dest, emitTxHexStdout: true,
   }, [['/claim', (d) => {
     if (d.preimage !== preimage.toString('hex')) throw new Error('bad preimage');
     return boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)(d);
   }]], boltzBroadcast);
+  if (keyForm === 'decoy' && r.broadcastHex) {
+    const spent = bitcoin.Transaction.fromHex(r.broadcastHex).ins[0].index;
+    if (spent !== real.vout) r.broadcastErr = `claim spent vout ${spent}, not the real lockup ${real.vout}`;
+  }
+  return r;
 }
 
 // keyForm 'xonly' passes Boltz's claim key as 32 bytes, as boltz_service
@@ -181,12 +221,13 @@ async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = '
   const value = 200000;
   const lockupHex = await fund(outKey, value);
   const script = bitcoin.payments.p2tr({ pubkey: outKey }).output;
+  const { vout: lockupVout, value: lockupValue } = voutOf(lockupHex, script);
   const dest = await rpc('getnewaddress', ['', 'bech32m'], 'w');
   return runScript('submarine_refund.js', {
     swapId: 's', mode, network: 'regtest', refundPrivateKey: ours.privateKey.toString('hex'),
     refundPublicKey: ours.publicKey.toString('hex'),
     claimPublicKey: (keyForm === 'xonly' ? boltz.publicKey.subarray(1) : boltz.publicKey).toString('hex'),
-    swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, refundAddress: dest,
+    swapTree: SwapTreeSerializer.serializeSwapTree(tree), lockupTxHex: lockupHex, lockupVout, lockupValue, refundAddress: dest,
     timeoutBlockHeight: timeout, currentBlockHeight: await rpc('getblockcount'), emitTxHexStdout: true,
   }, [['/refund', boltzCosigner(secp, boltz, order, tree, () => ({ script, value }), ours.publicKey)]], boltzBroadcast);
 }
@@ -208,9 +249,16 @@ async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = '
     ['claim-sign-only', claimCase, 'cooperative', undefined, 'none'],
     ['claim-sign-only', claimCase, 'unilateral', undefined, 'none'],
     ['refund-sign-only', refundCase, 'cooperative', 'compressed', 'none'],
-    ['refund-sign-only', refundCase, 'unilateral', 'xonly', 'none']]) {
+    ['refund-sign-only', refundCase, 'unilateral', 'xonly', 'none'],
+    ['claim-decoy-first', claimCase, 'cooperative', 'decoy'],
+    ['claim-decoy-first', claimCase, 'unilateral', 'decoy'],
+    ['claim-decoy-vout-refused', claimCase, 'cooperative', 'decoy-wrong'],
+    ['claim-decoy-vout-refused', claimCase, 'unilateral', 'decoy-wrong']]) {
     const r = await fn(secp, mode, keyForm, boltzBroadcast);
-    const ok = r.code === 0 && r.broadcastHex && !r.broadcastErr;
+    const ok = keyForm === 'decoy-wrong'
+      // Refused before any request: no preimage sent, nothing broadcast.
+      ? r.code !== 0 && r.requests === 0 && !r.broadcastHex && /not the swap's Taproot output/.test(r.err)
+      : r.code === 0 && r.broadcastHex && !r.broadcastErr;
     if (!ok) failed++;
     const v = r.broadcastHex ? bitcoin.Transaction.fromHex(r.broadcastHex) : null;
     console.log(`${ok ? 'PASS' : 'FAIL'} ${name}/${mode}: exit=${r.code}` +
