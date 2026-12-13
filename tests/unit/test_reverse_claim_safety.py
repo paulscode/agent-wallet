@@ -1350,3 +1350,40 @@ async def test_a_failed_script_path_claim_does_not_record_unverified_lockup(db_s
         swap, err = await svc.advance_swap(db_session, swap)
     assert node.modes == ["unilateral"]
     assert swap.claim_txid is None and swap.lockup_txid is None
+
+
+def _tx_two_outputs(prev_txid_hex: str, outputs: list[tuple[int, str]]) -> str:
+    out = (
+        "02000000"
+        + "01"
+        + bytes.fromhex(prev_txid_hex)[::-1].hex()
+        + "00000000"
+        + "00"
+        + "fdffffff"
+        + f"{len(outputs):02x}"
+    )
+    for value, spk in outputs:
+        out += value.to_bytes(8, "little").hex() + f"{len(spk) // 2:02x}" + spk
+    return out + "00000000"
+
+
+async def test_a_refund_paying_us_dust_is_not_taken_for_our_claim(db_session, chain, monkeypatch):
+    """The provider's refund replaces our unconfirmed claim and adds 546 sats
+    to our address: it spends the lockup outpoint and pays our destination,
+    but it is not our claim. The provider kept the payment (alert), the swap
+    is not completed."""
+    dust_refund = _tx_two_outputs(LOCKUP_TXID, [(97_000, "51"), (546, DEST_SPK)])
+    dust_txid = compute_txid_from_hex(dust_refund)
+    chain.txs[dust_txid] = dust_refund
+    chain.lockup_spent_by(dust_txid)
+    chain.confs[dust_txid] = 5
+    _lnd(monkeypatch, "SUCCEEDED")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _claimed(claim_txid=OUR_CLAIM_TXID))
+    svc = _service(tip=TIMEOUT + 2, provider_status="transaction.refunded")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == SwapStatus.FAILED
+    assert swap.error_message.startswith(PROVIDER_KEPT_PAYMENT_MARK)
+    assert swap.claim_txid != dust_txid
+    alert.assert_awaited_once()

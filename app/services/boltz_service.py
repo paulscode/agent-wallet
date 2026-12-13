@@ -463,6 +463,52 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+def _output_value(tx_hex: Optional[str], vout: Optional[int]) -> Optional[int]:
+    """Value in sats of output ``vout`` of ``tx_hex``, or ``None``."""
+    if not tx_hex or vout is None:
+        return None
+    try:
+        from app.services.boltz_lockup_verify import tx_outputs
+
+        return int(tx_outputs(tx_hex)[vout][0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# A claim pays the lockup value less its miner fee; the fee is far below this.
+_CLAIM_FEE_BAND_SATS = 25_000
+
+
+def _is_claim_shaped(
+    tx_hex: str,
+    dest_spk: str,
+    outpoint: tuple[str, int],
+    lockup_value: Optional[int],
+    swap: BoltzSwap,
+) -> bool:
+    """Whether ``tx_hex`` has the shape of our claim of ``outpoint``: that
+    outpoint as its single input, a single output to ``dest_spk`` worth
+    the lockup value (else the agreed on-chain amount) less at most
+    ``_CLAIM_FEE_BAND_SATS``."""
+    from app.services.anonymize.cooperative_claim import (
+        ClaimTxValidationError,
+        validate_cooperative_claim_tx,
+    )
+
+    value = lockup_value or int(swap.onchain_amount_sats or 0)
+    band = (max(1, value - _CLAIM_FEE_BAND_SATS), value) if value > 0 else (1, 21_000_000 * 100_000_000)
+    try:
+        validate_cooperative_claim_tx(
+            tx_hex=tx_hex,
+            expected_output_script_hex=dest_spk,
+            expected_output_band_sat=band,
+            expected_input_outpoint=outpoint,
+        )
+    except ClaimTxValidationError:
+        return False
+    return True
+
+
 def _record_missing_lockup_txid(swap: BoltzSwap, lockup_hex: Optional[str]) -> None:
     """Record the lockup's txid from the hex about to be claimed, when the
     swap has none: ``_claimed_tick`` rechecks (and re-makes a vanished)
@@ -2872,17 +2918,25 @@ class BoltzSwapService:
         from app.services.mempool_fee_service import mempool_fee_service
 
         errors: list[str] = []
-        vout, _lhex, verr = await self._lockup_outpoint(swap)
+        vout, lockup_hex, verr = await self._lockup_outpoint(swap)
         if vout is None:
             errors.append(str(verr))
+        lockup_value = _output_value(lockup_hex, vout)
 
         def _spends_lockup(hex_: str) -> tuple[bool, bool]:
+            """``(spends the lockup, is our claim)``. With the outpoint
+            known, "ours" means shaped like the claims we build: the lockup
+            outpoint as its only input and one output to our destination
+            worth the lockup less a bounded fee. A transaction that only adds
+            an output to our address (the provider's refund paying us dust)
+            is not our claim."""
             inputs, scripts = _tx_inputs_and_output_scripts(hex_)
-            if vout is not None:
-                spends = (lockup_txid, vout) in inputs
-            else:
-                spends = any(t == lockup_txid for t, _v in inputs)
-            return spends, dest_spk in scripts
+            if vout is None:
+                return any(t == lockup_txid for t, _v in inputs), dest_spk in scripts
+            spends = (lockup_txid, vout) in inputs
+            if not spends:
+                return False, False
+            return True, _is_claim_shaped(hex_, dest_spk, (lockup_txid, vout), lockup_value, swap)
 
         if vout is not None:
             out, oerr = await mempool_fee_service.get_outspend(lockup_txid, vout, swap.boltz_lockup_address)

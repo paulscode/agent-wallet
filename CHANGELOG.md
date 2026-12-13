@@ -309,6 +309,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one check across tabs and waits for it at most 10 seconds, showing the
   last result meanwhile; the check carries on and the next look shows it.
 - **Rare claim cases closed:**
+  - a transaction that spends the lockup and pays your address only a
+    little (the service's refund with a dust output to you) is no longer
+    taken for your claim: only a claim shaped like the wallet's own counts,
+    so such a swap ends with the alert that the service kept the payment,
+    not as complete;
   - when the lockup output cannot be found, a transaction that only
     spends something of the lockup transaction and pays your address is
     no longer taken for your claim;

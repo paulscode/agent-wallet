@@ -148,8 +148,11 @@ The default bins are 100,000, 250,000, 500,000, 1,000,000 and
 2,000,000 sats (`ANONYMIZE_AMOUNT_BINS_SAT`; 50,000 and 5,000,000 were
 dropped). A bin is offered only when the enabled operators' live limits
 fit it: a Lightning source needs one reverse operator that takes the
-bin, an on-chain source needs a submarine operator and a reverse
-operator that both take it. `GET /dashboard/api/anonymize/policy`
+bin; an on-chain source needs two different operators that can each
+take either leg, so which of them gets the reverse leg (and sees the
+destination) is random. Without live limits cached for an operator,
+only bins inside the default range count for it; the quote endpoint
+applies the same rule to a typed amount or an API call. `GET /dashboard/api/anonymize/policy`
 returns `amount_bins_sat` (bins usable by Lightning sources) and
 `onchain_amount_bins_sat` (bins usable by on-chain sources); the
 wizard's amount chips follow the source you pick.

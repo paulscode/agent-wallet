@@ -52,7 +52,7 @@ The wallet's other defenses don't go away. With a single operator configured, th
 | Inter-leg delay 6–48 h | The two legs are separated by a randomized multi-hour gap, weakening timing correlation. |
 | Priv-channel hop | Lightning-side traffic routes through a fresh throwaway private channel, hiding your primary Lightning node identity from the operator. |
 | MPP fragmentation | Lightning payments split across paths weaken any "this LN node paid me" signal. |
-| Multi-output sessions | Lets you split a single source into N outputs with independent timing; breaks the 1:1 input:output relationship. |
+| Multi-output sessions (not available in 0.5.0) | Would split a single source into N outputs with independent timing, breaking the 1:1 input:output relationship. Turned off until decorrelated exits ship. |
 
 So a single-operator session with all of the above enabled is meaningfully better than no mixing — an attacker has to actively correlate amounts, timings, and destination addresses against the operator's own volume to break the link. The operator has the data to do this; the wallet's job is to make the work hard and the link probabilistic.
 
