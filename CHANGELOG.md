@@ -309,8 +309,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     mempool while the lockup is confirmed and unspent, or whose lockup a
     reorg replaced with another lockup at the same address, is made again
     by the script path, on the lockup the chain backend shows. With an
-    Electrum backend, the check of what spent a lockup never falls back
-    to the public mempool API (which would show it the lockup).
+    Electrum backend, these checks (the lockup, its address, what spent
+    it, a claim's confirmations) never fall back to the mempool HTTP API,
+    which may be public, and the destination address is never asked of
+    that API at all.
+  - A lockup transaction that pays the lockup address in more than one
+    output is not claimed: the claim spends one output (the first), and
+    the amount check could pass on another, so the preimage would go for
+    the smaller one. The preimage is not sent, the swap says it needs
+    review and a `swap_needs_review` alert goes out once; the payment then
+    comes back at its timeout. (Once LND shows the payment succeeded, the
+    preimage is out anyway, and the first output is still claimed.)
+    Anonymize refuses such a lockup too, and checks the amount on the one
+    output.
+  - When the service fails or expires a swap before the wallet saw its
+    lockup, the swap fails only once LND shows the payment failed back
+    (or was never made); while it is pending the wallet waits, and a
+    payment that went through is handled like the refund case below.
   - "Refunded" from the service, and "failed" or "expired" for a swap
     whose lockup the wallet saw, are checked against your LND (the
     payment by its hash): failed means your payment came back, and the

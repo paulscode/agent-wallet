@@ -262,8 +262,8 @@ def tx_outputs(tx_hex: str) -> list[tuple[int, str]]:
 
 
 def check_lockup_pays(tx_hex: str, *, lockup_address: str, min_amount_sats: int, network: str) -> str | None:
-    """``None`` when ``tx_hex`` pays ``lockup_address`` at least
-    ``min_amount_sats`` in one output; otherwise why not.
+    """``None`` when ``tx_hex`` pays ``lockup_address`` in exactly one
+    output, of at least ``min_amount_sats``; otherwise why not.
 
     Run before a cooperative claim: that claim hands the swap operator our
     preimage, which lets it settle our Lightning payment, so the coins it
@@ -283,6 +283,13 @@ def check_lockup_pays(tx_hex: str, *, lockup_address: str, min_amount_sats: int,
     paid = [value for value, spk in outputs if spk == expected]
     if not paid:
         return "lockup transaction does not pay the swap's lockup address"
-    if max(paid) < int(min_amount_sats):
-        return f"lockup pays {max(paid)} sats, less than the {int(min_amount_sats)} sats agreed"
+    if len(paid) > 1:
+        # The claim spends one output (the first); checking another would
+        # let the preimage go for the smaller one.
+        return (
+            f"lockup transaction pays the swap's lockup address in {len(paid)} outputs; the claim "
+            "would take only one, so it is not claimed"
+        )
+    if paid[0] < int(min_amount_sats):
+        return f"lockup pays {paid[0]} sats, less than the {int(min_amount_sats)} sats agreed"
     return None

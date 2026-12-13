@@ -110,6 +110,7 @@ class _Chain:
         self.confs: dict[str, int] = {}
         self.down = False
         self.outspend_down = False
+        self.queried: list[str] = []
 
     def lockup_spent_by(self, txid: str) -> None:
         self.utxos.pop(LOCKUP_ADDR, None)
@@ -132,6 +133,7 @@ class _Chain:
         self.utxos[LOCKUP_ADDR] = [{"txid": LOCKUP_TXID, "vout": 0, "value_sats": value, "confirmed": confirmed}]
 
     async def get_address_utxos(self, address: str):
+        self.queried.append(address)
         if self.down:
             return None, "electrum down"
         return list(self.utxos.get(address, [])), None
@@ -172,6 +174,7 @@ def chain(monkeypatch):
     svc.optional_verify_tx = fake.optional_verify_tx
     svc.optional_confirmations = AsyncMock(return_value=None)
     monkeypatch.setattr("app.services.mempool_fee_service.mempool_fee_service", svc)
+    fake.svc = svc  # type: ignore[attr-defined]
     return fake
 
 
@@ -858,3 +861,143 @@ async def test_the_electrum_outspend_never_falls_back_to_public_http(monkeypatch
     out, err = await svc.get_outspend(LOCKUP_TXID, 0, LOCKUP_ADDR)
     assert out is None and "history fetch failed" in err
     http.assert_not_called()
+
+
+# ── lockups paying the address twice, early provider endings, privacy ─
+
+
+def _tx_outputs(prev_txid_hex: str, outputs: list[tuple[int, str]]) -> str:
+    body = "".join(v.to_bytes(8, "little").hex() + f"{len(spk) // 2:02x}" + spk for v, spk in outputs)
+    return (
+        "02000000"
+        + "01"
+        + bytes.fromhex(prev_txid_hex)[::-1].hex()
+        + "00000000"
+        + "00"
+        + "fdffffff"
+        + f"{len(outputs):02x}"
+        + body
+        + "00000000"
+    )
+
+
+SPLIT_HEX = _tx_outputs("44" * 32, [(20_000, LOCKUP_SPK), (99_000, LOCKUP_SPK)])
+SPLIT_TXID = compute_txid_from_hex(SPLIT_HEX)
+
+
+def _split_lockup(chain) -> None:
+    chain.txs[SPLIT_TXID] = SPLIT_HEX
+    chain.utxos[LOCKUP_ADDR] = [
+        {"txid": SPLIT_TXID, "vout": 0, "value_sats": 20_000, "confirmed": True},
+        {"txid": SPLIT_TXID, "vout": 1, "value_sats": 99_000, "confirmed": True},
+    ]
+
+
+async def test_a_lockup_paying_the_address_twice_is_not_claimed(db_session, chain, monkeypatch):
+    """vout0 holds 20,000 and vout1 the full 99,000: the claim would take
+    vout0, so the preimage is not sent, and the swap is flagged once."""
+    _split_lockup(chain)
+    _lnd(monkeypatch, "IN_FLIGHT")
+    alert = AsyncMock()
+    monkeypatch.setattr("app.services.alert_service.send_alert", alert)
+    swap = await _persist(db_session, _swap())
+    svc = _service(tip=TIMEOUT - 100)
+    svc.get_lockup_transaction = AsyncMock(return_value=(SPLIT_HEX, None))  # type: ignore[method-assign]
+    node = _Node((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+        swap, err = await svc.advance_swap(db_session, swap)
+        txid, retry_err = await svc.retry_unilateral_claim(db_session, swap)
+    assert node.modes == [] and txid is None
+    assert "more than once" in err and "more than once" in retry_err
+    assert not any(e.get("event") == "cooperative_claim_sent" for e in swap.status_history)
+    assert alert.await_count == 1 and alert.await_args.args[0] == "swap_needs_review"
+
+
+async def test_the_amount_is_checked_on_the_output_the_claim_spends(db_session, chain):
+    """One output to the lockup address: that output (by vout) must hold the
+    full amount, not another UTXO of the same transaction."""
+    tx = _tx_outputs("55" * 32, [(99_000, LOCKUP_SPK), (5_000, "51")])
+    txid = compute_txid_from_hex(tx)
+    chain.utxos[LOCKUP_ADDR] = [{"txid": txid, "vout": 1, "value_sats": 99_000, "confirmed": True}]
+    problem = await _service(tip=1)._reverse_lockup_problem(_swap(), tx)
+    assert problem and "no unspent lockup" in problem
+    chain.utxos[LOCKUP_ADDR] = [{"txid": txid, "vout": 0, "value_sats": 99_000, "confirmed": True}]
+    assert await _service(tip=1)._reverse_lockup_problem(_swap(), tx) is None
+
+
+async def test_anonymize_refuses_a_lockup_paying_the_address_twice():
+    from types import SimpleNamespace
+
+    from app.services.anonymize.hop_dispatcher import _lockup_ready_for_claim
+    from app.services.boltz_lockup_verify import check_lockup_pays
+
+    problem = check_lockup_pays(SPLIT_HEX, lockup_address=LOCKUP_ADDR, min_amount_sats=99_000, network="regtest")
+    assert problem and "2 outputs" in problem
+    single = _tx_outputs("66" * 32, [(99_000, LOCKUP_SPK)])
+    assert check_lockup_pays(single, lockup_address=LOCKUP_ADDR, min_amount_sats=99_000, network="regtest") is None
+    swap = SimpleNamespace(boltz_lockup_address=LOCKUP_ADDR, onchain_amount_sats=99_000, timeout_block_height=TIMEOUT)
+    assert "2 outputs" in (await _lockup_ready_for_claim(swap, SPLIT_HEX) or "")
+
+
+@pytest.mark.parametrize(
+    ("payment", "status", "kept"),
+    [
+        ("IN_FLIGHT", SwapStatus.INVOICE_PAID, False),
+        ("FAILED", SwapStatus.FAILED, False),
+        ("NOT_INITIATED", SwapStatus.FAILED, False),
+        ("SUCCEEDED", SwapStatus.FAILED, True),
+    ],
+)
+async def test_an_early_provider_ending_waits_for_lnd(db_session, chain, monkeypatch, payment, status, kept):
+    """swap.expired before we saw the lockup: FAILED only once our payment is
+    back; paid, the lockup decides (here, the provider's refund spent it)."""
+    chain.lockup_spent_by(REFUND_TXID)
+    _lnd(monkeypatch, payment)
+    monkeypatch.setattr("app.services.alert_service.send_alert", AsyncMock())
+    swap = await _persist(db_session, _swap(status=SwapStatus.INVOICE_PAID))
+    svc = _service(tip=TIMEOUT + 1, provider_status="swap.expired")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert swap.status == status
+    assert (swap.error_message or "").startswith(PROVIDER_KEPT_PAYMENT_MARK) is kept
+
+
+async def test_the_destination_is_never_asked_of_an_http_only_backend(db_session, chain, monkeypatch):
+    chain.svc._electrum = None
+    chain.outspend_down = True
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _swap(lockup_txid=LOCKUP_TXID))
+    svc = _service(tip=TIMEOUT - 100, provider_status="invoice.settled")
+    swap, err = await svc.advance_swap(db_session, swap)
+    assert DEST not in chain.queried and err
+
+
+async def test_claim_checks_do_not_fall_back_to_public_http(monkeypatch):
+    from app.services.mempool_fee_service import MempoolFeeService, no_public_fallback
+
+    svc = MempoolFeeService.__new__(MempoolFeeService)
+    electrum = MagicMock()
+    electrum.get_address_utxos = AsyncMock(return_value=(None, "electrum: timeout"))
+    svc._electrum = electrum
+    svc._mode = "auto"
+    http = AsyncMock(return_value=([], None))
+    monkeypatch.setattr("app.services.chain.mempool_http.MempoolHttpBackend.get_address_utxos", http)
+    with no_public_fallback():
+        assert await svc.get_address_utxos(LOCKUP_ADDR) == (None, "electrum: timeout")
+    http.assert_not_called()
+    assert await svc.get_address_utxos(LOCKUP_ADDR) == ([], None)  # elsewhere the fallback stays
+    http.assert_awaited_once()
+
+    # advance_swap runs inside it.
+    seen = []
+
+    async def _status(_swap):
+        from app.services.mempool_fee_service import _NO_PUBLIC_FALLBACK
+
+        seen.append(_NO_PUBLIC_FALLBACK.get())
+        return None, None, "down"
+
+    boltz = BoltzSwapService()
+    boltz.get_swap_status_from_boltz = _status  # type: ignore[method-assign]
+    await boltz.advance_swap(MagicMock(), _swap(status=SwapStatus.INVOICE_PAID))
+    assert seen == [True]

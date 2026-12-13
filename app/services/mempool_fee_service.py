@@ -30,6 +30,9 @@ inherited HTTP implementation on error.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 from app.core.config import settings
@@ -50,6 +53,28 @@ __all__ = [
     "MempoolFeeService",
     "mempool_fee_service",
 ]
+
+
+# Inside ``no_public_fallback()``, these lookups go to Electrum only when it
+# is configured: a failure is returned instead of falling back to the HTTP
+# backend, which may be a public explorer. Swap claim checks run inside it,
+# so a lockup, its address or a claim is never shown to a third party just
+# because Electrum hiccuped.
+_NO_PUBLIC_FALLBACK: ContextVar[bool] = ContextVar("chain_no_public_fallback", default=False)
+_PRIVATE_METHODS = frozenset(
+    {"get_address_utxos", "get_transaction_hex", "get_transaction", "get_transaction_confirmations", "get_outspend"}
+)
+
+
+@contextmanager
+def no_public_fallback() -> Iterator[None]:
+    """Address and transaction lookups in this context never fall back from
+    Electrum to the HTTP backend."""
+    token = _NO_PUBLIC_FALLBACK.set(True)
+    try:
+        yield
+    finally:
+        _NO_PUBLIC_FALLBACK.reset(token)
 
 
 class MempoolFeeService(MempoolHttpBackend):
@@ -181,6 +206,8 @@ class MempoolFeeService(MempoolHttpBackend):
                 return data, None
             if self._mode == "electrum":
                 # Strict mode: no fallback.
+                return None, error
+            if _NO_PUBLIC_FALLBACK.get() and method_name in _PRIVATE_METHODS:
                 return None, error
             logger.info(
                 "chain: electrum %s failed (%s) — falling back to mempool HTTP",

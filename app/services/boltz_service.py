@@ -27,9 +27,10 @@ import os
 import secrets
 import shutil
 import subprocess
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, ParamSpec, TypeVar
 from urllib.parse import quote
 from uuid import UUID
 
@@ -99,6 +100,13 @@ _PAIR_INFO_FAILURE_TTL_S = 60.0
 # an error, since a provider holding our preimage could replace (RBF) an
 # unconfirmed lockup after settling our payment.
 _LOCKUP_UNCONFIRMED = "waiting for the lockup to confirm"
+
+# Prefix of a ``_reverse_lockup_problem`` result for a lockup transaction
+# with more than one output to the lockup address. The claim script spends
+# the first; the amount check could pass on another, so a claim would show
+# the preimage for the smaller one while the rest went back to the provider
+# at the timeout. Refused, with an alert.
+_LOCKUP_AMBIGUOUS = "the lockup transaction pays the lockup address more than once"
 
 
 # In ``_create_reverse_swap_at``'s refusal of a created swap that costs more
@@ -446,6 +454,38 @@ def _tx_inputs_and_output_scripts(tx_hex: str) -> tuple[set[tuple[str, int]], li
         return inputs, scripts
     except (ValueError, IndexError):
         return set(), []
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _private_chain_lookups(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Run a claim-safety entry point with Electrum-only address and
+    transaction lookups (see ``mempool_fee_service.no_public_fallback``)."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        from app.services.mempool_fee_service import no_public_fallback
+
+        with no_public_fallback():
+            return await fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _lockup_vouts(tx_hex: str, address: str) -> list[int]:
+    """Indices of the outputs of ``tx_hex`` that pay ``address``. Raises
+    ``ValueError`` when the address does not parse."""
+    from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+    try:
+        spk = address_to_script_pubkey(address, settings.bitcoin_network).hex().lower()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"the lockup address does not parse: {exc}") from exc
+    _inputs, scripts = _tx_inputs_and_output_scripts(tx_hex)
+    return [i for i, script in enumerate(scripts) if script == spk]
 
 
 # Fewest blocks before the timeout at which the wallet still makes a first
@@ -1819,6 +1859,7 @@ class BoltzSwapService:
             publish_via_lnd=publish_via_lnd and broadcast,
         )
 
+    @_private_chain_lookups
     async def retry_cooperative_claim(
         self,
         db: AsyncSession,
@@ -1864,6 +1905,7 @@ class BoltzSwapService:
             await db.commit()
         return None, err or "the claim waits for the lockup to confirm"
 
+    @_private_chain_lookups
     async def retry_unilateral_claim(
         self,
         db: AsyncSession,
@@ -2076,10 +2118,28 @@ class BoltzSwapService:
                 txid = compute_txid_from_hex(lockup_hex)
             except Exception as exc:  # noqa: BLE001
                 return f"lockup transaction does not parse: {exc}"
+        vout: Optional[int] = None
+        if lockup_hex:
+            # The claim script spends the first output paying the lockup
+            # address: the checks below are on that output alone.
+            try:
+                vouts = _lockup_vouts(lockup_hex, address)
+            except ValueError as exc:
+                return str(exc)
+            if not vouts:
+                return "the lockup transaction does not pay the swap's lockup address"
+            if len(vouts) > 1 and require_full_amount:
+                return (
+                    f"{_LOCKUP_AMBIGUOUS} ({len(vouts)} outputs); the claim would take only the first, so "
+                    "the wallet does not claim it"
+                )
+            vout = vouts[0]
         expected = max(1, int(swap.onchain_amount_sats or 0)) if require_full_amount else 1
         unconfirmed = False
         for utxo in utxos:
             if txid is not None and str(utxo.get("txid") or "") != txid:
+                continue
+            if vout is not None and utxo.get("vout") is not None and int(utxo["vout"]) != vout:
                 continue
             if int(utxo.get("value_sats") or 0) >= expected:
                 if not require_confirmed or utxo.get("confirmed") is True:
@@ -2532,9 +2592,12 @@ class BoltzSwapService:
         except Exception as exc:  # noqa: BLE001
             return None, None, f"the lockup address does not parse: {exc}"
         _inputs, scripts = _tx_inputs_and_output_scripts(hex_)
-        if spk not in scripts:
+        vouts = [i for i, script in enumerate(scripts) if script == spk]
+        if not vouts:
             return None, None, f"lockup transaction {lockup_txid} does not pay the lockup address"
-        return scripts.index(spk), hex_, None
+        if len(vouts) > 1:
+            return None, None, f"{_LOCKUP_AMBIGUOUS} ({lockup_txid})"
+        return vouts[0], hex_, None
 
     async def _lockup_spender(self, swap: BoltzSwap) -> tuple[str, Optional[str], Optional[str]]:
         """``("unspent" | "spent" | "unknown", spender txid, error)`` for the
@@ -2709,12 +2772,16 @@ class BoltzSwapService:
             outpoint: Any = wu.get("outpoint") or {}
             if wu.get("address") == swap.destination_address and outpoint.get("txid_str"):
                 candidates.append(str(outpoint["txid_str"]).lower())
-        chain_utxos, chain_err = await mempool_fee_service.get_address_utxos(swap.destination_address)
-        if chain_err is not None:
-            errors.append(f"destination address: {chain_err}")
-        for cu in chain_utxos or []:
-            if cu.get("txid"):
-                candidates.append(str(cu["txid"]).lower())
+        # The destination address goes only to Electrum (a backend of the
+        # user's own); never to the HTTP backend, which may be a public
+        # explorer that would then see where the swap paid out.
+        if getattr(mempool_fee_service, "_electrum", None) is not None:
+            chain_utxos, chain_err = await mempool_fee_service.get_address_utxos(swap.destination_address)
+            if chain_err is not None:
+                errors.append(f"destination address: {chain_err}")
+            for cu in chain_utxos or []:
+                if cu.get("txid"):
+                    candidates.append(str(cu["txid"]).lower())
         seen: set[str] = set()
         for txid in candidates:
             if txid in seen or txid == lockup_txid:
@@ -2835,6 +2902,31 @@ class BoltzSwapService:
                 return ferr
             return await self._resolve_spent_lockup(swap, ended=ended)
         return await self._reclaim_vanished(db, swap, None)
+
+    async def _alert_ambiguous_lockup(self, swap: BoltzSwap, problem: str) -> None:
+        """Once per swap: record and alert a lockup transaction that pays
+        the lockup address more than once (the swap stays unclaimed, and
+        our payment fails back at its timeout)."""
+        if any(isinstance(e, dict) and e.get("event") == "lockup_ambiguous" for e in swap.status_history or []):
+            return
+        history = list(swap.status_history or [])
+        history.append({"event": "lockup_ambiguous", "timestamp": _utc_now().isoformat()})
+        swap.status_history = history
+        swap.error_message = (
+            f"{SWAP_NEEDS_REVIEW_MARK} {problem}. The preimage was not sent; if the swap service does not "
+            "lock up again in a single output, your Lightning payment comes back at its timeout."
+        )
+        logger.error("Swap %s: %s", swap.boltz_swap_id, problem)
+        try:
+            from app.services.alert_service import send_alert
+
+            await send_alert(
+                "swap_needs_review",
+                f"Swap {swap.boltz_swap_id}: {problem}",
+                details={"swap_id": swap.boltz_swap_id, "provider_id": swap.provider_id},
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("ambiguous-lockup alert emit failed", exc_info=True)
 
     async def _claimed_tick(self, db: AsyncSession, swap: BoltzSwap) -> Optional[str]:
         """A CLAIMED swap: COMPLETED once our claim has
@@ -3116,6 +3208,8 @@ class BoltzSwapService:
             logger.info("Swap %s: %s", swap.boltz_swap_id, lockup_problem)
             await db.commit()
             return swap, None
+        if lockup_problem and lockup_problem.startswith(_LOCKUP_AMBIGUOUS):
+            await self._alert_ambiguous_lockup(swap, lockup_problem)
         if lockup_problem:
             logger.warning("Swap %s: not claiming yet: %s", swap.boltz_swap_id, lockup_problem)
             await db.commit()
@@ -3237,6 +3331,7 @@ class BoltzSwapService:
             await db.commit()
         return existing
 
+    @_private_chain_lookups
     async def advance_swap(
         self,
         db: AsyncSession,
@@ -3293,6 +3388,34 @@ class BoltzSwapService:
             ended_err = await self._provider_refunded(db, swap, ended=boltz_status)
             await db.commit()
             return swap, ended_err
+
+        # The provider ended a swap before we saw its lockup: our LND says
+        # whether our payment is back (then the swap failed) or still out.
+        if boltz_status in ("invoice.expired", "swap.expired", "transaction.failed") and swap.status in (
+            SwapStatus.CREATED,
+            SwapStatus.PAYING_INVOICE,
+            SwapStatus.INVOICE_PAID,
+        ):
+            from app.core.bolt11 import payment_hash_from_bolt11
+
+            has_hash = bool(
+                swap.lnd_payment_hash or (payment_hash_from_bolt11(swap.boltz_invoice) if swap.boltz_invoice else None)
+            )
+            payment, perr = await self._our_payment_status(swap) if has_hash else ("NOT_INITIATED", None)
+            if payment == "SUCCEEDED":
+                # Paid: the provider has been paid, so the lockup decides.
+                ended_err = await self._provider_refunded(db, swap, ended=boltz_status)
+                await db.commit()
+                return swap, ended_err
+            if payment not in ("FAILED", "NOT_INITIATED"):
+                swap.error_message = (
+                    f"The swap service ended the swap ({boltz_status}). Your Lightning payment is still "
+                    "pending"
+                    + ("" if payment else " or LND could not be asked")
+                    + "; the wallet waits for it to come back."
+                )
+                await db.commit()
+                return swap, perr
 
         # Terminal failure states
         if boltz_status in ("invoice.expired", "swap.expired", "transaction.failed"):

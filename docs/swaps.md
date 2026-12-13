@@ -288,8 +288,17 @@ made again by the script path. With no record of the lockup, only an
 output of at least the swap's amount counts as the lockup; with nothing
 to go on and the payment succeeded, the swap fails with "This swap needs
 review: ..." and a `swap_needs_review` alert. With an Electrum backend,
-the lookup of what spent a lockup never falls back to the public mempool
-API.
+these lookups (the lockup, its address, what spent it, a claim's
+confirmations) never fall back to the mempool HTTP API, which may be
+public, and the destination address is never asked of that API.
+
+A lockup transaction must pay the lockup address in exactly one output,
+and that output must hold the agreed amount with a confirmation. One that
+pays it more than once is not claimed (the claim would spend only the
+first output): the preimage is not sent, the swap says it needs review,
+and a `swap_needs_review` alert goes out once. Anonymize applies the same
+rule. When the service fails or expires a swap before the wallet saw its
+lockup, the swap fails only once LND shows the payment failed back.
 
 Funds are never lost in any of these terminal states: a Lightning
 HTLC that doesn't settle is automatically refunded by LND, and a
