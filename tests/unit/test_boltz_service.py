@@ -3253,9 +3253,9 @@ class TestVerifyClaimOutput:
         return swap
 
     @pytest.mark.asyncio
-    async def test_skips_when_script_underivable(self):
-        """An address the backend can't convert to a scriptPubKey skips
-        the cross-check (returns None) rather than failing a good claim."""
+    async def test_refuses_when_script_underivable(self):
+        """A destination that does not parse cannot be checked, so the claim
+        is refused (it is never broadcast unchecked)."""
         svc = BoltzSwapService()
         swap = self._make_swap()
         with patch(
@@ -3263,7 +3263,7 @@ class TestVerifyClaimOutput:
             side_effect=ValueError("bad address"),
         ):
             result = await svc._verify_claim_output(swap, TEST_LOCKUP_HEX)
-        assert result is None
+        assert result is not None and "does not parse" in result
 
     @pytest.mark.asyncio
     async def test_passes_when_validator_accepts(self):

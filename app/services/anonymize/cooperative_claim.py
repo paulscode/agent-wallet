@@ -210,6 +210,7 @@ def validate_cooperative_claim_tx(
     expected_output_script_hex: str,
     expected_output_band_sat: tuple[int, int],
     expected_n_locktime: int | None = None,
+    expected_input_outpoint: tuple[str, int] | None = None,
 ) -> None:
     """Refuse to persist a malformed cooperative-claim tx.
 
@@ -222,7 +223,9 @@ def validate_cooperative_claim_tx(
     * Output value falls within the ``output_band_sat`` band
       (the quoted feerate window).
     * Single-input claim — the cooperative-Musig2 path produces
-      1-input-1-output txs.
+      1-input-1-output txs. With ``expected_input_outpoint`` (txid in
+      display order, vout), that input must spend exactly the lockup
+      output the caller validated.
 
     Raises :class:`ClaimTxValidationError` on any violation. The
     orchestrator routes the session to ``failed`` rather than
@@ -253,6 +256,16 @@ def validate_cooperative_claim_tx(
     if n_inputs != 1:
         raise ClaimTxValidationError(f"cooperative-claim tx must have exactly 1 input, got {n_inputs}")
     for _ in range(n_inputs):
+        prev_txid = raw[offset : offset + 32][::-1].hex()
+        prev_vout = int.from_bytes(raw[offset + 32 : offset + 36], "little")
+        if expected_input_outpoint is not None and (prev_txid, prev_vout) != (
+            str(expected_input_outpoint[0]).lower(),
+            int(expected_input_outpoint[1]),
+        ):
+            raise ClaimTxValidationError(
+                f"claim tx spends {prev_txid}:{prev_vout}, not the validated lockup "
+                f"{expected_input_outpoint[0]}:{expected_input_outpoint[1]}"
+            )
         offset += 36  # prevout txid + vout
         sig_len, sig_size = _read_varint(raw, offset)
         offset += sig_size + sig_len

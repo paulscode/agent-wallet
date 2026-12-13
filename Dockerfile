@@ -3,8 +3,8 @@
 # Node 24.24.0 LTS on Debian trixie, 2026-12-11), the same Debian as the runtime base.
 FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS node-deps
 WORKDIR /scripts
-COPY scripts/package.json scripts/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --production; else npm install --production; fi
+COPY scripts/package.json scripts/package-lock.json ./
+RUN npm ci --omit=dev
 
 # Build Tailwind CSS at image build time
 FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS tailwind-build
@@ -42,7 +42,7 @@ COPY pyproject.toml constraints.txt ./
 RUN pip install --no-cache-dir -c constraints.txt $(python3 -c "import tomllib; print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))")
 
 # Copy Node.js claim script dependencies from builder
-COPY scripts/package.json scripts/package-lock.json* scripts/
+COPY scripts/package.json scripts/package-lock.json scripts/
 COPY --from=node-deps /scripts/node_modules scripts/node_modules
 
 # Copy application code & install package

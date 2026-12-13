@@ -135,6 +135,10 @@ def test_btc_claim_and_refund_scripts_are_valid_on_regtest(regtest_node) -> None
         # lockup: boltz-core's detectSwap would take it; the scripts spend
         # the vout they are given, and refuse a vout that is not the swap's
         # Taproot output before any request (no preimage sent).
+        # The unilateral refund at tip == timeout (its locktime boundary).
+        "refund-at-timeout/unilateral",
+        # The refund script requires the validated amount too.
+        "refund-without-value-refused/cooperative",
         "claim-decoy-first/cooperative",
         "claim-decoy-first/unilateral",
         "claim-decoy-vout-refused/cooperative",

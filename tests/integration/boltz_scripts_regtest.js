@@ -213,15 +213,19 @@ async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = '
   const ours = ECPair.makeRandom(), boltz = ECPair.makeRandom();
   const preimage = crypto.randomBytes(32);
   const height = await rpc('getblockcount');
-  // Unilateral refund needs the timeout already reached.
-  const timeout = mode === 'unilateral' ? height - 5 : height + 100;
+  // Unilateral refund needs the timeout already reached. keyForm
+  // 'boundary': the timeout is exactly the tip once the lockup is mined
+  // (fund() mines one block), the first height the refund is valid at.
+  const timeout = keyForm === 'boundary' ? height + 1 : mode === 'unilateral' ? height - 5 : height + 100;
   const tree = swapTree(false, crypto.createHash('sha256').update(preimage).digest(), boltz.publicKey, ours.publicKey, timeout);
   const order = [boltz.publicKey, ours.publicKey];
   const outKey = TaprootUtils.tweakMusig(new Musig(secp, boltz, crypto.randomBytes(32), order), tree.tree);
   const value = 200000;
   const lockupHex = await fund(outKey, value);
   const script = bitcoin.payments.p2tr({ pubkey: outKey }).output;
-  const { vout: lockupVout, value: lockupValue } = voutOf(lockupHex, script);
+  const { vout: lockupVout, value: realValue } = voutOf(lockupHex, script);
+  // keyForm 'novalue': no lockupValue; the script must refuse before any request.
+  const lockupValue = keyForm === 'novalue' ? undefined : realValue;
   const dest = await rpc('getnewaddress', ['', 'bech32m'], 'w');
   return runScript('submarine_refund.js', {
     swapId: 's', mode, network: 'regtest', refundPrivateKey: ours.privateKey.toString('hex'),
@@ -250,6 +254,8 @@ async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = '
     ['claim-sign-only', claimCase, 'unilateral', undefined, 'none'],
     ['refund-sign-only', refundCase, 'cooperative', 'compressed', 'none'],
     ['refund-sign-only', refundCase, 'unilateral', 'xonly', 'none'],
+    ['refund-at-timeout', refundCase, 'unilateral', 'boundary'],
+    ['refund-without-value-refused', refundCase, 'cooperative', 'novalue'],
     ['claim-decoy-first', claimCase, 'cooperative', 'decoy'],
     ['claim-decoy-first', claimCase, 'unilateral', 'decoy'],
     ['claim-decoy-vout-refused', claimCase, 'cooperative', 'decoy-wrong'],
@@ -258,7 +264,9 @@ async function refundCase(secp, mode, keyForm = 'compressed', boltzBroadcast = '
     const ok = keyForm === 'decoy-wrong'
       // Refused before any request: no preimage sent, nothing broadcast.
       ? r.code !== 0 && r.requests === 0 && !r.broadcastHex && /not the swap's Taproot output/.test(r.err)
-      : r.code === 0 && r.broadcastHex && !r.broadcastErr;
+      : keyForm === 'novalue'
+        ? r.code !== 0 && r.requests === 0 && !r.broadcastHex && /not the undefined validated/.test(r.err)
+        : r.code === 0 && r.broadcastHex && !r.broadcastErr;
     if (!ok) failed++;
     const v = r.broadcastHex ? bitcoin.Transaction.fromHex(r.broadcastHex) : null;
     console.log(`${ok ? 'PASS' : 'FAIL'} ${name}/${mode}: exit=${r.code}` +

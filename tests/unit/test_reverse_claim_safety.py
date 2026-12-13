@@ -1125,3 +1125,130 @@ async def test_the_refund_script_is_given_the_lockup_vout():
             boltz_url="http://op.test/v2",
         )
     assert (node.payloads[0]["lockupVout"], node.payloads[0]["lockupValue"]) == (1, 99_000)
+
+
+# ── outpoint, refund output, unparseable destination, manual claim hex ─
+
+
+async def test_the_claim_tx_must_spend_the_validated_outpoint():
+    from app.services.anonymize.cooperative_claim import ClaimTxValidationError, validate_cooperative_claim_tx
+
+    kw = {"tx_hex": OUR_CLAIM_HEX, "expected_output_script_hex": DEST_SPK, "expected_output_band_sat": (1, 200_000)}
+    validate_cooperative_claim_tx(**kw, expected_input_outpoint=(LOCKUP_TXID, 0))
+    with pytest.raises(ClaimTxValidationError, match="not the validated lockup"):
+        validate_cooperative_claim_tx(**kw, expected_input_outpoint=(LOCKUP_TXID, 1))
+    with pytest.raises(ClaimTxValidationError, match="not the validated lockup"):
+        validate_cooperative_claim_tx(**kw, expected_input_outpoint=(OTHER_TXID, 0))
+
+
+def _finish_args(tx_hex: str) -> dict:
+    out = json.dumps({"event": "claim_broadcast_complete", "txid": compute_txid_from_hex(tx_hex), "txHex": tx_hex})
+    return {"label": "script", "returncode": 0, "stdout_bytes": out.encode(), "stderr_bytes": b""}
+
+
+async def test_a_claim_spending_another_output_is_not_published(monkeypatch):
+    from app.services.lnd_service import lnd_service
+
+    publish = AsyncMock(return_value=(True, None))
+    monkeypatch.setattr(lnd_service, "publish_transaction", publish)
+    monkeypatch.setattr("app.services.alert_service.send_alert", AsyncMock())
+    svc = BoltzSwapService()
+    txid, _hex, err = await svc._finish_boltz_script(
+        _swap(), **_finish_args(OUR_CLAIM_HEX), verify_claim=True, expected_outpoint=(LOCKUP_TXID, 1)
+    )
+    assert txid is None and "not the validated lockup" in err
+    publish.assert_not_called()
+    txid, _hex, err = await svc._finish_boltz_script(
+        _swap(), **_finish_args(OUR_CLAIM_HEX), verify_claim=True, expected_outpoint=(LOCKUP_TXID, 0)
+    )
+    assert err is None and txid == OUR_CLAIM_TXID
+
+
+async def test_a_claim_to_an_unparseable_destination_is_refused(monkeypatch):
+    monkeypatch.setattr("app.services.alert_service.send_alert", AsyncMock())
+    svc = BoltzSwapService()
+    err = await svc._verify_claim_output(_swap(destination_address="not-an-address"), OUR_CLAIM_HEX)
+    assert err and "does not parse" in err
+
+
+REFUND_ADDR = DEST
+GOOD_REFUND = _tx(LOCKUP_TXID, 98_000, DEST_SPK)
+
+
+@pytest.mark.parametrize(
+    ("tx", "address", "ok"),
+    [
+        (GOOD_REFUND, REFUND_ADDR, True),
+        (_tx(LOCKUP_TXID, 98_000, "51"), REFUND_ADDR, False),  # pays elsewhere
+        (_tx(OTHER_TXID, 98_000, DEST_SPK), REFUND_ADDR, False),  # spends another output
+        (_tx(LOCKUP_TXID, 96_000, DEST_SPK), REFUND_ADDR, False),  # a fee above the rate allows
+        (_tx(LOCKUP_TXID, 99_000, DEST_SPK), REFUND_ADDR, False),  # no fee at all: not a real refund
+        (GOOD_REFUND, "not-an-address", False),
+    ],
+)
+async def test_a_refund_is_checked_before_anyone_broadcasts_it(monkeypatch, tx, address, ok):
+    """Refunds now get an output check like claims: one input (the lockup
+    output), one output to the refund address, the lockup value less a sane
+    fee. Neither LND nor Anonymize gets a refund that fails it."""
+    from app.services.lnd_service import lnd_service
+
+    publish = AsyncMock(return_value=(True, None))
+    monkeypatch.setattr(lnd_service, "publish_transaction", publish)
+    svc = BoltzSwapService()
+    for publish_via_lnd in (True, False):
+        txid, tx_hex, err = await svc._finish_boltz_script(
+            _swap(),
+            **_finish_args(tx),
+            verify_claim=False,
+            publish_via_lnd=publish_via_lnd,
+            expected_outpoint=(LOCKUP_TXID, 0),
+            verify_refund=(address, 99_000, 2_500),
+        )
+        assert (err is None) is ok
+        assert (tx_hex == tx) is ok
+    assert publish.await_count == (1 if ok else 0)
+
+
+async def test_refund_submarine_with_hex_checks_the_refund_output():
+    swap = _swap(boltz_claim_public_key_hex="02" + "aa" * 32, claim_public_key_hex="02" + "cd" * 32)
+    bad = _tx(LOCKUP_TXID, 98_000, "51")
+    out = json.dumps({"event": "refund_signed", "txid": compute_txid_from_hex(bad), "txHex": bad}).encode()
+    svc = BoltzSwapService()
+    with (
+        patch.object(svc, "_run_node_script", AsyncMock(return_value=(0, out, b"", None))),
+        patch("app.services.boltz_service.REFUND_SCRIPT_PATH") as rpath,
+    ):
+        rpath.exists.return_value = True
+        txid, tx_hex, err = await svc.refund_submarine_with_hex(
+            swap,
+            mode="unilateral",
+            refund_address=REFUND_ADDR,
+            current_block_height=TIMEOUT + 1,
+            lockup_tx_hex=LOCKUP_HEX,
+            broadcast=False,
+            boltz_url="http://op.test/v2",
+        )
+    assert txid is None and tx_hex is None and "does not pay the refund address" in err
+
+
+async def test_the_manual_claim_uses_the_chains_lockup(db_session, chain, monkeypatch):
+    """The provider still names a stale lockup; the manual script-path claim
+    spends the lockup our chain backend shows."""
+    chain.lockup_unspent()
+    _lnd(monkeypatch, "IN_FLIGHT")
+    swap = await _persist(db_session, _swap(lockup_txid=LOCKUP_TXID))
+    svc = _service(tip=TIMEOUT - 100)
+    svc.get_lockup_transaction = AsyncMock(return_value=(LOCKUP2_HEX, None))  # type: ignore[method-assign]
+    node = _HexNode((0, OUR_CLAIM_TXID))
+    with patch.object(svc, "_run_node_script", node):
+        txid, err = await svc.retry_unilateral_claim(db_session, swap)
+    assert txid == OUR_CLAIM_TXID and node.lockup_hexes == [LOCKUP_HEX]
+
+
+async def test_the_image_installs_the_script_dependencies_from_the_lockfile():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
+    assert "COPY scripts/package.json scripts/package-lock.json ./" in text
+    assert "RUN npm ci --omit=dev" in text
+    assert "npm install --production" not in text and "package-lock.json*" not in text

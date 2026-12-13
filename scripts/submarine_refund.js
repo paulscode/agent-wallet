@@ -210,7 +210,7 @@ function findSwapOutput(secp, keys, claimPublicKeyHex, tree, lockupTx, lockupVou
     throw new Error(`lockupVout ${lockupVout} is not an output of lockup transaction ${lockupTx.getId()}`);
   }
   const out = lockupTx.outs[lockupVout];
-  if (lockupValue !== undefined && lockupValue !== null && out.value !== lockupValue) {
+  if (!Number.isSafeInteger(lockupValue) || out.value !== lockupValue) {
     throw new Error(`lockup output ${lockupVout} holds ${out.value} sats, not the ${lockupValue} validated; refusing`);
   }
   const rawClaimBuf = Buffer.from(claimPublicKeyHex, 'hex');
@@ -307,7 +307,7 @@ async function main() {
     claimPublicKey, // Boltz's side of the Musig2 key set
     swapTree: swapTreeJson,
     lockupTxHex,
-    // The lockup output the caller validated (required) and its value.
+    // The lockup output the caller validated and its value (both required).
     lockupVout,
     lockupValue,
     refundAddress,

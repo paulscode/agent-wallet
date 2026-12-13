@@ -328,7 +328,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     its timeout. (Once LND shows the payment succeeded, the preimage is out
     anyway, and the largest output paying the lockup address is claimed.)
     Anonymize refuses such a lockup too, and checks the amount on the one
-    output.
+    output. Before the wallet or Anonymize broadcasts a signed claim, it
+    checks the claim spends exactly that lockup output (and refuses a
+    claim whose destination address cannot be parsed, rather than skip the
+    check); a signed refund is now checked the same way: one input (the
+    lockup output), one output to the refund address, worth the lockup
+    less at most the fee its rate allows. The manual "Unilateral claim"
+    spends the lockup the chain backend shows, as the automatic claim does.
+  - The Docker image installs the swap scripts' dependencies only from
+    `scripts/package-lock.json` (`npm ci --omit=dev`), never with a
+    lockfile-less `npm install`.
   - When the service fails or expires a swap before the wallet saw its
     lockup, the swap fails only once LND shows the payment failed back
     (or was never made); while it is pending the wallet waits, and a

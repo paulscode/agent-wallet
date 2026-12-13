@@ -1446,29 +1446,32 @@ class BoltzSwapService:
         assert data is not None
         return data.get("hex") or data.get("transactionHex"), None
 
-    async def _verify_claim_output(self, swap: BoltzSwap, tx_hex: str) -> Optional[str]:
+    async def _verify_claim_output(
+        self, swap: BoltzSwap, tx_hex: str, expected_outpoint: Optional[tuple[str, int]] = None
+    ) -> Optional[str]:
         """Cross-check that a claim tx pays the swap's intended destination.
 
         ``boltz_claim.js`` builds the claim output from our own
         ``destinationAddress``, so this guards against a subprocess bug
         sending the claim somewhere else: it reconstructs the expected
         ``scriptPubKey`` from ``swap.destination_address`` and confirms the
-        tx pays it within a sane value band. Returns an error string (after
-        raising an alert) on mismatch, or ``None`` when the tx checks out
-        or the expected script cannot be derived (in which case the check
-        is skipped rather than failing a good claim).
+        tx pays it within a sane value band, spending exactly the lockup
+        output we validated (``expected_outpoint``). Returns an error string
+        (after raising an alert) on mismatch, or when the expected script
+        cannot be derived (a claim we cannot check is not broadcast), or
+        ``None`` when the tx checks out.
         """
         try:
             from app.services.chain.electrum_protocol import address_to_script_pubkey
 
             expected_spk_hex = address_to_script_pubkey(swap.destination_address, settings.bitcoin_network).hex()
-        except Exception as exc:  # noqa: BLE001 — can't derive ⇒ skip the cross-check
-            logger.warning(
-                "claim output cross-check skipped for swap %s (could not derive script: %s)",
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "claim output cross-check impossible for swap %s (could not derive script: %s); refusing",
                 swap.boltz_swap_id,
                 exc,
             )
-            return None
+            return f"claim output validation failed: the destination address does not parse: {exc}"
 
         onchain = int(swap.onchain_amount_sats or 0)
         # The output is the lockup value less the claim miner fee. The
@@ -1487,6 +1490,7 @@ class BoltzSwapService:
                 tx_hex=tx_hex,
                 expected_output_script_hex=expected_spk_hex,
                 expected_output_band_sat=band,
+                expected_input_outpoint=expected_outpoint,
             )
         except ClaimTxValidationError as exc:
             logger.error(
@@ -1507,6 +1511,51 @@ class BoltzSwapService:
             return f"claim output validation failed: {exc}"
         return None
 
+    def _verify_refund_output(
+        self,
+        swap: BoltzSwap,
+        tx_hex: str,
+        *,
+        refund_address: str,
+        lockup_outpoint: tuple[str, int],
+        lockup_value: int,
+        max_fee_sats: int,
+    ) -> Optional[str]:
+        """Cross-check a refund tx before anyone broadcasts it: one input,
+        the lockup output we selected; one output, to ``refund_address``,
+        worth the lockup value less a miner fee of at most ``max_fee_sats``
+        (the fee rate the script was given, over a generous refund size).
+        Returns why not, or ``None``."""
+        from app.services.boltz_lockup_verify import tx_outputs
+        from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+        try:
+            expected_spk = address_to_script_pubkey(refund_address, settings.bitcoin_network).hex()
+        except Exception as exc:  # noqa: BLE001
+            return f"refund output validation failed: the refund address does not parse: {exc}"
+        inputs, _scripts = _tx_inputs_and_output_scripts(tx_hex)
+        try:
+            outputs = tx_outputs(tx_hex)
+        except ValueError as exc:
+            return f"refund output validation failed: {exc}"
+        want = (str(lockup_outpoint[0]).lower(), int(lockup_outpoint[1]))
+        problem: Optional[str] = None
+        if inputs != {want}:
+            problem = f"the refund spends {sorted(inputs)}, not the lockup output {want[0]}:{want[1]}"
+        elif len(outputs) != 1:
+            problem = f"the refund has {len(outputs)} outputs, not 1"
+        elif outputs[0][1] != expected_spk:
+            problem = "the refund does not pay the refund address"
+        else:
+            value = outputs[0][0]
+            low = max(1, int(lockup_value) - int(max_fee_sats))
+            if not low <= value < int(lockup_value):
+                problem = f"the refund pays {value} sats, outside {low} to {int(lockup_value) - 1} for a {lockup_value}-sat lockup"
+        if problem:
+            logger.error("Refund tx cross-check FAILED for swap %s: %s", swap.boltz_swap_id, problem)
+            return f"refund output validation failed: {problem}"
+        return None
+
     async def _finish_boltz_script(
         self,
         swap: BoltzSwap,
@@ -1517,6 +1566,8 @@ class BoltzSwapService:
         stderr_bytes: bytes,
         verify_claim: bool,
         publish_via_lnd: bool = True,
+        expected_outpoint: Optional[tuple[str, int]] = None,
+        verify_refund: Optional[tuple[str, int, int]] = None,
     ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Turn a claim/refund script run into ``(txid, tx_hex, error)``.
 
@@ -1573,9 +1624,23 @@ class BoltzSwapService:
         if computed != txid:
             return None, None, f"{label} reported txid {txid} for a transaction whose txid is {computed}"
         if verify_claim:
-            verr = await self._verify_claim_output(swap, tx_hex)
+            verr = await self._verify_claim_output(swap, tx_hex, expected_outpoint)
             if verr:
                 return None, None, verr
+        if verify_refund is not None:
+            # ``(refund_address, lockup_value, max_fee_sats)`` with ``expected_outpoint``.
+            if expected_outpoint is None:
+                return None, None, "refund output validation failed: no lockup output to check against"
+            rerr = self._verify_refund_output(
+                swap,
+                tx_hex,
+                refund_address=verify_refund[0],
+                lockup_outpoint=expected_outpoint,
+                lockup_value=verify_refund[1],
+                max_fee_sats=verify_refund[2],
+            )
+            if rerr:
+                return None, None, rerr
 
         if not publish_via_lnd:
             if failed_at_boltz:
@@ -1825,6 +1890,7 @@ class BoltzSwapService:
         selected, _matches, shape_problem = _lockup_selection(lockup_tx_hex, swap.boltz_lockup_address)
         if selected is None:
             return None, None, shape_problem or "the lockup transaction does not pay the swap's lockup address"
+        from app.services.anonymize.txpolicy import compute_txid_from_hex
 
         claim_input: dict[str, Any] = {
             "mode": mode,
@@ -1870,6 +1936,7 @@ class BoltzSwapService:
             verify_claim=True,
             # An unbroadcast claim is the caller's to send; never relay it.
             publish_via_lnd=publish_via_lnd and broadcast,
+            expected_outpoint=(compute_txid_from_hex(lockup_tx_hex), selected[0]),
         )
 
     @_private_chain_lookups
@@ -1978,11 +2045,18 @@ class BoltzSwapService:
                 swap.timeout_block_height,
             )
 
-        # Boltz first, then the chain: the fallback claim exists for when
-        # Boltz is not there to ask.
-        lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
-        if lockup_err or not lockup_hex:
-            return None, lockup_err or "Lockup transaction unavailable"
+        # The lockup as our chain backend shows it (refreshed when the
+        # recorded one is gone), as the automatic claim uses; the provider
+        # (then the chain's closest output) only when the chain gives none.
+        lockup_hex: Optional[str] = None
+        if swap.boltz_lockup_address:
+            state, state_hex, _state_err = await self._lockup_output_state(swap)
+            if state == "unspent":
+                lockup_hex = state_hex
+        if lockup_hex is None:
+            lockup_hex, lockup_err = await self._lockup_tx_hex(swap, submarine=False)
+            if lockup_err or not lockup_hex:
+                return None, lockup_err or "Lockup transaction unavailable"
         # The claim script hands the signed claim (which carries the
         # preimage) to Boltz as well as LND. The lockup must hold the full
         # amount with a confirmation, as for the cooperative claim, unless
@@ -2430,6 +2504,7 @@ class BoltzSwapService:
         selected, _matches, shape_problem = _lockup_selection(lockup_tx_hex, swap.boltz_lockup_address)
         if selected is None:
             return None, None, shape_problem or "the lockup transaction does not pay the swap's lockup address"
+        from app.services.anonymize.txpolicy import compute_txid_from_hex
 
         refund_input: dict[str, Any] = {
             "mode": mode,
@@ -2478,6 +2553,10 @@ class BoltzSwapService:
             stderr_bytes=stderr_bytes,
             verify_claim=False,
             publish_via_lnd=broadcast and not own_channel,
+            expected_outpoint=(compute_txid_from_hex(lockup_tx_hex), selected[0]),
+            # The script's fee rate (2 sat/vB when it was given none) over
+            # 250 vB, well above a key- or script-path refund's size.
+            verify_refund=(refund_address, selected[1], math.ceil(float(refund_input.get("feeRate") or 2.0) * 250)),
         )
 
     # ── Reverse swap claim safety (preimage before co-signature) ─────────
