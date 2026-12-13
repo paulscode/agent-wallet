@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The outbound address check no longer depends on the Python patch
+  release.** An IPv6 address that carries an IPv4 one (6to4, mapped,
+  Teredo) is judged by that IPv4 alone; newer Python releases mark the
+  6to4 range as not global, which refused a 6to4 address of a public host.
+- CI installs the pinned dependency set (`constraints.txt`) in every job,
+  as the image does, and the audit log's action list uses a query
+  SQLAlchemy 2.1 accepts.
+
 ## [0.5.0] - 2026-12-12
 
 ### Removed

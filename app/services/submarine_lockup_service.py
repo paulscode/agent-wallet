@@ -568,7 +568,8 @@ def _prepared_refund(swap: BoltzSwap, lockup_txid: Optional[str] = None) -> Opti
     latest_txid = entries[-1]["refund_txid"]
     for entry in reversed(entries):
         if entry.get("event") == REFUND_PREPARED_EVENT and entry.get("refund_txid") == latest_txid:
-            return entry
+            prepared: dict[str, Any] = entry
+            return prepared
     return None
 
 

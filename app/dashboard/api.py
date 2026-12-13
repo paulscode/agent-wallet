@@ -4717,9 +4717,8 @@ async def dash_audit_log_actions(db: AsyncSession = Depends(get_db)) -> Any:
     the rest of the system enforces, so the result is always a small
     enum-like set rather than unbounded user input.
     """
-    from sqlalchemy import distinct
 
-    result = await db.execute(select(distinct(AuditLog.action)).order_by(AuditLog.action.asc()))
+    result = await db.execute(select(AuditLog.action).distinct().order_by(AuditLog.action.asc()))
     return {"actions": [row[0] for row in result.all() if row[0]]}
 
 

@@ -81,8 +81,13 @@ def is_blocked_ip(
     permitted.
     """
     if isinstance(addr, ipaddress.IPv6Address):
-        if any(is_blocked_ip(v4, allow_private=allow_private) for v4 in _embedded_ipv4s(addr)):
-            return True
+        embedded = _embedded_ipv4s(addr)
+        if embedded:
+            # Judged by the IPv4 inside alone: Python's view of the outer
+            # prefix differs by patch release (3.12.4+ marks 6to4
+            # ``2002::/16`` as not global), and the IPv4 is where the
+            # traffic really goes.
+            return any(is_blocked_ip(v4, allow_private=allow_private) for v4 in embedded)
     if allow_private:
         return addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved
     return (

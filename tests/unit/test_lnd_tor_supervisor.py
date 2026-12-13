@@ -716,6 +716,9 @@ async def test_heartbeat_emits_when_interval_elapsed(monkeypatch) -> None:
         audits.append(action)
 
     monkeypatch.setattr(sup, "_emit_audit", _capture)
+    # A fixed clock past the interval: a freshly booted machine (a CI
+    # runner) has a monotonic clock below it.
+    monkeypatch.setattr(sup, "_now", lambda: sup._HEARTBEAT_INTERVAL_S + 10.0)
     sup._STATE.last_heartbeat_ts = 0.0  # never beat → due now
     await sup._maybe_emit_heartbeat()
     assert "tor_lnd_recovery_heartbeat" in audits
