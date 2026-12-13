@@ -1336,3 +1336,17 @@ async def test_external_payer_unspent_lockup_is_claimed_not_ended(db_session, ch
         swap, err = await svc.advance_swap(db_session, swap)
     assert swap.status != SwapStatus.REFUNDED
     assert node.modes  # a claim was attempted
+
+
+async def test_a_failed_script_path_claim_does_not_record_unverified_lockup(db_session, chain, monkeypatch):
+    """Hex the chain could not check (here the provider's) is recorded as
+    the lockup only once a claim spending it is accepted."""
+    chain.svc.get_address_utxos = AsyncMock(return_value=(None, "electrum down"))
+    _lnd(monkeypatch, "SUCCEEDED")
+    swap = await _persist(db_session, _swap(lockup_txid=None))
+    svc = _service(tip=TIMEOUT - 5)
+    node = _Node((1, None))
+    with patch.object(svc, "_run_node_script", node):
+        swap, err = await svc.advance_swap(db_session, swap)
+    assert node.modes == ["unilateral"]
+    assert swap.claim_txid is None and swap.lockup_txid is None

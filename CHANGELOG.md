@@ -280,11 +280,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Request timed out" while the swap itself finished. The refresh now
   leaves Electrum alone. Background jobs were not affected. Found on a
   live swap test.
-- **A chain backend outage can no longer jam its circuit breaker.** When
-  the breaker let one test request through after an outage, a request
-  cancelled between retries, or one that had been waiting behind it, could
-  keep the breaker's lock, and every later Electrum call then waited
-  forever until a restart. Both now hand the lock back.
+- **An outage can no longer jam a circuit breaker.** After an outage
+  the breaker lets one test request through and holds the others back. If
+  that request was cancelled, ended in a way its caller did not record
+  (LND answering a payment or channel request with an error, for one), or
+  was overtaken by the request waiting behind it, the breaker could stay
+  locked, and every later call to that service (LND, Electrum, a swap
+  service) then waited until a restart. Every ending now unlocks it, the
+  keepalive's forced reset wakes requests already waiting, and a request
+  cancelled by its caller (a page that stopped waiting) no longer counts
+  as a failure of the service.
 - **The 30-minute connection refresh no longer cuts off requests in
   flight.** A payment still in progress, or a swap request, could be cut
   off and reported as failed while it was still going through. The old
@@ -297,8 +302,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks, they never fall back from Electrum to the HTTP backend (which
   may be a public explorer), so a short Electrum outage does not show
   that explorer your lockup addresses. The dashboard's lockup list shares
-  one check across tabs and gives up after 10 seconds, showing the last
-  result.
+  one check across tabs and waits for it at most 10 seconds, showing the
+  last result meanwhile; the check carries on and the next look shows it.
 - **Rare claim cases closed:**
   - when the lockup output cannot be found, a transaction that only
     spends something of the lockup transaction and pays your address is

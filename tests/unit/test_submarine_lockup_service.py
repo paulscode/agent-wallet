@@ -806,7 +806,7 @@ def test_lockup_refund_entry_points_are_private():
 
 
 @pytest.mark.asyncio
-async def test_dashboard_list_is_bounded_and_serves_the_last_result(db_session, chain, monkeypatch):
+async def test_dashboard_list_is_bounded_and_a_slow_scan_still_lands(db_session, chain, monkeypatch):
     import asyncio as _asyncio
 
     db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
@@ -814,20 +814,61 @@ async def test_dashboard_list_is_bounded_and_serves_the_last_result(db_session, 
     chain.utxos = {"bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 101_000}]}
     assert len((await sls.list_funded_lockups(db_session))["items"]) == 1
 
-    async def _hang(address: str):
-        await _asyncio.sleep(30)
-        return [], None
+    original = chain.get_address_utxos
+    gate = _asyncio.Event()
 
-    monkeypatch.setattr(chain, "get_address_utxos", _hang)
-    monkeypatch.setattr(sls, "LIST_REFRESH_WAIT_S", 0.2)
-    # Stale: the slow refresh is cut off and the last result is served.
+    async def _slow(address: str):
+        await gate.wait()
+        return await original(address)
+
+    monkeypatch.setattr(chain, "get_address_utxos", _slow)
+    monkeypatch.setattr(sls, "LIST_REFRESH_WAIT_S", 0.1)
+    chain.utxos = {}
+    # Stale and slow: the last result is served within the bound...
     result = await _asyncio.wait_for(sls.list_funded_lockups(db_session, max_age_s=0), timeout=2)
     assert [i["boltz_swap_id"] for i in result["items"]] == ["sub-funded"]
-    # Nothing cached yet: no items, a note, and still within the bound.
-    sls._reset_for_tests()
-    monkeypatch.setattr(sls, "LIST_REFRESH_WAIT_S", 0.2)
+    # ...and the scan was not cancelled: once it finishes it lands.
+    gate.set()
+    await _asyncio.wait_for(sls._refresh_task, timeout=2)  # type: ignore[arg-type]
+    assert (await sls.list_funded_lockups(db_session))["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_dashboard_list_with_nothing_cached_says_slow(db_session, chain, monkeypatch):
+    import asyncio as _asyncio
+
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
+    await db_session.commit()
+    gate = _asyncio.Event()
+
+    async def _slow(address: str):
+        await gate.wait()
+        return [], None
+
+    monkeypatch.setattr(chain, "get_address_utxos", _slow)
+    monkeypatch.setattr(sls, "LIST_REFRESH_WAIT_S", 0.1)
     result = await _asyncio.wait_for(sls.list_funded_lockups(db_session), timeout=2)
     assert result["items"] == [] and "slow" in result["error"]
+    gate.set()
+    await _asyncio.wait_for(sls._refresh_task, timeout=2)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_scan_lookups_stay_private(db_session, chain, monkeypatch):
+    from app.services.mempool_fee_service import _NO_PUBLIC_FALLBACK
+
+    seen: list[bool] = []
+    original = chain.get_address_utxos
+
+    async def _record(address: str):
+        seen.append(_NO_PUBLIC_FALLBACK.get())
+        return await original(address)
+
+    monkeypatch.setattr(chain, "get_address_utxos", _record)
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
+    await db_session.commit()
+    await sls.list_funded_lockups(db_session)
+    assert seen == [True]
 
 
 @pytest.mark.asyncio

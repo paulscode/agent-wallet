@@ -422,7 +422,7 @@ class LNDService:
                 )
             else:
                 # Mutating: still consult breaker for fast-fail.
-                await _LND_BREAKER.before_call()
+                held = await _LND_BREAKER.before_call()
                 try:
                     data = await _attempt()
                 except BaseException as e:
@@ -434,6 +434,9 @@ class LNDService:
                     if isinstance(e, (_Retryable5xxError, *_RETRYABLE_HTTPX_EXC)):
                         err_str = f"{type(e).__name__}: {e}"
                         _LND_BREAKER.record_failure(err_str)
+                    elif isinstance(e, httpx.HTTPStatusError):
+                        # LND answered (a semantic 4xx): it is reachable.
+                        _LND_BREAKER.record_success()
                     # The Tor breaker bump (when the failure is
                     # Tor-shaped) happens in the unified outer-except
                     # block below, so the idempotent path — which
@@ -444,6 +447,10 @@ class LNDService:
                     raise
                 else:
                     _LND_BREAKER.record_success()
+                finally:
+                    # Any other ending (cancelled, an unexpected error)
+                    # must not leave a half-open probe holding the lock.
+                    _LND_BREAKER.end_probe(held)
             # Success path (both idempotent and non-idempotent).
             _LND_HEALTH.record_success()
             # Reset the LND-pool Tor breaker on success. Used to be
@@ -1482,7 +1489,7 @@ class LNDService:
         # Consult the breaker for fast-fail but do not retry — this is
         # a mutating operation.
         try:
-            await _LND_BREAKER.before_call()
+            held = await _LND_BREAKER.before_call()
         except BreakerOpenError as e:
             logger.warning("LND breaker is open: %s", e)
             _LND_HEALTH.record_failure(str(e))
@@ -1491,13 +1498,13 @@ class LNDService:
         # Slightly longer wall-clock than ``timeout_seconds`` so LND has
         # a chance to surface a final FAILED before our HTTP times out.
         http_timeout = httpx.Timeout(float(timeout_seconds + 30), connect=20.0)
-        client = await self._get_client()
 
         start = time.monotonic()
         terminal: Optional[dict[str, Any]] = None
         last_error: Optional[str] = None
 
         try:
+            client = await self._get_client()
             async with client.stream(
                 "POST",
                 "/v2/router/send",
@@ -1546,6 +1553,10 @@ class LNDService:
             if _classify_tor_failure(err_str):
                 _record_tor_failure_for_lnd_path(err_str)
             return None, f"Request failed: {e}"
+        except BaseException:
+            # Cancelled: no outcome, but a probe must not keep the lock.
+            _LND_BREAKER.end_probe(held)
+            raise
 
         duration_ms = int((time.monotonic() - start) * 1000)
 
@@ -2268,15 +2279,15 @@ class LNDService:
 
         # Mutating op — consult the breaker for fast-fail, no retry.
         try:
-            await _LND_BREAKER.before_call()
+            held = await _LND_BREAKER.before_call()
         except BreakerOpenError as e:
             logger.warning("LND breaker is open: %s", e)
             _LND_HEALTH.record_failure(str(e))
             return None, "LND temporarily unavailable (circuit breaker open)"
 
         http_timeout = httpx.Timeout(120.0, connect=20.0)
-        client = await self._get_client()
         try:
+            client = await self._get_client()
             async with client.stream("DELETE", path, timeout=http_timeout) as response:
                 if response.status_code >= 400:
                     text = await response.aread()
@@ -2320,6 +2331,10 @@ class LNDService:
             if _classify_tor_failure(err_str):
                 _record_tor_failure_for_lnd_path(err_str)
             return None, f"Request failed: {e}"
+        except BaseException:
+            # Cancelled: no outcome, but a probe must not keep the lock.
+            _LND_BREAKER.end_probe(held)
+            raise
 
         # Stream ended without a recognizable close update.
         _LND_BREAKER.record_success()

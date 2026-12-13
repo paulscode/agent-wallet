@@ -756,9 +756,12 @@ class BoltzSwapService:
                     op_name=f"swap {pid} {method} {path}",
                 )
             else:
-                await breaker.before_call()
+                held = await breaker.before_call()
                 try:
                     data = await _attempt()
+                except asyncio.CancelledError:
+                    breaker.end_probe(held)
+                    raise
                 except BaseException as e:
                     breaker.record_failure(f"{type(e).__name__}: {e}")
                     raise
@@ -2103,7 +2106,6 @@ class BoltzSwapService:
         lockup_problem = await self._unilateral_lockup_problem(swap, lockup_hex)
         if lockup_problem:
             return None, lockup_problem
-        _record_missing_lockup_txid(swap, lockup_hex)
 
         # Concurrent-claim guard — row lock serializes concurrent attempts.
         existing = (
@@ -2138,6 +2140,8 @@ class BoltzSwapService:
             swap.claim_txid = post_existing
         else:
             swap.claim_txid = claim_txid
+            # Accepted, so the hex it spends is the lockup.
+            _record_missing_lockup_txid(swap, lockup_hex)
         swap.status = SwapStatus.CLAIMED
         swap.error_message = None
         await db.commit()
@@ -3394,10 +3398,10 @@ class BoltzSwapService:
             return swap, None
 
         fee_rate = await self._wallet_fee_rate("high")
-        # Either path: a claim without a recorded lockup could never be
-        # rechecked (or made again if it vanished) once CLAIMED.
-        _record_missing_lockup_txid(swap, lockup_hex)
         if mode == "cooperative":
+            # The cooperative claim ran the full lockup checks on our own
+            # chain view, so this hex is the lockup.
+            _record_missing_lockup_txid(swap, lockup_hex)
             # Recorded (and committed) before the request carrying the
             # preimage goes out, so that a crash mid-claim still leaves the
             # swap on the script path. The commit releases the row lock;
@@ -3450,6 +3454,9 @@ class BoltzSwapService:
             return swap, None
         assert claim_txid is not None
         swap.claim_txid = claim_txid
+        # A script-path claim may have used hex the chain could not check;
+        # now that a claim spending it was accepted, it is the lockup.
+        _record_missing_lockup_txid(swap, lockup_hex)
         swap.status = SwapStatus.CLAIMED
         swap.error_message = None
         logger.info("Swap %s claimed: txid=%s", swap.boltz_swap_id, claim_txid)

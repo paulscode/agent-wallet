@@ -139,8 +139,8 @@ def _private_lookups(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[
 
 
 def _reset_for_tests() -> None:
-    global _cache, _refresh_lock
-    _refresh_lock = None
+    global _cache, _refresh_task
+    _refresh_task = None
     _seen_empty.clear()
     _cache = None
 
@@ -153,10 +153,13 @@ async def find_funded_lockups(db: AsyncSession) -> tuple[list[FundedLockup], Opt
     could not answer for; those are left out of ``items`` this time and
     asked again on the next check.
     """
-    global _cache
-    from app.services.mempool_fee_service import mempool_fee_service
+    return await _scan_lockups(await _submarine_rows(db))
 
-    rows = (
+
+async def _submarine_rows(db: AsyncSession) -> list[BoltzSwap]:
+    """The submarine swaps with a lockup address (loaded; the scan below
+    uses only their columns, so it can outlive the session)."""
+    return list(
         (
             await db.execute(
                 select(BoltzSwap)
@@ -170,6 +173,12 @@ async def find_funded_lockups(db: AsyncSession) -> tuple[list[FundedLockup], Opt
         .scalars()
         .all()
     )
+
+
+async def _scan_lockups(rows: list[BoltzSwap]) -> tuple[list[FundedLockup], Optional[str]]:
+    global _cache
+    from app.services.mempool_fee_service import mempool_fee_service
+
     items: list[FundedLockup] = []
     failed: list[str] = []
     for swap in rows:
@@ -254,37 +263,48 @@ async def run_check(db: AsyncSession) -> dict[str, Any]:
     return {"items": [i.as_dict(tip) for i in items], "error": error}
 
 
-# One refresh at a time for the dashboard; a request that would refresh waits
-# at most ``LIST_REFRESH_WAIT_S`` (the browser gives up on a read at 15 s).
-_refresh_lock: Optional[asyncio.Lock] = None
+# One scan at a time for the dashboard, run as a task so a request that stops
+# waiting (after ``LIST_REFRESH_WAIT_S``; the browser gives up on a read at
+# 15 s) does not cancel it: it still lands in the cache.
+_refresh_task: Optional[asyncio.Task[tuple[list[FundedLockup], Optional[str]]]] = None
 LIST_REFRESH_WAIT_S = 10.0
+
+
+def _start_refresh(rows: list[BoltzSwap]) -> asyncio.Task[tuple[list[FundedLockup], Optional[str]]]:
+    from app.services.mempool_fee_service import no_public_fallback
+
+    # The task copies the current context: start it inside the private
+    # lookup context so its lookups never fall back to public HTTP.
+    with no_public_fallback():
+        task = asyncio.get_running_loop().create_task(_scan_lockups(rows), name="swap-lockup-scan")
+    task.add_done_callback(_log_scan_failure)
+    return task
+
+
+def _log_scan_failure(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("Swap lockup check failed: %s", task.exception())
 
 
 async def list_funded_lockups(db: AsyncSession, *, max_age_s: float = CHECK_INTERVAL_S) -> dict[str, Any]:
     """The last result, refreshed when older than ``max_age_s``.
 
-    Refreshes are serialised (tabs and polls arriving together share one
-    scan) and bounded: past ``LIST_REFRESH_WAIT_S`` the last result is
-    served, or none with a note, and the next request tries again."""
-    global _refresh_lock
-    if _refresh_lock is None:
-        _refresh_lock = asyncio.Lock()
-    started = time.monotonic()
+    Requests arriving together share one scan. A request waits for it at
+    most ``LIST_REFRESH_WAIT_S`` and then gets the last result (or none,
+    with a note); the scan carries on and fills the cache."""
+    global _refresh_task
     cached = _cache
-    if cached is None or started - cached[0] > max_age_s:
-        try:
-            async with asyncio.timeout(LIST_REFRESH_WAIT_S):
-                async with _refresh_lock:
-                    cached = _cache
-                    if cached is not None and cached[0] >= started:
-                        _, items, error = cached  # refreshed while we waited
-                    else:
-                        items, error = await find_funded_lockups(db)
-        except TimeoutError:
-            if cached is not None:
-                _, items, error = cached
-            else:
-                items, error = [], "The swap lockup check is slow to answer; it will try again."
+    if cached is None or time.monotonic() - cached[0] > max_age_s:
+        task = _refresh_task
+        if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+            task = _refresh_task = _start_refresh(await _submarine_rows(db))
+        done, _pending = await asyncio.wait({task}, timeout=LIST_REFRESH_WAIT_S)
+        if done and not task.cancelled() and task.exception() is None:
+            items, error = task.result()
+        elif cached is not None:
+            _, items, error = cached
+        else:
+            items, error = [], "The swap lockup check is slow to answer; it will try again."
     else:
         _, items, error = cached
     tip = await _tip_height() if items else None

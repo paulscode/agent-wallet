@@ -816,6 +816,9 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
                         txid = compute_txid_from_hex(outputs_hex)
                     except Exception:  # noqa: BLE001
                         outputs_hex = ""
+                # The signed tx: LND's answer, else fetched by txid (also
+                # what locates the decoy output below).
+                funding_hex = outputs_hex or await _funding_hex_or_empty(txid)
                 # Persist the decoy row + emit the audit event.
                 try:
                     from app.core.database import get_session_maker as _gsm
@@ -827,7 +830,7 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
                             derivation_index=int(plan.decoy_derivation_index),
                             address=str(plan.decoy_address),
                             value_sat=int(plan.decoy_value_sat),
-                            outpoint=_decoy_outpoint(txid, outputs_hex, decoy_address),
+                            outpoint=_decoy_outpoint(txid, funding_hex, decoy_address),
                         )
                         await _dsess.commit()
                 except Exception:  # noqa: BLE001
@@ -835,7 +838,7 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
                     # has landed and the session can proceed.
                     pass
                 return {
-                    "tx_hex": outputs_hex or await _funding_hex_or_empty(txid),
+                    "tx_hex": funding_hex,
                     "txid": txid,
                     "sat_per_vbyte": sat_per_vbyte,
                     "decoy_address": decoy_address,

@@ -456,3 +456,108 @@ async def test_cancel_between_retries_releases_the_probe_lock() -> None:
     assert cb.state == "open"
     advance(10.0)  # type: ignore[operator]
     await asyncio.wait_for(cb.before_call(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_a_probe_ending_without_an_outcome_is_abandoned_not_counted() -> None:
+    cb, _advance = _half_open_breaker()
+    failures = cb.consecutive_failures
+    held = await cb.before_call()
+    assert held is True and cb.state == "half_open"
+    cb.end_probe(held)
+    assert cb.state == "open" and not cb._lock.locked()
+    assert cb.consecutive_failures == failures
+    # The open period was not restarted: the next call probes again.
+    assert await asyncio.wait_for(cb.before_call(), timeout=1.0) is True
+
+
+@pytest.mark.asyncio
+async def test_end_probe_is_a_noop_for_non_holders_and_after_an_outcome() -> None:
+    cb, _advance = _half_open_breaker()
+    held = await cb.before_call()
+    cb.end_probe(False)  # not the holder: leaves the probe alone
+    assert cb.state == "half_open" and cb._lock.locked()
+    cb.record_success()
+    cb.end_probe(held)  # already recorded
+    assert cb.state == "closed" and not cb._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_reset_wakes_callers_waiting_behind_a_stuck_probe() -> None:
+    cb, _advance = _half_open_breaker()
+    await cb.before_call()  # a probe that never records
+    waiters = [asyncio.create_task(cb.before_call()) for _ in range(3)]
+    await asyncio.sleep(0)
+    cb.reset()
+    results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=1.0)
+    assert results == [False, False, False]
+    assert cb.state == "closed"
+    cb.record_success()  # the stuck probe finishing late changes nothing
+    assert cb.state == "closed" and not cb._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_caller_timeouts_do_not_count_as_failures() -> None:
+    cb = CircuitBreaker(name="svc", failure_threshold=3)
+
+    async def _slow() -> None:
+        await asyncio.sleep(5)
+
+    for _ in range(5):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(with_retry(_slow, retryable=(ConnectionError,), breaker=cb), timeout=0.02)
+    assert cb.state == "closed" and cb.consecutive_failures == 0
+
+
+# ── LND callers end their probe (0.5.0 review) ───────────────────────
+
+
+@pytest.fixture
+def lnd_half_open(monkeypatch):
+    from app.services import lnd_service as mod
+
+    cb = CircuitBreaker(name="lnd-test", failure_threshold=1, open_duration_s=10.0)
+    now, advance, _state = _fixed_clock(datetime.now(timezone.utc))
+    cb._now = now  # type: ignore[method-assign]
+    cb.record_failure("down")
+    advance(10.0)
+    monkeypatch.setattr(mod, "_LND_BREAKER", cb)
+    return cb
+
+
+def _lnd_with(handler):
+    import httpx
+
+    from app.services.lnd_service import LNDService
+
+    svc = LNDService()
+    svc._client = httpx.AsyncClient(base_url="http://lnd.test", transport=httpx.MockTransport(handler))
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_lnd_semantic_4xx_on_a_mutating_probe_closes_the_breaker(lnd_half_open) -> None:
+    import httpx
+
+    svc = _lnd_with(lambda request: httpx.Response(409, json={"message": "payment in transition"}))
+    data, err = await svc._request("POST", "/v1/channels/transactions", json={})
+    assert data is None and err
+    assert lnd_half_open.state == "closed" and not lnd_half_open._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_lnd_cancelled_payment_stream_probe_releases_the_lock(lnd_half_open) -> None:
+    import httpx
+
+    async def _hang(request):
+        await asyncio.sleep(10)
+        return httpx.Response(200)
+
+    svc = _lnd_with(_hang)
+    task = asyncio.create_task(svc.send_payment_v2(payment_request="lnbc1x", timeout_seconds=5))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert lnd_half_open.state == "open" and not lnd_half_open._lock.locked()
+    assert await asyncio.wait_for(lnd_half_open.before_call(), timeout=1.0) is True
