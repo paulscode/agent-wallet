@@ -342,6 +342,21 @@ def bin_is_offered(registry: list[OperatorEntry], bin_amount_sat: int, *, onchai
     return len({e.operator_id for e in flexible}) >= 2
 
 
+def bin_within_offer_limits(registry: list[OperatorEntry], bin_amount_sat: int, *, onchain: bool) -> bool:
+    """Whether some enabled operator can take each leg ``bin_amount_sat``
+    needs, under the offer rule (no live limits cached: only bins inside
+    the default range). The quote endpoint checks this so a typed amount or
+    a direct API call cannot get a bin the wizard would not offer; which
+    operators then take the legs (distinct, or one with consent) is the
+    selector's job."""
+    enabled = [e for e in registry if e.enabled_for_new_swaps]
+    if bin_amount_sat <= 0:
+        return False
+    if not any(_fits_for_offer(e, "reverse", bin_amount_sat) for e in enabled):
+        return False
+    return not onchain or any(_fits_for_offer(e, "submarine", bin_amount_sat) for e in enabled)
+
+
 # ── Probe (fresh network probe) ─────────────────────────────────────
 
 
@@ -945,6 +960,7 @@ __all__ = [
     "emit_operator_selection_audit_events",
     "emit_reverse_probe_failed_audit",
     "bin_is_offered",
+    "bin_within_offer_limits",
     "default_bin_range",
     "effective_operator_pin",
     "invalidate_probe_cache",

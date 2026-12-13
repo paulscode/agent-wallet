@@ -11,6 +11,7 @@ Key design decisions:
 """
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -191,6 +192,19 @@ def _get_backoff(retries: int) -> int:
 
 
 async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0) -> dict[str, Any]:
+    """Process one swap with a swap service client of its own, closed at
+    the end (its HTTP client is bound to this task's event loop)."""
+    from app.services.boltz_service import BoltzSwapService
+
+    boltz = BoltzSwapService()
+    try:
+        return await _process_swap_with(boltz, swap_id, routing_fee_limit_percent)
+    finally:
+        with contextlib.suppress(Exception):
+            await boltz.close()
+
+
+async def _process_swap_with(boltz: Any, swap_id: str, routing_fee_limit_percent: float) -> dict[str, Any]:
     """Async implementation of the process_boltz_swap task."""
     try:
         uuid.UUID(swap_id)
@@ -203,11 +217,9 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
     from app.core.bolt11 import payment_hash_from_bolt11
     from app.core.database import get_db_context
     from app.models.boltz_swap import BoltzSwap, SwapStatus
-    from app.services.boltz_service import BoltzSwapService
     from app.services.lnd_service import LNDService
 
     lnd = LNDService()
-    boltz = BoltzSwapService()
 
     async with get_db_context() as db:
         try:
@@ -504,10 +516,18 @@ async def _run_process_swap(swap_id: str, routing_fee_limit_percent: float = 3.0
 
 async def _run_recover_swaps() -> dict[str, Any]:
     """Async implementation of the recover task."""
-    from app.core.database import get_db_context
     from app.services.boltz_service import BoltzSwapService
 
     boltz = BoltzSwapService()
+    try:
+        return await _recover_swaps_with(boltz)
+    finally:
+        with contextlib.suppress(Exception):
+            await boltz.close()
+
+
+async def _recover_swaps_with(boltz: Any) -> dict[str, Any]:
+    from app.core.database import get_db_context
 
     async with get_db_context() as db:
         try:
@@ -533,6 +553,14 @@ def _run_async(coro: Any) -> Any:
             from app.services.lnd_service import lnd_service
 
             loop.run_until_complete(lnd_service.close())
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            pass
+        # Same for the swap service's HTTP client (it would otherwise keep
+        # this loop's pooled connections into the next task).
+        try:
+            from app.services.boltz_service import boltz_service
+
+            loop.run_until_complete(boltz_service.close())
         except Exception:  # noqa: BLE001 - best-effort cleanup
             pass
         # Clean up pending tasks

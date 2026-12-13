@@ -84,6 +84,8 @@ WALLET_SWAP_TX_MAX_FEE_SATS = 20_000
 # ``advance_swap`` and the manual claim retries still drive and claim it. Any other ``managed_by``
 # value means another feature drives the swap entirely.
 MANAGED_BY_EXTERNAL_PAYER = "external_payer"
+# ``_payment_came_back`` status for a held payment from another wallet.
+_EXTERNAL_HELD = "EXTERNAL_HELD"
 
 
 # Prefix of a ``_reverse_lockup_problem`` result meaning the chain could not
@@ -461,6 +463,20 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+def _record_missing_lockup_txid(swap: BoltzSwap, lockup_hex: Optional[str]) -> None:
+    """Record the lockup's txid from the hex about to be claimed, when the
+    swap has none: ``_claimed_tick`` rechecks (and re-makes a vanished)
+    claim only for a swap with a recorded lockup."""
+    if swap.lockup_txid or not lockup_hex:
+        return
+    from app.services.anonymize.txpolicy import compute_txid_from_hex
+
+    try:
+        swap.lockup_txid = compute_txid_from_hex(lockup_hex)
+    except Exception:  # noqa: BLE001 — the claim checks parsed it already
+        pass
+
+
 def _private_chain_lookups(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     """Run a claim-safety entry point with Electrum-only address and
     transaction lookups (see ``mempool_fee_service.no_public_fallback``)."""
@@ -603,6 +619,7 @@ class BoltzSwapService:
 
     def __init__(self) -> None:
         self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
         # Per-provider two-slot pair-info cache. ``fresh`` is the cache-hit
         # slot subject to TTL; ``stale`` is updated on every successful
         # refill and never expires, so when a provider is briefly
@@ -633,7 +650,19 @@ class BoltzSwapService:
         return endpoint_for_swap(swap)
 
     async def _get_client(self) -> httpx.AsyncClient:
+        try:
+            loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        # Rebuilt per event loop: Celery runs each task on a fresh loop, and a
+        # pooled connection from a closed loop fails the next request with
+        # "Event loop is closed". The stale client is dropped without
+        # ``aclose()`` (its loop is gone). As in ``LNDService``, a client
+        # with no recorded loop (injected, e.g. by tests) is left alone.
+        if loop is not None and self._client_loop is not None and self._client_loop is not loop:
+            self._client = None
         if self._client is None or self._client.is_closed:
+            self._client_loop = loop
             self._client = httpx.AsyncClient(
                 proxy=self._proxy,
                 timeout=httpx.Timeout(30.0, connect=15.0),
@@ -650,6 +679,14 @@ class BoltzSwapService:
         if self._client and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
+
+    async def recycle_http_client(self) -> None:
+        """Start using a fresh client; the old one closes after a grace
+        period so swap requests still on it finish."""
+        from app.core.http_recycle import retire_client
+
+        old, self._client, self._client_loop = self._client, None, None
+        retire_client(old)
 
     async def _request(
         self,
@@ -2066,6 +2103,7 @@ class BoltzSwapService:
         lockup_problem = await self._unilateral_lockup_problem(swap, lockup_hex)
         if lockup_problem:
             return None, lockup_problem
+        _record_missing_lockup_txid(swap, lockup_hex)
 
         # Concurrent-claim guard — row lock serializes concurrent attempts.
         existing = (
@@ -2397,6 +2435,7 @@ class BoltzSwapService:
             return True, None
         return False, f"LND: {lnd_err}; swap service: {provider_err}"
 
+    @_private_chain_lookups
     async def refund_submarine_with_hex(
         self,
         swap: BoltzSwap,
@@ -2571,6 +2610,13 @@ class BoltzSwapService:
     # unspent; and the provider's word alone never ends a swap whose claim
     # we have not broadcast.
 
+    @classmethod
+    def _external_payment_held(cls, swap: BoltzSwap) -> bool:
+        """Paid from another wallet and the preimage never went out: that
+        payment is only held by the provider and fails back once the
+        lockup is gone."""
+        return swap.managed_by == MANAGED_BY_EXTERNAL_PAYER and not cls._preimage_maybe_revealed(swap)
+
     @staticmethod
     def _preimage_maybe_revealed(swap: BoltzSwap) -> bool:
         """True once a claim request may have shown the provider our
@@ -2604,6 +2650,12 @@ class BoltzSwapService:
         from app.core.bolt11 import payment_hash_from_bolt11
         from app.services.lnd_service import lnd_service
 
+        if swap.managed_by == MANAGED_BY_EXTERNAL_PAYER:
+            # Paid from another wallet: our LND has no record of it. While
+            # the preimage has not gone out the payer's HTLC is only held
+            # (it fails back if the lockup goes elsewhere); once it may
+            # have, the provider can settle it.
+            return ("SUCCEEDED" if BoltzSwapService._preimage_maybe_revealed(swap) else "IN_FLIGHT"), None
         payment_hash = swap.lnd_payment_hash or (
             payment_hash_from_bolt11(swap.boltz_invoice) if swap.boltz_invoice else None
         )
@@ -2877,11 +2929,19 @@ class BoltzSwapService:
             for cu in chain_utxos or []:
                 if cu.get("txid"):
                     candidates.append(str(cu["txid"]).lower())
+        recorded_claim = (swap.claim_txid or "").lower()
         seen: set[str] = set()
         for txid in candidates:
             if txid in seen or txid == lockup_txid:
                 continue
             seen.add(txid)
+            if vout is None and txid != recorded_claim:
+                # Without the lockup output we can only tell that a
+                # transaction spends *some* output of the lockup transaction:
+                # one spending the provider's own change and paying dust to
+                # our address would pass. Only the claim we built (against
+                # the validated outpoint) counts until the outpoint is known.
+                continue
             hex_, txerr = await mempool_fee_service.get_transaction_hex(txid)
             if txerr or not hex_:
                 continue
@@ -3092,11 +3152,16 @@ class BoltzSwapService:
             else f"The swap service ended the swap ({ended}), so it did not complete. "
         )
         swap.status = SwapStatus.REFUNDED if ended is None else SwapStatus.FAILED
-        swap.error_message = lead + (
-            "Your Lightning payment came back: LND shows it failed, and the sats are in your channel balance."
-            if status == "FAILED"
-            else "LND shows no Lightning payment from this wallet for it, so nothing was taken."
-        )
+        if status == _EXTERNAL_HELD:
+            tail = (
+                "It was paid from another wallet, and the swap service never received the preimage from "
+                "this wallet, so that payment fails back to the wallet that paid it."
+            )
+        elif status == "FAILED":
+            tail = "Your Lightning payment came back: LND shows it failed, and the sats are in your channel balance."
+        else:
+            tail = "LND shows no Lightning payment from this wallet for it, so nothing was taken."
+        swap.error_message = lead + tail
         swap.completed_at = _utc_now()
         logger.warning("Swap %s ended by the swap service (%s); our payment %s", swap.boltz_swap_id, ended, status)
 
@@ -3124,6 +3189,9 @@ class BoltzSwapService:
                     "tell whether the on-chain funds reached your destination. Check the lockup address "
                     "on a block explorer.",
                 )
+                return None
+            if self._external_payment_held(swap):
+                self._payment_came_back(swap, _EXTERNAL_HELD, ended)
                 return None
             swap.error_message = (
                 "No lockup is at the lockup address and none is on record; your Lightning payment is "
@@ -3158,6 +3226,9 @@ class BoltzSwapService:
             return None
         if payment in ("FAILED", "NOT_INITIATED"):
             self._payment_came_back(swap, payment, ended)
+            return None
+        if self._external_payment_held(swap):
+            self._payment_came_back(swap, _EXTERNAL_HELD, ended)
             return None
         swap.error_message = (
             "The lockup of this swap was spent by a transaction that is not this wallet's claim. Your "
@@ -3323,14 +3394,10 @@ class BoltzSwapService:
             return swap, None
 
         fee_rate = await self._wallet_fee_rate("high")
+        # Either path: a claim without a recorded lockup could never be
+        # rechecked (or made again if it vanished) once CLAIMED.
+        _record_missing_lockup_txid(swap, lockup_hex)
         if mode == "cooperative":
-            if not swap.lockup_txid:
-                from app.services.anonymize.txpolicy import compute_txid_from_hex
-
-                try:
-                    swap.lockup_txid = compute_txid_from_hex(lockup_hex)
-                except Exception:  # noqa: BLE001 — checked to parse above
-                    pass
             # Recorded (and committed) before the request carrying the
             # preimage goes out, so that a crash mid-claim still leaves the
             # swap on the script path. The commit releases the row lock;
@@ -3502,7 +3569,7 @@ class BoltzSwapService:
                 ended_err = await self._provider_refunded(db, swap, ended=boltz_status)
                 await db.commit()
                 return swap, ended_err
-            if payment not in ("FAILED", "NOT_INITIATED"):
+            if payment not in ("FAILED", "NOT_INITIATED") and not self._external_payment_held(swap):
                 swap.error_message = (
                     f"The swap service ended the swap ({boltz_status}). Your Lightning payment is still "
                     "pending"
@@ -3685,8 +3752,22 @@ class BoltzSwapService:
                 # states (INVOICE_PAID / CLAIMING / CLAIMED), which only need
                 # reconciliation and the claim.
                 if swap.status in (SwapStatus.CREATED, SwapStatus.PAYING_INVOICE) and swap.managed_by is None:
-                    from app.tasks.boltz_tasks import process_boltz_swap
+                    from app.tasks.boltz_tasks import _provider_takes_new_swaps, process_boltz_swap
 
+                    if swap.status == SwapStatus.CREATED and _provider_takes_new_swaps(swap.provider_id) is None:
+                        # The registry does not verify: an unpaid swap is
+                        # neither paid nor cancelled, and its own task keeps
+                        # asking. Queuing another chain every pass would only
+                        # pile them up.
+                        results.append(
+                            {
+                                "boltz_swap_id": swap.boltz_swap_id,
+                                "status": swap.status.value,
+                                "error": None,
+                                "requeued": False,
+                            }
+                        )
+                        continue
                     process_boltz_swap.delay(str(swap.id))
                     results.append(
                         {

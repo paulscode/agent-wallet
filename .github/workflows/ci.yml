@@ -124,8 +124,8 @@ jobs:
       - run: pip install -e . -c constraints.txt
       - name: Upgrade an empty database to head
         run: alembic upgrade head
-      - name: Step the last migration down and up
-        run: alembic downgrade -1 && alembic upgrade head
+      - name: Step the 0.5.0 migrations (053 to 055) down and up
+        run: alembic downgrade 052_boltz_swap_managed_by && alembic upgrade head
       # The data steps of 053 to 055 against a 0.4.21 database: seed it at
       # 052, upgrade to head, check every row (the script exits non-zero on
       # a mismatch), then step 055 down and up and check again. 0.4.21 sent

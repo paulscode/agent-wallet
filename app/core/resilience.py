@@ -140,6 +140,17 @@ class CircuitBreaker:
             # lock bound to a now-dead loop.
             self._rebind_lock_if_needed()
             await self._lock.acquire()
+            if self.state != "half_open":
+                # The probe we waited behind has already settled it: hand
+                # the lock back (record_success / record_failure release
+                # it only while half-open, so keeping it would block the
+                # next half-open probe forever) and follow the outcome.
+                self._lock.release()
+                if self.state == "open":
+                    raise BreakerOpenError(
+                        f"Circuit breaker '{self.name}' is open ({self.consecutive_failures} "
+                        f"consecutive failures, last_error={self.last_error!r})"
+                    )
 
     def record_success(self) -> None:
         """Mark a successful call; close the breaker."""
@@ -284,7 +295,15 @@ async def with_retry(
                 e,
                 jitter,
             )
-            await asyncio.sleep(jitter)
+            try:
+                await asyncio.sleep(jitter)
+            except BaseException as cancel:
+                # Cancelled between attempts: still record the miss, or a
+                # half-open breaker keeps its probe lock and every later
+                # call waits on it forever.
+                if breaker is not None:
+                    breaker.record_failure(f"{type(cancel).__name__} during retry: {e}")
+                raise
             continue
         except BaseException as e:
             # Non-retryable — record miss and re-raise.

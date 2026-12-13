@@ -463,3 +463,34 @@ async def test_refund_retries_reuse_the_recorded_refund_address(lnd, monkeypatch
     async with factory() as db:
         stored = await db.get(AnonymizeSession, row.id)
         assert stored.pipeline_json["submarine_refund_tx_hex"] == refund_hex
+
+
+def _raw_tx(scripts: list[bytes]) -> str:
+    out = b"\x02\x00\x00\x00" + b"\x01" + b"\x11" * 32 + b"\x00\x00\x00\x00" + b"\x00" + b"\xff\xff\xff\xff"
+    out += bytes([len(scripts)])
+    for spk in scripts:
+        out += (1000).to_bytes(8, "little") + bytes([len(spk)]) + spk
+    return (out + b"\x00\x00\x00\x00").hex()
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_decoy_outpoint_found_by_script_wherever_lnd_put_it(monkeypatch, position):
+    from app.services.anonymize import hop_dispatcher as hd
+
+    decoy = b"\x00\x14" + b"\xdd" * 20
+    others = [b"\x51\x20" + b"\xaa" * 32, b"\x00\x14" + b"\xcc" * 20]
+    scripts = others[:]
+    scripts.insert(position, decoy)
+    monkeypatch.setattr("app.services.chain.electrum_protocol.address_to_script_pubkey", lambda a, n="bitcoin": decoy)
+    assert hd._decoy_outpoint("ab" * 32, _raw_tx(scripts), "bc1qdecoy") == f"{'ab' * 32}:{position}"
+
+
+def test_decoy_outpoint_unknown_without_hex_or_match(monkeypatch):
+    from app.services.anonymize import hop_dispatcher as hd
+
+    monkeypatch.setattr(
+        "app.services.chain.electrum_protocol.address_to_script_pubkey",
+        lambda a, n="bitcoin": b"\x00\x14" + b"\xee" * 20,
+    )
+    assert hd._decoy_outpoint("ab" * 32, "", "x") is None
+    assert hd._decoy_outpoint("ab" * 32, _raw_tx([b"\x51\x20" + b"\xaa" * 32]), "x") is None

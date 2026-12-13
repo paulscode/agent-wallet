@@ -664,8 +664,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # type: ignore[
                 )
                 for name, svc in _recyclable:
                     try:
-                        # The chain service recycles its HTTP client only:
-                        # its ``close()`` also stops Electrum for good.
+                        # ``recycle_http_client`` swaps in a fresh client and
+                        # retires the old one after a grace period, so
+                        # requests in flight (payment streams) finish; for
+                        # the chain service it also leaves Electrum alone
+                        # (its ``close()`` stops Electrum for good).
                         recycle = getattr(svc, "recycle_http_client", None) or svc.close
                         await recycle()
                     except Exception as exc:  # noqa: BLE001

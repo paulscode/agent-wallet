@@ -1216,3 +1216,33 @@ def test_pair_info_total_above_anonymize_ceiling_does_not_fit(monkeypatch, _clea
     assert not operator_fits(_op("a"), "reverse", 200_000)
     monkeypatch.setattr(settings, "anonymize_reverse_max_total_fee_pct", 5.0)
     assert operator_fits(_op("a"), "reverse", 200_000)
+
+
+def test_bin_within_offer_limits_cold_cache_only_default_range(_clean_cache) -> None:
+    """The quote endpoint's check: with no live limits cached, only bins
+    inside the default range count (as for the wizard's amount chips)."""
+    from app.services.anonymize.operator_selection import bin_within_offer_limits, default_bin_range
+
+    lo, hi = default_bin_range()
+    registry = [_op("sats"), _op("mw")]
+    assert bin_within_offer_limits(registry, hi, onchain=False)
+    assert bin_within_offer_limits(registry, lo, onchain=True)
+    assert not bin_within_offer_limits(registry, hi * 2, onchain=False)
+    assert not bin_within_offer_limits(registry, hi * 2, onchain=True)
+    assert not bin_within_offer_limits(registry, 0, onchain=False)
+    assert not bin_within_offer_limits([_op("off", enabled=False)], hi, onchain=False)
+
+
+def test_bin_within_offer_limits_uses_live_limits(_clean_cache) -> None:
+    from app.services.anonymize.operator_selection import bin_within_offer_limits
+
+    _put_limits("mw", "reverse", 100_000, 10_000_000)
+    _put_limits("mw", "submarine", 100_000, 10_000_000)
+    registry = [_op("mw")]
+    assert bin_within_offer_limits(registry, 5_000_000, onchain=True)
+    assert not bin_within_offer_limits(registry, 20_000_000, onchain=False)
+    # Reverse fits but nobody takes the submarine leg: not for on-chain.
+    _put_limits("rev", "reverse", 1_000, 50_000)
+    _put_limits("rev", "submarine", 100_000, 200_000)
+    assert bin_within_offer_limits([_op("rev")], 40_000, onchain=False)
+    assert not bin_within_offer_limits([_op("rev")], 40_000, onchain=True)

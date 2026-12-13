@@ -69,6 +69,24 @@ def _operator_onion(operator_id: str | None) -> str | None:
     return known[0] if known is not None else None
 
 
+def _decoy_outpoint(txid: str, tx_hex: str, decoy_address: str) -> str | None:
+    """``txid:vout`` of the decoy output, found by its script: LND places
+    the change output at a random position, so the decoy's index is not
+    fixed. ``None`` when it cannot be told."""
+    if not txid or not tx_hex:
+        return None
+    try:
+        from app.core.config import settings
+        from app.services.boltz_lockup_verify import tx_outputs
+        from app.services.chain.electrum_protocol import address_to_script_pubkey
+
+        script = address_to_script_pubkey(decoy_address, settings.bitcoin_network).hex()
+        matches = [i for i, (_value, spk) in enumerate(tx_outputs(tx_hex)) if spk == script]
+    except Exception:  # noqa: BLE001
+        return None
+    return f"{txid}:{matches[0]}" if len(matches) == 1 else None
+
+
 def _raw_tx_hex_from_send_outputs(result: Any) -> str:
     """The hex of the tx in a WalletKit ``SendOutputs`` answer (``raw_tx``,
     base64 over REST), or ``""``."""
@@ -809,7 +827,7 @@ def build_default_submarine_hop_deps() -> SubmarineHopDeps:
                             derivation_index=int(plan.decoy_derivation_index),
                             address=str(plan.decoy_address),
                             value_sat=int(plan.decoy_value_sat),
-                            outpoint=(f"{txid}:1" if txid else None),
+                            outpoint=_decoy_outpoint(txid, outputs_hex, decoy_address),
                         )
                         await _dsess.commit()
                 except Exception:  # noqa: BLE001

@@ -197,7 +197,10 @@ If `operators.json` fails its signature check and no override is set:
   Anonymize tab shows it. The rest of the wallet keeps running (swap
   recovery, the swap lockup banner and refunds, payments),
 - existing swaps keep going to their own service; one created but not
-  yet paid waits, neither paid nor cancelled, until the list verifies.
+  yet paid waits, neither paid nor cancelled, while the wallet keeps
+  asking. If the list still does not verify after about 14 hours (the
+  swap task's retries), the swap is marked failed. Nothing was paid, so
+  nothing is lost; make a new swap once the list verifies.
 
 The startup log says so at error level. Setting
 `SWAP_PROVIDERS_OVERRIDE` replaces the signed list, so both work again.

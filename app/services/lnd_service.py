@@ -364,6 +364,14 @@ class LNDService:
             self._client = None
             self._client_loop = None
 
+    async def recycle_http_client(self) -> None:
+        """Start using a fresh client; the old one closes after a grace
+        period so requests still on it (payment streams) finish."""
+        from app.core.http_recycle import retire_client
+
+        old, self._client, self._client_loop = self._client, None, None
+        retire_client(old)
+
     async def _request(
         self,
         method: str,

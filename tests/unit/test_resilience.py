@@ -395,3 +395,64 @@ def test_breaker_half_open_probe_survives_loop_change() -> None:
         await asyncio.wait_for(cb.before_call(), timeout=1.0)  # must not raise
 
     asyncio.run(probe_on_new_loop())
+
+
+# ── probe lock (0.5.0 review) ────────────────────────────────────────
+
+
+def _half_open_breaker() -> tuple[CircuitBreaker, object]:
+    cb = CircuitBreaker(name="svc", failure_threshold=1, open_duration_s=10.0)
+    now, advance, _state = _fixed_clock(datetime.now(timezone.utc))
+    cb._now = now  # type: ignore[method-assign]
+    cb.record_failure("down")
+    advance(10.0)
+    return cb, advance
+
+
+@pytest.mark.asyncio
+async def test_waiter_behind_a_successful_probe_does_not_keep_the_lock() -> None:
+    cb, advance = _half_open_breaker()
+    await cb.before_call()  # the probe holds the lock
+    waiter = asyncio.create_task(cb.before_call())
+    await asyncio.sleep(0)
+    cb.record_success()
+    await waiter
+    assert cb.state == "closed"
+    assert not cb._lock.locked()
+    # Open again and half-open: a new probe is admitted, not blocked.
+    cb.record_failure("down again")
+    advance(10.0)  # type: ignore[operator]
+    await asyncio.wait_for(cb.before_call(), timeout=1.0)
+    assert cb.state == "half_open"
+
+
+@pytest.mark.asyncio
+async def test_waiter_behind_a_failed_probe_is_refused_and_releases() -> None:
+    cb, _advance = _half_open_breaker()
+    await cb.before_call()
+    waiter = asyncio.create_task(cb.before_call())
+    await asyncio.sleep(0)
+    cb.record_failure("probe failed")
+    with pytest.raises(BreakerOpenError):
+        await waiter
+    assert not cb._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_retries_releases_the_probe_lock() -> None:
+    cb, advance = _half_open_breaker()
+
+    async def _fail() -> None:
+        raise ConnectionError("still down")
+
+    task = asyncio.create_task(
+        with_retry(_fail, retryable=(ConnectionError,), backoff_s=(5.0,), breaker=cb, op_name="probe")
+    )
+    await asyncio.sleep(0.05)  # first attempt failed; now in the retry sleep
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not cb._lock.locked()
+    assert cb.state == "open"
+    advance(10.0)  # type: ignore[operator]
+    await asyncio.wait_for(cb.before_call(), timeout=1.0)

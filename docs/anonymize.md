@@ -221,16 +221,21 @@ Anonymize and the wallet's own swaps use. Only entries with
 are SATS Routing (`satsrouting`) and Middle Way (`middleway`). Boltz
 (`boltz-canonical`) stays in the list, disabled, so existing swaps made
 with it keep working. Eldamar has been removed. No operator is a
-hardcoded default for either leg: the reverse operator is picked per
-session among the enabled operators whose live limits fit the bin.
+hardcoded default for either leg. For an on-chain source, two
+different operators that can each take either leg for the bin are
+chosen, and which of them takes the reverse leg (and so sees the
+destination) is random. For a Lightning source there is only the reverse
+leg, and it goes to the first enabled operator, in registry order, whose
+live limits fit the bin.
 See [swaps.md](swaps.md) for the entry format.
 
 The registry is trusted when its detached signature verifies against a
 pinned fingerprint in `ANONYMIZE_REGISTRY_RELEASE_KEY_FINGERPRINTS`
 (comma-separated; rotation is supported by pinning the old + new
-fingerprints simultaneously). When it does not verify, the service
-still starts, but every quote is capped at `weak` and the wallet makes
-no new swaps. `SWAP_PROVIDERS_OVERRIDE` (a JSON list in the same
+fingerprints simultaneously). When it does not verify, the wallet
+still starts but Anonymize stays unavailable (its endpoints answer 503
+with the reason), and only its recovery sweeps keep running so funds
+already in a session are not stranded. `SWAP_PROVIDERS_OVERRIDE` (a JSON list in the same
 format) replaces the signed registry; the wallet logs it at startup.
 
 For the threat-model rationale behind why operator diversity

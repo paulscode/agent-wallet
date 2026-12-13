@@ -775,3 +775,66 @@ async def test_a_0_4_refund_record_on_a_row_without_its_lockup_txid_covers_every
     txid, err = await sls.refund_lockup(db_session, swap.id, "bb" * 32)
     assert txid is None and "already refunded" in err
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_lockup_check_lookups_never_fall_back_to_public_http(db_session, chain, monkeypatch):
+    """Lockup addresses are the wallet's own funds: the check asks Electrum
+    only, never the possibly-public HTTP explorer as a fallback."""
+    from app.services.mempool_fee_service import _NO_PUBLIC_FALLBACK
+
+    seen: list[bool] = []
+    original = chain.get_address_utxos
+
+    async def _record(address: str):
+        seen.append(_NO_PUBLIC_FALLBACK.get())
+        return await original(address)
+
+    monkeypatch.setattr(chain, "get_address_utxos", _record)
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
+    await db_session.commit()
+    await sls.run_check(db_session)
+    assert seen == [True]
+    assert _NO_PUBLIC_FALLBACK.get() is False
+
+
+def test_lockup_refund_entry_points_are_private():
+    from app.services.boltz_service import BoltzSwapService
+
+    for fn in (sls.find_funded_lockups, sls.refund_lockup, BoltzSwapService.refund_submarine_with_hex):
+        assert hasattr(fn, "__wrapped__"), fn.__name__
+
+
+@pytest.mark.asyncio
+async def test_dashboard_list_is_bounded_and_serves_the_last_result(db_session, chain, monkeypatch):
+    import asyncio as _asyncio
+
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
+    await db_session.commit()
+    chain.utxos = {"bcrt1pfunded": [{"txid": "aa" * 32, "vout": 0, "value_sats": 101_000}]}
+    assert len((await sls.list_funded_lockups(db_session))["items"]) == 1
+
+    async def _hang(address: str):
+        await _asyncio.sleep(30)
+        return [], None
+
+    monkeypatch.setattr(chain, "get_address_utxos", _hang)
+    monkeypatch.setattr(sls, "LIST_REFRESH_WAIT_S", 0.2)
+    # Stale: the slow refresh is cut off and the last result is served.
+    result = await _asyncio.wait_for(sls.list_funded_lockups(db_session, max_age_s=0), timeout=2)
+    assert [i["boltz_swap_id"] for i in result["items"]] == ["sub-funded"]
+    # Nothing cached yet: no items, a note, and still within the bound.
+    sls._reset_for_tests()
+    monkeypatch.setattr(sls, "LIST_REFRESH_WAIT_S", 0.2)
+    result = await _asyncio.wait_for(sls.list_funded_lockups(db_session), timeout=2)
+    assert result["items"] == [] and "slow" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_refreshes_are_shared(db_session, chain):
+    import asyncio as _asyncio
+
+    db_session.add(_submarine("bcrt1pfunded", boltz_id="sub-funded"))
+    await db_session.commit()
+    await _asyncio.gather(*(sls.list_funded_lockups(db_session, max_age_s=0) for _ in range(3)))
+    assert chain.asked.count("bcrt1pfunded") == 1

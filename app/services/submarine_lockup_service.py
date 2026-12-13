@@ -43,17 +43,23 @@ sent) goes to the same address.
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Optional, ParamSpec, TypeVar
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.boltz_swap import BoltzSwap, SwapStatus
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +123,29 @@ _seen_empty: dict[str, float] = {}
 _cache: Optional[tuple[float, list[FundedLockup], Optional[str]]] = None
 
 
+def _private_lookups(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Run ``fn`` with Electrum lookups that never fall back to the HTTP
+    backend (possibly a public explorer): lockup addresses and txids are
+    the wallet's own funds."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        from app.services.mempool_fee_service import no_public_fallback
+
+        with no_public_fallback():
+            return await fn(*args, **kwargs)
+
+    return wrapper
+
+
 def _reset_for_tests() -> None:
-    global _cache
+    global _cache, _refresh_lock
+    _refresh_lock = None
     _seen_empty.clear()
     _cache = None
 
 
+@_private_lookups
 async def find_funded_lockups(db: AsyncSession) -> tuple[list[FundedLockup], Optional[str]]:
     """Submarine swaps whose lockup address still has an unspent output.
 
@@ -231,17 +254,44 @@ async def run_check(db: AsyncSession) -> dict[str, Any]:
     return {"items": [i.as_dict(tip) for i in items], "error": error}
 
 
+# One refresh at a time for the dashboard; a request that would refresh waits
+# at most ``LIST_REFRESH_WAIT_S`` (the browser gives up on a read at 15 s).
+_refresh_lock: Optional[asyncio.Lock] = None
+LIST_REFRESH_WAIT_S = 10.0
+
+
 async def list_funded_lockups(db: AsyncSession, *, max_age_s: float = CHECK_INTERVAL_S) -> dict[str, Any]:
-    """The last result, refreshed when older than ``max_age_s``."""
+    """The last result, refreshed when older than ``max_age_s``.
+
+    Refreshes are serialised (tabs and polls arriving together share one
+    scan) and bounded: past ``LIST_REFRESH_WAIT_S`` the last result is
+    served, or none with a note, and the next request tries again."""
+    global _refresh_lock
+    if _refresh_lock is None:
+        _refresh_lock = asyncio.Lock()
+    started = time.monotonic()
     cached = _cache
-    if cached is None or time.monotonic() - cached[0] > max_age_s:
-        items, error = await find_funded_lockups(db)
+    if cached is None or started - cached[0] > max_age_s:
+        try:
+            async with asyncio.timeout(LIST_REFRESH_WAIT_S):
+                async with _refresh_lock:
+                    cached = _cache
+                    if cached is not None and cached[0] >= started:
+                        _, items, error = cached  # refreshed while we waited
+                    else:
+                        items, error = await find_funded_lockups(db)
+        except TimeoutError:
+            if cached is not None:
+                _, items, error = cached
+            else:
+                items, error = [], "The swap lockup check is slow to answer; it will try again."
     else:
         _, items, error = cached
     tip = await _tip_height() if items else None
     return {"items": [i.as_dict(tip) for i in items], "error": error}
 
 
+@_private_lookups
 async def refund_lockup(
     db: AsyncSession, swap_id: UUID, lockup_txid: Optional[str] = None
 ) -> tuple[Optional[str], Optional[str]]:

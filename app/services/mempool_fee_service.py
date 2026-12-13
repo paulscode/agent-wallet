@@ -146,8 +146,12 @@ class MempoolFeeService(MempoolHttpBackend):
 
         The periodic client recycle calls this, not :meth:`close`: the
         Electrum connection has its own supervisor and keepalive, and
-        closing it stops it for the rest of the process's life."""
-        await super().close()
+        closing it stops it for the rest of the process's life. The old
+        HTTP client closes after a grace period, so lookups on it finish."""
+        from app.core.http_recycle import retire_client
+
+        old, self._client = self._client, None
+        retire_client(old)
 
     # ── Optional layer ─────────────────────────────────────────
     #

@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Liquid step to failed (none are expected) and drops the Liquid
   columns and table; `scripts/check_liquid_sessions.py` lists what it would
   touch, so you can check before upgrading.
+  If you ran the Liquid overlay on Docker, its data volumes (a full Liquid
+  chain and index) are left on disk: `docker volume ls | grep -E
+  'elementsd_data|electrs_liquid_data'` lists them, and `docker volume rm`
+  with those names frees the space.
 
 ### Added
 
@@ -117,6 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   your old onion, else Boltz's onion, whatever `BOLTZ_API_URL` said;
   without Tor, your old `BOLTZ_API_URL`, else Boltz's clearnet address.
   The Docker `migrate` service now gets `LND_TOR_PROXY` so it can tell.
+  Those swaps are all listed as Boltz's, even one made against your own
+  address; they still go to the address recorded on them.
   Reconfigure
   in `start.sh` keeps `SWAP_PROVIDERS_OVERRIDE`, the fee ceilings and these
   `LEGACY_BOLTZ_*` lines. An override that contains a `'` is written back
@@ -274,6 +280,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Request timed out" while the swap itself finished. The refresh now
   leaves Electrum alone. Background jobs were not affected. Found on a
   live swap test.
+- **A chain backend outage can no longer jam its circuit breaker.** When
+  the breaker let one test request through after an outage, a request
+  cancelled between retries, or one that had been waiting behind it, could
+  keep the breaker's lock, and every later Electrum call then waited
+  forever until a restart. Both now hand the lock back.
+- **The 30-minute connection refresh no longer cuts off requests in
+  flight.** A payment still in progress, or a swap request, could be cut
+  off and reported as failed while it was still going through. The old
+  connections are now closed ten minutes after new ones take over.
+- **Background swap jobs no longer reuse a closed connection.** The
+  swap service connection is now rebuilt for each background job, so a
+  job no longer fails with "Event loop is closed" on a connection left by
+  the previous one, and jobs no longer leak connections.
+- **Swap lockup checks and refunds stay private.** Like the claim
+  checks, they never fall back from Electrum to the HTTP backend (which
+  may be a public explorer), so a short Electrum outage does not show
+  that explorer your lockup addresses. The dashboard's lockup list shares
+  one check across tabs and gives up after 10 seconds, showing the last
+  result.
+- **Rare claim cases closed:**
+  - when the lockup output cannot be found, a transaction that only
+    spends something of the lockup transaction and pays your address is
+    no longer taken for your claim;
+  - a script-path claim records the lockup it spends, so it is made again
+    if it drops out of the mempool;
+  - a swap paid from another wallet (an open Braiins deposit) is judged
+    by whether the preimage went out, not by your LND, which never saw
+    that payment.
+- **While the provider list does not verify, unpaid swaps are no longer
+  queued again** every five minutes on top of their own retries.
+- **Anonymize quotes follow the amounts the wizard offers:** without live
+  limits only amounts inside the default range are quoted, also for a
+  typed amount or an API call. The decoy output of an on-chain session is
+  recorded at its real position in the transaction.
+- **A swap amount no service takes is not asked about again every 15
+  seconds** while the dialog stays open; the retry link remains.
 - **Swap progress stays responsive when the chain backend is slow.**
   The confirmation counts shown beside a swap are fetched together and
   given at most 5 seconds, so a slow backend leaves them out instead of

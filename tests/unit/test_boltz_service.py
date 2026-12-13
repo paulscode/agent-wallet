@@ -1274,6 +1274,35 @@ class TestRecoverPendingSwaps:
         assert results[0].get("requeued") is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("verified", "requeued"), [(None, False), (True, True)])
+    async def test_created_swap_not_requeued_while_registry_unverified(self, db_session, verified, requeued):
+        """An unpaid swap's own task keeps asking while the registry does not
+        verify; recovery must not queue another chain every pass."""
+        svc = BoltzSwapService()
+        swap = BoltzSwap(
+            id=uuid4(),
+            api_key_id=uuid4(),
+            boltz_swap_id="created-unverified",
+            status=SwapStatus.CREATED,
+            invoice_amount_sats=100000,
+            destination_address="bcrt1qdest",
+            status_history=[],
+        )
+        db_session.add(swap)
+        await db_session.commit()
+
+        with (
+            patch.object(svc, "advance_swap", new_callable=AsyncMock) as adv,
+            patch("app.tasks.boltz_tasks.process_boltz_swap") as proc,
+            patch("app.tasks.boltz_tasks._provider_takes_new_swaps", return_value=verified),
+        ):
+            results = await svc.recover_pending_swaps(db_session)
+
+        assert proc.delay.called is requeued
+        adv.assert_not_called()
+        assert results[0].get("requeued") is requeued
+
+    @pytest.mark.asyncio
     async def test_ignores_terminal_states(self, db_session):
         """Completed/failed/cancelled swaps should not be recovered."""
         svc = BoltzSwapService()

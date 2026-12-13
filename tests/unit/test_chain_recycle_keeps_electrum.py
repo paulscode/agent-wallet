@@ -71,8 +71,10 @@ async def test_recycle_drops_the_http_client(monkeypatch):
             http = httpx.AsyncClient()
             svc._client = http
             await svc.recycle_http_client()
-            assert http.is_closed
             assert svc._client is None
+            # Retired, not cut off: it closes after the grace period.
+            assert not http.is_closed
+            await http.aclose()
         finally:
             await svc.close()
 
@@ -145,3 +147,47 @@ async def test_swap_detail_lookups_run_concurrently_and_bounded(monkeypatch):
     assert time.monotonic() - started < 0.35
     assert all(t == ENRICHMENT_TIMEOUT_S for _, t in calls)
     assert await dash_api._optional_confs(None) is None
+
+
+@pytest.mark.asyncio
+async def test_retired_client_closes_after_the_grace_period():
+    import httpx
+
+    from app.core.http_recycle import retire_client
+
+    http = httpx.AsyncClient()
+    retire_client(http, grace_s=0.05)
+    assert not http.is_closed
+    await asyncio.sleep(0.2)
+    assert http.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["lnd", "boltz"])
+async def test_lnd_and_swap_recycle_swap_in_a_fresh_client(which, monkeypatch):
+    import httpx
+
+    from app.core import http_recycle
+    from app.services.boltz_service import BoltzSwapService
+    from app.services.lnd_service import LNDService
+
+    retired: list[object] = []
+    monkeypatch.setattr(http_recycle, "retire_client", lambda c, **_: retired.append(c))
+    svc = LNDService() if which == "lnd" else BoltzSwapService()
+    old = httpx.AsyncClient()
+    svc._client = old
+    svc._client_loop = asyncio.get_running_loop()
+    await svc.recycle_http_client()
+    assert svc._client is None and retired == [old] and not old.is_closed
+    await old.aclose()
+
+
+def test_swap_client_is_rebuilt_on_a_new_event_loop():
+    """Celery runs each task on a fresh loop: the swap service's client
+    from the previous loop must not be reused."""
+    from app.services.boltz_service import BoltzSwapService
+
+    svc = BoltzSwapService()
+    first = asyncio.run(svc._get_client())
+    second = asyncio.run(svc._get_client())
+    assert first is not second

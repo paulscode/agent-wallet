@@ -4997,6 +4997,16 @@ async def dash_anonymize_quote(
 
     registry_state = load_registry_state()
     selection_obj = None
+    # The bin must be one the wizard would offer: without live limits
+    # cached, only bins inside the default range.
+    from app.services.anonymize.operator_selection import bin_within_offer_limits
+
+    _offer_bin = quantize_to_bin(int(requested_amount_sat), settings.anonymize_amount_bins_list)
+    if _offer_bin > 0 and not bin_within_offer_limits(
+        registry_state.enabled(), int(_offer_bin), onchain=source_kind in {"onchain-self", "ext-onchain"}
+    ):
+        logger.warning("anonymize quote rejected: no enabled swap operator offers the %s sat bin", _offer_bin)
+        return destination_rejected_response()
     if source_kind in {"onchain-self", "ext-onchain"}:
         from app.services.anonymize.operator_selection import (
             ReverseProbeFailed,

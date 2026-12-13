@@ -95,6 +95,14 @@ def _run_async(coro: Any) -> Any:
             loop.run_until_complete(lnd_service.close())
         except Exception:  # noqa: BLE001 - best-effort cleanup
             pass
+        # Same for the swap service's HTTP client (it would otherwise keep
+        # this loop's pooled connections into the next task).
+        try:
+            from app.services.boltz_service import boltz_service
+
+            loop.run_until_complete(boltz_service.close())
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            pass
         pending = asyncio.all_tasks(loop)
         for task in pending:
             task.cancel()

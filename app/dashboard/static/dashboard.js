@@ -1481,8 +1481,10 @@ document.addEventListener('alpine:init', () => {
                 this.swapQuoteError = (e && e.message) || 'Could not get a fee quote for this amount.';
                 this.swapQuoteErrorAmount = a;
                 // Ask again by itself, so the submit button does not stay
-                // disabled until the amount is edited.
-                this._scheduleSwapQuoteRetry(a);
+                // disabled until the amount is edited. Not after a 400: no
+                // service takes this amount, and asking again won't change
+                // that until the amount does (the "retry" link stays).
+                if (!(e && e.status === 400)) this._scheduleSwapQuoteRetry(a);
             } finally {
                 if (seq === this._swapQuoteSeq) this.swapQuoteLoading = false;
             }
