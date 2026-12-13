@@ -13,9 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release.** An IPv6 address that carries an IPv4 one (6to4, mapped,
   Teredo) is judged by that IPv4 alone; newer Python releases mark the
   6to4 range as not global, which refused a 6to4 address of a public host.
+- **Stopping the Electrum client can no longer hang on Python 3.11.** A
+  cancel could be lost there while the client waited on its connection,
+  so shutdown waited forever; it now stops the connection directly and
+  waits at most five seconds.
 - CI installs the pinned dependency set (`constraints.txt`) in every job,
-  as the image does, and the audit log's action list uses a query
-  SQLAlchemy 2.1 accepts.
+  as the image does, now including the test tools, and the audit log's
+  action list uses a query SQLAlchemy 2.1 accepts.
 
 ## [0.5.0] - 2026-12-12
 

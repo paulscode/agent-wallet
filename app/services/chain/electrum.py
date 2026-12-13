@@ -135,6 +135,7 @@ class ElectrumClient:
         self._writer: Optional[asyncio.StreamWriter] = None
         self._supervisor_task: Optional[asyncio.Task[None]] = None
         self._ping_task: Optional[asyncio.Task[None]] = None
+        self._read_task: Optional[asyncio.Task[None]] = None
         self._next_id = itertools.count(1)
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._connected = asyncio.Event()
@@ -204,12 +205,20 @@ class ElectrumClient:
             except (asyncio.CancelledError, Exception):
                 pass
             self._ping_task = None
+        # Cancel the read loop directly as well: on Python 3.11 a cancel of
+        # the supervisor can be lost inside ``asyncio.wait_for`` while it is
+        # parked on the read loop, and close() would then wait forever.
+        read_task = self._read_task
+        if read_task is not None and not read_task.done():
+            read_task.cancel()
         if self._supervisor_task is not None:
-            self._supervisor_task.cancel()
-            try:
-                await self._supervisor_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            sup = self._supervisor_task
+            sup.cancel()
+            done, _ = await asyncio.wait({sup}, timeout=5.0)
+            if not done:
+                logger.warning("electrum: supervisor did not stop within 5 s of close; abandoned")
+            elif not sup.cancelled():
+                sup.exception()  # retrieved, so it is not reported as never retrieved
             self._supervisor_task = None
         await self._teardown_connection(reason="close")
 
@@ -324,6 +333,7 @@ class ElectrumClient:
         self._writer = None
         self._supervisor_task = None
         self._ping_task = None
+        self._read_task = None
         self._pending = {}
         self._connected = asyncio.Event()
         self._handshake_done = asyncio.Event()
@@ -514,6 +524,7 @@ class ElectrumClient:
         # Spawn the read loop FIRST so handshake responses get
         # dispatched into futures via ``request()``.
         read_task = asyncio.create_task(self._read_loop(reader), name=f"electrum-read-{self._url.host}")
+        self._read_task = read_task
 
         try:
             # Set ``_connected`` *before* the handshake — otherwise
