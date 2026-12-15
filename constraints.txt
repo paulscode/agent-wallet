@@ -80,7 +80,7 @@ wrapt==2.2.2
 # unpinned pytest 9.2 turned an anyio plugin deprecation into an error under
 # `filterwarnings = error`. Bump deliberately and re-run the suite.
 aiosqlite==0.22.1
-fakeredis==2.35.1
+fakeredis==2.41.0
 grpcio-tools==1.80.0
 hypothesis==6.155.7
 mypy==1.20.2
