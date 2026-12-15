@@ -46,7 +46,7 @@ Mako==1.4.3
 MarkupSafe==3.0.3
 packaging==26.2
 prompt_toolkit==3.0.52
-protobuf==6.33.6
+protobuf==7.37.0
 pycparser==3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
